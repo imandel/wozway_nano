@@ -74,15 +74,15 @@ public class MainActivity extends AppCompatActivity implements ICameraChangedCal
         boolean hasValidSettings = SettingsActivity.hasValidSettings(this);
         boolean isCameraConnected = isCameraConnected();
 
-        boolean canStream = hasValidSettings && isCameraConnected;
-        btnStartStreaming.setEnabled(canStream);
+        boolean canShowLive = hasValidSettings && isCameraConnected;
+        btnStartStreaming.setEnabled(canShowLive);
 
         if (!hasValidSettings) {
             btnStartStreaming.setText("Configure RTMP First");
         } else if (!isCameraConnected) {
             btnStartStreaming.setText("Camera Required");
         } else {
-            btnStartStreaming.setText("Start Streaming");
+            btnStartStreaming.setText("Live");
         }
     }
 
@@ -164,7 +164,7 @@ public class MainActivity extends AppCompatActivity implements ICameraChangedCal
             return;
         }
 
-        // Launch live streaming activity
+        // Launch live preview activity (like the demo)
         Intent intent = new Intent(this, LiveActivity.class);
         startActivity(intent);
     }

@@ -65,13 +65,18 @@ public class LiveActivity extends AppCompatActivity implements
         mCapturePlayerView.setLifecycle(getLifecycle());
 
         mBtnLive = findViewById(R.id.btn_live);
-        mBtnLive.setEnabled(false);
+        mBtnLive.setEnabled(false); // Start disabled until preview is ready
         mBtnLive.setOnClickListener(v -> {
             if (mBtnLive.isChecked()) {
                 startLiveStreamWithService();
             } else {
                 stopLiveStreamWithService();
             }
+        });
+
+        // Add back button functionality
+        findViewById(R.id.btn_back).setOnClickListener(v -> {
+            finish(); // Go back to MainActivity
         });
     }
 
@@ -82,26 +87,28 @@ public class LiveActivity extends AppCompatActivity implements
 
         // Check if camera is already connected
         if (isCameraConnected()) {
-            initializeCameraForStreaming();
+            initializeCameraForLivePreview();
         } else {
-            Toast.makeText(this, "Please connect camera first", Toast.LENGTH_LONG).show();
-            // You might want to add camera connection logic here
+            Toast.makeText(this, "Camera not connected", Toast.LENGTH_LONG).show();
+            finish(); // Go back if no camera
         }
     }
 
-    private boolean isCameraConnected() {
-        return InstaCameraManager.getInstance().getCameraConnectedType() != InstaCameraManager.CONNECT_TYPE_NONE;
-    }
-
-    private void initializeCameraForStreaming() {
-        // Set capture mode to LIVE
+    private void initializeCameraForLivePreview() {
+        // Set capture mode to LIVE for preview
         InstaCameraManager.getInstance().setCaptureMode(CaptureMode.LIVE, errorCode -> {
             if (errorCode == 0) {
                 fetchCameraOptionsAndStartPreview();
             } else {
-                Toast.makeText(this, "Failed to set capture mode", Toast.LENGTH_SHORT).show();
+                Toast.makeText(this, "Failed to set live mode", Toast.LENGTH_SHORT).show();
+                finish();
             }
         });
+    }
+
+    // Alias for camera reconnection - same as live preview setup
+    private void initializeCameraForStreaming() {
+        initializeCameraForLivePreview();
     }
 
     private void fetchCameraOptionsAndStartPreview() {
@@ -177,14 +184,20 @@ public class LiveActivity extends AppCompatActivity implements
         isLiveStreamActive = false;
     }
 
+    private boolean isCameraConnected() {
+        return InstaCameraManager.getInstance().getCameraConnectedType() != InstaCameraManager.CONNECT_TYPE_NONE;
+    }
+
     @Override
     public void onOpened() {
-        // Preview stream is ready
+        // Preview stream is ready - now user can start streaming
         InstaCameraManager.getInstance().setStreamEncode();
         mCapturePlayerView.setPlayerViewListener(new PlayerViewListener() {
             @Override
             public void onLoadingFinish() {
+                // Enable the stream button now that preview is loaded
                 mBtnLive.setEnabled(true);
+                Toast.makeText(LiveActivity.this, "Preview ready - tap Start Live to stream", Toast.LENGTH_SHORT).show();
                 InstaCameraManager.getInstance().setPipeline(mCapturePlayerView.getPipeline());
             }
 
@@ -201,7 +214,7 @@ public class LiveActivity extends AppCompatActivity implements
 
     private CaptureParamsBuilder createCaptureParams() {
         PreviewStreamResolution resolution = InstaCameraManager.getInstance().getCurFirstStreamResolution();
-        CaptureParamsBuilder builder = getCaptureParamsBuilder()
+        CaptureParamsBuilder builder = PreviewParamsUtil.getCaptureParamsBuilder()
                 .setStabType(InstaStabType.STAB_TYPE_PANORAMA)
                 .setLive(true)
                 .setResolutionParams(resolution.width, resolution.height, resolution.fps);
@@ -219,19 +232,6 @@ public class LiveActivity extends AppCompatActivity implements
         return builder;
     }
 
-    // Helper method similar to PreviewParamsUtil.getCaptureParamsBuilder()
-    private CaptureParamsBuilder getCaptureParamsBuilder() {
-        return new CaptureParamsBuilder()
-                .setCameraType(InstaCameraManager.getInstance().getCameraType())
-                .setRenderModelType(InstaCameraManager.getInstance().getSupportRenderModelType())
-                .setMediaOffset(InstaCameraManager.getInstance().getMediaOffset())
-                .setMediaOffsetV2(InstaCameraManager.getInstance().getMediaOffsetV2())
-                .setMediaOffsetV3(InstaCameraManager.getInstance().getMediaOffsetV3())
-                .setCameraSelfie(InstaCameraManager.getInstance().isCameraSelfie())
-                .setGyroTimeStamp(InstaCameraManager.getInstance().getGyroTimeStamp())
-                .setBatteryType(InstaCameraManager.getInstance().getBatteryType());
-    }
-
     @Override
     public void onIdle() {
         mBtnLive.setEnabled(false);
@@ -243,6 +243,7 @@ public class LiveActivity extends AppCompatActivity implements
     public void onLivePushStarted() {
         isLiveStreamActive = true;
         Toast.makeText(this, "Live stream started", Toast.LENGTH_SHORT).show();
+        updateStreamInfo("LIVE STREAMING");
     }
 
     @Override
@@ -250,6 +251,7 @@ public class LiveActivity extends AppCompatActivity implements
         isLiveStreamActive = false;
         mBtnLive.setChecked(false);
         Toast.makeText(this, "Live stream finished", Toast.LENGTH_SHORT).show();
+        updateStreamInfo("Stream ended");
         stopLiveStreamWithService();
     }
 
@@ -258,7 +260,15 @@ public class LiveActivity extends AppCompatActivity implements
         isLiveStreamActive = false;
         mBtnLive.setChecked(false);
         Toast.makeText(this, "Live stream error: " + desc, Toast.LENGTH_LONG).show();
+        updateStreamInfo("Stream error");
         stopLiveStreamWithService();
+    }
+
+    private void updateStreamInfo(String status) {
+        runOnUiThread(() -> {
+            findViewById(R.id.tv_stream_info).setVisibility(android.view.View.VISIBLE);
+            ((android.widget.TextView) findViewById(R.id.tv_stream_info)).setText(status);
+        });
     }
 
     @Override

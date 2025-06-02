@@ -45,7 +45,7 @@
             android:id="@+id/btn_start_streaming"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:text="Start Streaming"
+            android:text="Live"
             android:textSize="18sp"
             android:textStyle="bold"
             android:padding="20dp"
