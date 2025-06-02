@@ -1,8 +1,11 @@
 package com.example.wozway;
 
 import com.arashivision.graphicpath.render.source.AssetInfo;
+import com.arashivision.graphicpath.render.util.OffsetUtil;
 import com.arashivision.insta360.basemedia.asset.WindowCropInfo;
 import com.arashivision.insta360.basemedia.model.offset.OffsetData;
+import com.arashivision.insta360.basemedia.util.OffsetUtils;
+import com.arashivision.onecamera.OneDriverInfo;
 import com.arashivision.sdkcamera.camera.InstaCameraManager;
 import com.arashivision.sdkmedia.player.capture.CaptureParamsBuilder;
 
@@ -41,15 +44,45 @@ public class PreviewParamsUtil {
 
     public static OffsetData getPlayerOffsetData(AssetInfo assetInfo) {
         if (assetInfo == null) {
-            return null;
+            return new OffsetData(
+                    InstaCameraManager.getInstance().getMediaOffset(),
+                    InstaCameraManager.getInstance().getMediaOffsetV2(),
+                    InstaCameraManager.getInstance().getMediaOffsetV3(),
+                    null
+            );
         }
 
-        // Simple implementation - just create with the basic offsets
-        return new OffsetData(
-                InstaCameraManager.getInstance().getMediaOffset(),
-                InstaCameraManager.getInstance().getMediaOffsetV2(),
-                InstaCameraManager.getInstance().getMediaOffsetV3(),
-                null
-        );
+        OffsetUtil.OffsetConvertOptions options = new OffsetUtil.OffsetConvertOptions();
+
+        switch (InstaCameraManager.getInstance().getOffsetState()) {
+            case OneDriverInfo.Options.OffsetState.SPHERE_PROTECT:
+            case OneDriverInfo.Options.OffsetState.PROTECT_A:
+                options.enableProtectiveShellSphere = true;
+                break;
+            case OneDriverInfo.Options.OffsetState.DIVING_WATER:
+                options.enableDivingWater = true;
+                break;
+            case OneDriverInfo.Options.OffsetState.PROTECT_S:
+                options.enableProtectiveShell = true;
+                break;
+            case OneDriverInfo.Options.OffsetState.PROTECT_AUTO:
+                switch (InstaCameraManager.getInstance().getOffsetDetectedType()) {
+                    case OneDriverInfo.Options.OffsetDetectedType.AUTO_A:
+                        options.enableProtectiveShellSphere = true;
+                        break;
+                    case OneDriverInfo.Options.OffsetDetectedType.AUTO_S:
+                        options.enableProtectiveShell = true;
+                        break;
+                    case OneDriverInfo.Options.OffsetDetectedType.AUTO_AS:
+                        options.enableAverageShell = true;
+                        break;
+                }
+                break;
+        }
+
+        return OffsetUtils.convertOffset(
+                assetInfo,
+                new OffsetData(InstaCameraManager.getInstance().getMediaOffset(), InstaCameraManager.getInstance().getMediaOffsetV2(), InstaCameraManager.getInstance().getMediaOffsetV3(), null),
+                options);
     }
 }
