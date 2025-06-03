@@ -723,13 +723,26 @@ paths:
   # Audio stream from browser microphone
   wizard:
     source: publisher
-    # Allow publishing audio from browser
     overridePublisher: yes
-    # Enable recording for this path (fixed - must include %path)
     record: yes
     recordPath: ./recordings/%path/%Y-%m-%d_%H-%M-%S-%f
-    # No special restrictions - allow any client to publish
     
-  # Settings under path "all_others" are applied to all paths that
-  # do not match another entry.
+  # Destination for transcoded stream - this is what gets recorded
+  "live/stream_web":
+    record: yes
+    recordPath: ./recordings/%path/%Y-%m-%d_%H-%M-%S-%f
+  
+  # Your Android app publishes here - no recording
+  "live/stream":
+    source: publisher
+    runOnReady: >
+      ffmpeg -i rtmp://localhost:3001/$MTX_PATH
+      -c:v copy
+      -c:a libopus
+      -b:a 128k
+      -preset ultrafast
+      -tune zerolatency
+      -f rtsp rtsp://localhost:8554/live/stream_web
+    runOnReadyRestart: yes
+    
   all_others:
