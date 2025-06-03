@@ -18,8 +18,8 @@ public class SettingsActivity extends AppCompatActivity {
     private static final String PREF_RENDERING_MODE = "rendering_mode";
 
     // Default values
-    private static final String DEFAULT_RTMP_ADDRESS = "rtmp://192.168.1.216:1935/live/stream";
-    private static final RenderingMode DEFAULT_RENDERING_MODE = RenderingMode.EQUIRECTILINEAR;
+    private static final String DEFAULT_RTMP_ADDRESS = "rtmp://farlab.infosci.cornell.edu:3001/live/stream";
+    private static final RenderingMode DEFAULT_RENDERING_MODE = RenderingMode.DUAL_FISHEYE;
 
     private EditText etRtmpAddress;
     private Spinner spinnerRenderingMode;

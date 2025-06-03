@@ -28,7 +28,7 @@
         android:id="@+id/et_rtmp_address"
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
-        android:hint="rtmp://localhost:1935/live"
+        android:hint="@string/rtmp_farlab_infosci_cornell_edu_3001_live_stream"
         android:inputType="textUri"
         android:background="@android:drawable/edit_text"
         android:padding="12dp"
