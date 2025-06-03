@@ -1,12 +1,19 @@
+// Configuration
+const streamDomain = 'http://farlab.infosci.cornell.edu:8889';
+const incomingStreamPath = '/live/stream/';
+const micStreamName = 'wizard';
+
+// Elements
 const video = document.getElementById('video');
 const message = document.getElementById('message');
+const micButton = document.getElementById('micButton');
+
+// State
 let defaultControls = false;
+let isMicStreaming = false;
+let micPublisher = null;
 
-let streamDomain = 'http://farlab.infosci.cornell.edu:8889/live/stream/'; // testing locally
-// let streamDomain = window.location.href; // production
-
-
-
+// Helper functions
 const setMessage = (str) => {
     if (str !== '') {
         video.controls = false;
@@ -18,7 +25,6 @@ const setMessage = (str) => {
 
 const parseBoolString = (str, defaultVal) => {
     str = (str || '');
-
     if (['1', 'yes', 'true'].includes(str.toLowerCase())) {
         return true;
     }
@@ -37,11 +43,85 @@ const loadAttributesFromQuery = () => {
     defaultControls = video.controls;
 };
 
+// Microphone functions
+const setMicStatus = (state) => {
+    micButton.className = state;
+};
+
+const startMicStreaming = async () => {
+    try {
+        setMicStatus('loading');
+
+        const stream = await navigator.mediaDevices.getUserMedia({
+            audio: {
+                autoGainControl: true,
+                echoCancellation: true,
+                noiseSuppression: true
+            },
+            video: false
+        });
+
+        const whipUrl = `${streamDomain}/${micStreamName}/whip`;
+        
+        micPublisher = new MediaMTXWebRTCPublisher({
+            url: whipUrl,
+            stream: stream,
+            videoCodec: '',
+            videoBitrate: 0,
+            audioCodec: 'opus/48000',
+            audioBitrate: 64,
+            audioVoice: true,
+            onError: (err) => {
+                console.error('Mic streaming error:', err);
+                setMicStatus('error');
+                setTimeout(() => {
+                    setMicStatus('');
+                    isMicStreaming = false;
+                }, 2000);
+            },
+            onConnected: () => {
+                setMicStatus('active');
+            }
+        });
+
+        isMicStreaming = true;
+
+    } catch (err) {
+        console.error('Microphone access failed:', err);
+        setMicStatus('error');
+        setTimeout(() => {
+            setMicStatus('');
+            isMicStreaming = false;
+        }, 2000);
+    }
+};
+
+const stopMicStreaming = () => {
+    if (micPublisher) {
+        micPublisher.close();
+        micPublisher = null;
+    }
+    
+    isMicStreaming = false;
+    setMicStatus('');
+};
+
+// Event listeners
+micButton.addEventListener('click', () => {
+    if (isMicStreaming) {
+        stopMicStreaming();
+    } else {
+        startMicStreaming();
+    }
+});
+
+// Initialize
 window.addEventListener('DOMContentLoaded', () => {
     loadAttributesFromQuery();
 
+    // Start receiving video/audio stream
     new MediaMTXWebRTCReader({
-        url: new URL('whep', streamDomain) + window.location.search,
+        url: new URL('whep', streamDomain + incomingStreamPath) + window.location.search,
         onError: (err) => {
             setMessage(err);
         },
@@ -50,4 +130,9 @@ window.addEventListener('DOMContentLoaded', () => {
             video.srcObject = evt.streams[0];
         },
     });
+
+    // Check if WebRTC is supported for microphone
+    if (!navigator.mediaDevices) {
+        micButton.style.display = 'none';
+    }
 });
