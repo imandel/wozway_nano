@@ -1,5 +1,5 @@
 // Configuration
-const streamDomain = 'http://farlab.infosci.cornell.edu:8889';
+const streamDomain = 'https://farlab.infosci.cornell.edu:3010';
 const incomingStreamPath = '/live/stream_web/';
 const micStreamName = 'wizard';
 
