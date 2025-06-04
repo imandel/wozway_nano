@@ -7,12 +7,13 @@ import android.app.Service;
 import android.content.Intent;
 import android.os.IBinder;
 import android.os.PowerManager;
+import android.util.Log;
 
 import androidx.annotation.Nullable;
 import androidx.core.app.NotificationCompat;
 
 public class LiveStreamService extends Service {
-
+    private static final String TAG = "LiveStreamService";
     private static final String CHANNEL_ID = "LIVE_STREAM_CHANNEL";
     private static final int NOTIFICATION_ID = 1002;
 
@@ -26,6 +27,9 @@ public class LiveStreamService extends Service {
     private PowerManager.WakeLock wakeLock;
     private boolean isStreaming = false;
 
+    // WebRTC Audio Manager
+    private WebRTCAudioManager audioManager;
+
     @Nullable
     @Override
     public IBinder onBind(Intent intent) {
@@ -35,12 +39,19 @@ public class LiveStreamService extends Service {
     @Override
     public void onCreate() {
         super.onCreate();
+        Log.d(TAG, "LiveStreamService created");
+
         createNotificationChannel();
         acquireWakeLock();
+
+        // Initialize WebRTC audio manager
+        audioManager = new WebRTCAudioManager(this);
     }
 
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
+        Log.d(TAG, "LiveStreamService onStartCommand: " + (intent != null ? intent.getAction() : "null"));
+
         // CRITICAL: Start foreground immediately to avoid crash
         startForeground(NOTIFICATION_ID, createNotification("Starting live stream...", true).build());
 
@@ -62,17 +73,46 @@ public class LiveStreamService extends Service {
     }
 
     private void startLiveStreamService(String rtmpUrl, int fps, int bitrate) {
+        Log.d(TAG, "Starting live stream service - RTMP: " + rtmpUrl);
+
         isStreaming = true;
+
+        // Start WebRTC audio reception
+        try {
+            audioManager.startAudio();
+            Log.d(TAG, "WebRTC audio started successfully");
+        } catch (Exception e) {
+            Log.e(TAG, "Failed to start WebRTC audio", e);
+            // Continue with video streaming even if audio fails
+        }
 
         // Update notification to show active streaming
         NotificationManager notificationManager = getSystemService(NotificationManager.class);
         if (notificationManager != null) {
-            notificationManager.notify(NOTIFICATION_ID, createNotification("Live streaming to: " + getShortUrl(rtmpUrl), true).build());
+            String message = "Live streaming to: " + getShortUrl(rtmpUrl);
+            if (audioManager.isAudioActive()) {
+                message += " (with audio)";
+            }
+            notificationManager.notify(NOTIFICATION_ID, createNotification(message, true).build());
         }
+
+        Log.d(TAG, "Live stream service started successfully");
     }
 
     private void stopLiveStreamService() {
+        Log.d(TAG, "Stopping live stream service");
+
         isStreaming = false;
+
+        // Stop WebRTC audio
+        try {
+            if (audioManager != null) {
+                audioManager.stopAudio();
+                Log.d(TAG, "WebRTC audio stopped successfully");
+            }
+        } catch (Exception e) {
+            Log.e(TAG, "Error stopping WebRTC audio", e);
+        }
 
         // Update notification to show stopped state
         NotificationManager notificationManager = getSystemService(NotificationManager.class);
@@ -83,6 +123,8 @@ public class LiveStreamService extends Service {
         // Stop foreground service after a short delay
         stopForeground(true);
         stopSelf();
+
+        Log.d(TAG, "Live stream service stopped");
     }
 
     private void createNotificationChannel() {
@@ -91,7 +133,7 @@ public class LiveStreamService extends Service {
                 "Live Stream Service",
                 NotificationManager.IMPORTANCE_LOW
         );
-        channel.setDescription("Keeps live stream active when screen is locked");
+        channel.setDescription("Keeps live stream and audio active when screen is locked");
         channel.enableLights(false);
         channel.enableVibration(false);
         channel.setShowBadge(false);
@@ -156,18 +198,37 @@ public class LiveStreamService extends Service {
 
     @Override
     public void onDestroy() {
-        super.onDestroy();
+        Log.d(TAG, "LiveStreamService destroyed");
+
+        // Clean up audio manager
+        if (audioManager != null) {
+            audioManager.stopAudio();
+            audioManager = null;
+        }
+
         releaseWakeLock();
         stopForeground(true);
+
+        super.onDestroy();
     }
 
     @Override
     public void onTaskRemoved(Intent rootIntent) {
+        Log.d(TAG, "Task removed");
         super.onTaskRemoved(rootIntent);
+
         if (isStreaming) {
+            // Restart service if streaming is active
             Intent restartService = new Intent(getApplicationContext(), this.getClass());
             restartService.setAction(ACTION_START_LIVE);
             getApplicationContext().startForegroundService(restartService);
         }
+    }
+
+    /**
+     * Get audio manager for status checking
+     */
+    public WebRTCAudioManager getAudioManager() {
+        return audioManager;
     }
 }
