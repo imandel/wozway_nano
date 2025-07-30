@@ -464,7 +464,7 @@ pathDefaults:
   # It can be can be a relative path (i.e. /otherstream) or an absolute RTSP URL.
   fallback:
   # Route original absolute timestamps of RTSP and WebRTC frames, instead of replacing them.
-  useAbsoluteTimestamp: false
+  useAbsoluteTimestamp: true
 
   ###############################################
   # Default path settings -> Record
@@ -488,7 +488,7 @@ pathDefaults:
   recordSegmentDuration: 1h
   # Delete segments after this timespan.
   # Set to 0s to disable automatic deletion.
-  recordDeleteAfter: 1d
+  recordDeleteAfter: 0s
 
   ###############################################
   # Default path settings -> Publisher source (when source is "publisher")
