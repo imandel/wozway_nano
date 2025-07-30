@@ -15,4 +15,6 @@
 - [ ] [360° video player](https://transloadit.com/blog/2023/08/360-video-player/)
 - [ ] send TTS to phone, play audio
 - [ ] remove all hardcoded urls
+- [ ] check audio synchronization to merge wizard with video
+- [ ] share insta360 and phone audio so headphones handle noise cancelation
 
