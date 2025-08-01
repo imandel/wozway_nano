@@ -99,6 +99,17 @@
                 android:value="livestreaming" />
         </service>
 
+        <!-- Sensor streaming background service -->
+        <service
+            android:name=".SensorStreamingService"
+            android:enabled="true"
+            android:exported="false"
+            android:foregroundServiceType="specialUse">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="sensorstreaming" />
+        </service>
+
     </application>
 
 </manifest>

@@ -26,8 +26,10 @@ public class LiveActivity extends AppCompatActivity implements
         IPreviewStatusListener, ILiveStatusListener, ICameraChangedCallback {
 
     private ToggleButton mBtnLive;
+    private ToggleButton mBtnSensorStream;
     private InstaCapturePlayerView mCapturePlayerView;
     private boolean isLiveStreamActive = false;
+    private boolean isSensorStreamActive = false;
 
     // Stream settings - will be loaded from your settings
     private String rtmpUrl;
@@ -36,6 +38,9 @@ public class LiveActivity extends AppCompatActivity implements
     private static final int STREAM_HEIGHT = 960;
     private static final int STREAM_FPS = 24;
     private static final int BITRATE = 8;
+    
+    // Sensor streaming
+    private String currentStreamId;
 
     @Override
     protected void onCreate(@Nullable Bundle savedInstanceState) {
@@ -71,6 +76,15 @@ public class LiveActivity extends AppCompatActivity implements
                 startLiveStreamWithService();
             } else {
                 stopLiveStreamWithService();
+            }
+        });
+
+        mBtnSensorStream = findViewById(R.id.btn_sensor_stream);
+        mBtnSensorStream.setOnClickListener(v -> {
+            if (mBtnSensorStream.isChecked()) {
+                startSensorStreamWithService();
+            } else {
+                stopSensorStreamWithService();
             }
         });
 
@@ -147,6 +161,11 @@ public class LiveActivity extends AppCompatActivity implements
     }
 
     private void startLiveStreamWithService() {
+        // Generate stream ID for synchronized streaming
+        if (currentStreamId == null) {
+            currentStreamId = generateStreamId();
+        }
+
         // Start foreground service first
         Intent serviceIntent = new Intent(this, LiveStreamService.class);
         serviceIntent.putExtra(LiveStreamService.EXTRA_RTMP_URL, rtmpUrl);
@@ -157,6 +176,12 @@ public class LiveActivity extends AppCompatActivity implements
 
         // Then start the actual live stream
         startLiveStream();
+        
+        // Auto-start sensor streaming if not already active
+        if (!isSensorStreamActive) {
+            mBtnSensorStream.setChecked(true);
+            startSensorStreamWithService();
+        }
     }
 
     private void stopLiveStreamWithService() {
@@ -167,6 +192,12 @@ public class LiveActivity extends AppCompatActivity implements
         Intent serviceIntent = new Intent(this, LiveStreamService.class);
         serviceIntent.setAction(LiveStreamService.ACTION_STOP_LIVE);
         startService(serviceIntent);
+        
+        // Auto-stop sensor streaming when video stops
+        if (isSensorStreamActive) {
+            mBtnSensorStream.setChecked(false);
+            stopSensorStreamWithService();
+        }
     }
 
     private void startLiveStream() {
@@ -182,6 +213,37 @@ public class LiveActivity extends AppCompatActivity implements
     private void stopLiveStream() {
         InstaCameraManager.getInstance().stopLive();
         isLiveStreamActive = false;
+    }
+
+    private void startSensorStreamWithService() {
+        if (currentStreamId == null) {
+            currentStreamId = generateStreamId();
+        }
+
+        // Start sensor streaming service
+        Intent serviceIntent = new Intent(this, SensorStreamingService.class);
+        serviceIntent.putExtra(SensorStreamingService.EXTRA_STREAM_ID, currentStreamId);
+        serviceIntent.setAction(SensorStreamingService.ACTION_START_STREAMING);
+        startForegroundService(serviceIntent);
+
+        isSensorStreamActive = true;
+        updateStreamInfo("Sensor streaming started");
+        Toast.makeText(this, "Sensor streaming started", Toast.LENGTH_SHORT).show();
+    }
+
+    private void stopSensorStreamWithService() {
+        // Stop sensor streaming service
+        Intent serviceIntent = new Intent(this, SensorStreamingService.class);
+        serviceIntent.setAction(SensorStreamingService.ACTION_STOP_STREAMING);
+        startService(serviceIntent);
+
+        isSensorStreamActive = false;
+        updateStreamInfo("Sensor streaming stopped");
+        Toast.makeText(this, "Sensor streaming stopped", Toast.LENGTH_SHORT).show();
+    }
+
+    private String generateStreamId() {
+        return "stream-" + System.currentTimeMillis();
     }
 
     private boolean isCameraConnected() {
@@ -303,6 +365,9 @@ public class LiveActivity extends AppCompatActivity implements
             if (isLiveStreamActive) {
                 stopLiveStreamWithService();
             }
+            if (isSensorStreamActive) {
+                stopSensorStreamWithService();
+            }
             InstaCameraManager.getInstance().closePreviewStream();
             InstaCameraManager.getInstance().setPreviewStatusChangedListener(null);
             mCapturePlayerView.destroy();
@@ -314,9 +379,12 @@ public class LiveActivity extends AppCompatActivity implements
         super.onDestroy();
         InstaCameraManager.getInstance().unregisterCameraChangedCallback(this);
 
-        // Ensure service is stopped when activity is destroyed
-        Intent serviceIntent = new Intent(this, LiveStreamService.class);
-        stopService(serviceIntent);
+        // Ensure services are stopped when activity is destroyed
+        Intent liveServiceIntent = new Intent(this, LiveStreamService.class);
+        stopService(liveServiceIntent);
+        
+        Intent sensorServiceIntent = new Intent(this, SensorStreamingService.class);
+        stopService(sensorServiceIntent);
     }
 
     // Unused callback methods

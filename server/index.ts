@@ -73,7 +73,7 @@ function validateSensorData(data: any): data is SensorData {
 
     // Optional activity validation
     if (data.activity) {
-        const validActivities = ['walking', 'running', 'biking', 'driving', 'still', 'unknown'];
+        const validActivities = ['IN_VEHICLE', 'ON_BICYCLE', 'ON_FOOT', 'RUNNING', 'STILL', 'WALKING', 'TILTING', 'UNKNOWN'];
         if (!validActivities.includes(data.activity)) {
             return false;
         }

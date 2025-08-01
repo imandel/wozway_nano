@@ -54,6 +54,12 @@ dependencies {
     implementation 'com.yanzhenjie.permission:support:2.0.1'
     implementation 'com.github.angads25:filepicker:1.1.1'
 
+    // Sensor streaming dependencies
+    implementation 'com.squareup.okhttp3:okhttp:4.12.0'
+    implementation 'com.google.android.gms:play-services-location:21.0.1'
+    implementation 'com.google.android.gms:play-services-activity-recognition:16.0.0'
+    implementation 'com.google.code.gson:gson:2.10.1'
+
     // Insta360 SDK dependencies - EXACT VERSION FROM DEMO
     implementation 'com.arashivision.sdk:sdkcamera:1.8.0_build_11'
     implementation 'com.arashivision.sdk:sdkmedia:1.8.0_build_11'

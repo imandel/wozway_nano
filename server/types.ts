@@ -14,7 +14,7 @@ export interface IMUData {
   mag?: [number, number, number];   // x, y, z magnetometer (optional)
 }
 
-export type ActivityType = 'walking' | 'running' | 'biking' | 'driving' | 'still' | 'unknown';
+export type ActivityType = 'IN_VEHICLE' | 'ON_BICYCLE' | 'ON_FOOT' | 'RUNNING' | 'STILL' | 'WALKING' | 'TILTING' | 'UNKNOWN';
 
 export interface SensorData {
   streamId: string;
