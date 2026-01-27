@@ -231,43 +231,54 @@ const server = Bun.serve({
 
     websocket: {
         open(ws) {
-            const { streamId, type, connectionId } = ws.data as WebSocketData;
+    const { streamId, type, connectionId } = ws.data as WebSocketData;
 
-            const connInfo: ConnectionInfo = {
-                streamId,
-                type,
-                connectionId,
-                connectedAt: new Date()
-            };
+    const connInfo: ConnectionInfo = {
+        streamId,
+        type,
+        connectionId,
+        connectedAt: new Date()
+    };
 
-            connections.set(ws, connInfo);
+    connections.set(ws, connInfo);
 
-            console.log(`WebSocket opened: ID=${connectionId}, Stream=${streamId}, Type=${type}`);
-            console.log(`Total connections: ${connections.size}`);
+    console.log(`WebSocket opened: ID=${connectionId}, Stream=${streamId}, Type=${type}`);
+    console.log(`Total connections: ${connections.size}`);
 
-            // Start a new stream session if this is a publisher and no session exists
-            if (type === 'publisher' && !streamSessions.has(streamId)) {
-                startStreamSession(streamId);
-            }
-
-            // Add viewer to existing session if it exists
-            if (type === 'viewer') {
-                const session = streamSessions.get(streamId);
-                if (session) {
-                    session.viewers.add(ws);
+    // Start a new stream session if this is a publisher and no session exists
+    if (type === 'publisher' && !streamSessions.has(streamId)) {
+        startStreamSession(streamId).then(session => {
+            // Add any existing viewers to this new session
+            connections.forEach((conn, connWs) => {
+                if (conn.streamId === streamId && conn.type === 'viewer') {
+                    session.viewers.add(connWs);
+                    console.log(`Added existing viewer (ID: ${conn.connectionId}) to session`);
                 }
-            }
+            });
+        });
+    }
 
-            const welcomeMessage: ConnectionEstablishedMessage = {
-                type: "connection_established",
-                connectionId,
-                streamId,
-                message: "Connected to sensor server",
-                timestamp: Date.now()
-            };
+    // Add viewer to existing session if it exists
+    if (type === 'viewer') {
+        const session = streamSessions.get(streamId);
+        if (session) {
+            session.viewers.add(ws);
+            console.log(`Added viewer (ID: ${connectionId}) to existing session`);
+        } else {
+            console.log(`No active session yet for viewer (ID: ${connectionId}), will be added when publisher connects`);
+        }
+    }
 
-            sendMessage(ws, welcomeMessage);
-        },
+    const welcomeMessage: ConnectionEstablishedMessage = {
+        type: "connection_established",
+        connectionId,
+        streamId,
+        message: "Connected to sensor server",
+        timestamp: Date.now()
+    };
+
+    sendMessage(ws, welcomeMessage);
+},
 
         message(ws, message) {
             const connInfo = connections.get(ws);
