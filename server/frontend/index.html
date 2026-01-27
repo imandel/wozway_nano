@@ -99,19 +99,24 @@
         }
 
         @keyframes spin {
-            from { transform: rotate(0deg); }
-            to { transform: rotate(360deg); }
+            from {
+                transform: rotate(0deg);
+            }
+
+            to {
+                transform: rotate(360deg);
+            }
         }
     </style>
-    <script defer src="./reader.js"></script>
-    <script defer src="./publisher.js"></script>
-    <script defer src="./main.js"></script>
+    <script defer src="/publisher.js"></script>
+    <script defer src="/reader.js"></script>
+    <script type="module" defer src="./main.js"></script>
 </head>
 
 <body>
     <video id="video"></video>
     <div id="message"></div>
-    
+
     <div id="controls">
         <button id="micButton" title="Toggle Microphone">
         </button>

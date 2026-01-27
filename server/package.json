@@ -3,13 +3,16 @@
   "module": "index.ts",
   "type": "module",
   "scripts": {
-    "start": "bun main.js",
-    "dev": "bun --watch index.js",
-    "test": "bun test"
+    "dev": "bun run dev:backend & bun run dev:vite",
+    "dev:all": "bun run dev:mediamtx & bun run dev:backend & bun run dev:vite",
+    "dev:backend": "bun run --watch index.ts",
+    "dev:vite": "vite",
+    "dev:mediamtx": "mediamtx mediamtx.yml"
   },
   "private": true,
   "devDependencies": {
-    "@types/bun": "latest"
+    "@types/bun": "latest",
+    "vite": "^7.3.1"
   },
   "peerDependencies": {
     "typescript": "^5"

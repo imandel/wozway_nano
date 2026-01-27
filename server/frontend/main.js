@@ -1,7 +1,15 @@
 // Configuration
-const streamDomain = 'https://farlab.infosci.cornell.edu:3010';
-const incomingStreamPath = '/live/stream_web/';
+const streamDomain = import.meta.env.VITE_MEDIAMTX_DOMAIN;
+
+const params = new URLSearchParams(window.location.search);
+const streamPath = params.get('stream') || 'live/stream_web';
+const incomingStreamPath = `/${streamPath}/`;
 const micStreamName = 'wizard';
+
+console.log('Configuration:', {
+    streamDomain,
+    mode: import.meta.env.MODE
+});
 
 // Elements
 const video = document.getElementById('video');
