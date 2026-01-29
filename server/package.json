@@ -16,5 +16,10 @@
   },
   "peerDependencies": {
     "typescript": "^5"
+  },
+  "dependencies": {
+    "@turf/distance": "^7.3.3",
+    "maplibre-gl": "^5.17.0",
+    "reconnecting-websocket": "^4.4.0"
   }
 }

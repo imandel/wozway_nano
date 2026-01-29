@@ -1,5 +1,6 @@
 <!DOCTYPE html>
 <html>
+
 <head>
     <title>Local Publisher</title>
     <meta charset="utf-8">
@@ -11,7 +12,7 @@
             padding: 0;
         }
 
-        body { 
+        body {
             font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
             line-height: 1.5;
             color: #333;
@@ -60,7 +61,8 @@
             font-weight: 500;
         }
 
-        input, select {
+        input,
+        select {
             padding: 6px 10px;
             border: 1px solid #ccc;
             font-size: 14px;
@@ -177,11 +179,12 @@
         }
     </style>
 </head>
+
 <body>
     <div class="container">
         <h1>Local Publisher</h1>
         <p>Test environment for webcam streaming and sensor data simulation</p>
-        
+
         <div class="section">
             <h2>Configuration</h2>
             <div class="config" id="configDisplay">Loading...</div>
@@ -197,10 +200,10 @@
                 <label>Sensor Rate</label>
                 <select id="sensorRate">
                     <option value="50">20 Hz (50ms)</option>
-                    <option value="100" selected>10 Hz (100ms)</option>
+                    <option value="100">10 Hz (100ms)</option>
                     <option value="200">5 Hz (200ms)</option>
                     <option value="500">2 Hz (500ms)</option>
-                    <option value="1000">1 Hz (1s)</option>
+                    <option value="1000" selected>1 Hz (1s)</option>
                 </select>
             </div>
             <div>
@@ -213,7 +216,7 @@
             <h2>Status</h2>
             <div class="status inactive" id="videoStatus">Video: Not started</div>
             <div class="status inactive" id="sensorStatus">Sensors: Not started</div>
-            
+
             <div class="stats" id="stats" style="display: none;">
                 <div>Video Bitrate: <span id="videoBitrate">~2000</span> kbps</div>
                 <div>Sensor Messages: <span id="sensorCount">0</span></div>
@@ -234,14 +237,14 @@
     </div>
 
     <script src="/publisher.js"></script>
-    
+
     <script type="module">
         const config = {
             mediamtxDomain: import.meta.env.VITE_MEDIAMTX_DOMAIN,
             sensorServerUrl: import.meta.env.VITE_SENSOR_SERVER_URL,
             mode: import.meta.env.MODE
         };
-        
+
         document.getElementById('configDisplay').innerHTML = `
             <div>MediaMTX: ${config.mediamtxDomain}</div>
             <div>Sensor Server: ${config.sensorServerUrl}</div>
@@ -272,7 +275,7 @@
             console.log(message);
         }
 
-        window.clearLog = function() {
+        window.clearLog = function () {
             document.getElementById('log').innerHTML = '';
         }
 
@@ -293,8 +296,8 @@
                 streamId: streamId,
                 timestamp: Date.now(),
                 location: {
-                    lat: 42.4440 + (Math.random() - 0.5) * 0.001,
-                    lng: -76.4814 + (Math.random() - 0.5) * 0.001,
+                    lat: 40.756 + (Math.random() - 0.5) * 0.001,
+                    lng: -73.955 + (Math.random() - 0.5) * 0.001,
                     speed: Math.random() * 5,
                     bearing: Math.random() * 360,
                     accuracy: 3 + Math.random() * 5
@@ -320,25 +323,25 @@
             try {
                 const streamId = document.getElementById('streamId').value;
                 const sensorRate = parseInt(document.getElementById('sensorRate').value);
-                
+
                 log('Starting publisher');
                 log('Stream ID: ' + streamId);
 
                 updateStatus(videoStatus, 'Video: Requesting camera access', 'connecting');
-                
+
                 mediaStream = await navigator.mediaDevices.getUserMedia({
                     video: { width: { ideal: 1280 }, height: { ideal: 720 } },
                     audio: true
                 });
-                
+
                 localVideo.srcObject = mediaStream;
                 log('Camera access granted', 'success');
-                
+
                 const whipUrl = `${config.mediamtxDomain}/${streamId}/whip`;
                 log('Connecting to MediaMTX: ' + whipUrl);
-                
+
                 updateStatus(videoStatus, 'Video: Connecting to MediaMTX', 'connecting');
-                
+
                 videoPublisher = new MediaMTXWebRTCPublisher({
                     url: whipUrl,
                     stream: mediaStream,
@@ -356,53 +359,53 @@
                         updateStatus(videoStatus, 'Video: Streaming', 'active');
                     }
                 });
-                
+
                 const wsUrl = `${config.sensorServerUrl}/?stream=${streamId}&type=publisher`;
                 log('Connecting to sensor server: ' + wsUrl);
-                
+
                 updateStatus(sensorStatus, 'Sensors: Connecting', 'connecting');
-                
+
                 sensorWs = new WebSocket(wsUrl);
-                
+
                 sensorWs.onopen = () => {
                     log('Sensor WebSocket connected', 'success');
                     updateStatus(sensorStatus, 'Sensors: Streaming', 'active');
-                    
+
                     sensorCount = 0;
                     startTime = Date.now();
                     statsDiv.style.display = 'block';
-                    
+
                     sensorInterval = setInterval(() => {
                         const mockData = generateMockSensorData(streamId);
                         sensorWs.send(JSON.stringify(mockData));
                         sensorCount++;
                     }, sensorRate);
-                    
+
                     statsInterval = setInterval(updateStats, 1000);
-                    
+
                     log('Sending sensor data every ' + sensorRate + 'ms', 'success');
                 };
-                
+
                 sensorWs.onerror = () => {
                     log('Sensor WebSocket error', 'error');
                     updateStatus(sensorStatus, 'Sensors: Error', 'error');
                 };
-                
+
                 sensorWs.onclose = () => {
                     log('Sensor WebSocket closed');
                     updateStatus(sensorStatus, 'Sensors: Disconnected', 'inactive');
                 };
-                
+
                 sensorWs.onmessage = (event) => {
                     const data = JSON.parse(event.data);
                     if (data.type === 'connection_established') {
                         log('Server connection ID: ' + data.connectionId, 'success');
                     }
                 };
-                
+
                 startBtn.disabled = true;
                 stopBtn.disabled = false;
-                
+
             } catch (err) {
                 log('Failed to start: ' + err.message, 'error');
                 updateStatus(videoStatus, 'Video: Error', 'error');
@@ -412,7 +415,7 @@
 
         stopBtn.addEventListener('click', () => {
             log('Stopping publisher');
-            
+
             if (sensorInterval) clearInterval(sensorInterval);
             if (statsInterval) clearInterval(statsInterval);
             if (sensorWs) sensorWs.close();
@@ -420,19 +423,20 @@
             if (mediaStream) {
                 mediaStream.getTracks().forEach(track => track.stop());
             }
-            
+
             localVideo.srcObject = null;
             updateStatus(videoStatus, 'Video: Stopped', 'inactive');
             updateStatus(sensorStatus, 'Sensors: Stopped', 'inactive');
             statsDiv.style.display = 'none';
-            
+
             startBtn.disabled = false;
             stopBtn.disabled = true;
-            
+
             log('Publisher stopped', 'success');
         });
 
         log('Ready. Click Start Publishing to begin.');
     </script>
 </body>
+
 </html>

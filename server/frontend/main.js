@@ -1,10 +1,18 @@
+import maplibregl from 'maplibre-gl';
+import 'maplibre-gl/dist/maplibre-gl.css';
+import ReconnectingWebSocket from 'reconnecting-websocket';
+import { distance } from "@turf/distance";
+import { point } from "@turf/helpers";
+
 // Configuration
 const streamDomain = import.meta.env.VITE_MEDIAMTX_DOMAIN;
-
+const sensorServerUrl = import.meta.env.VITE_SENSOR_SERVER_URL;
 const params = new URLSearchParams(window.location.search);
 const streamPath = params.get('stream') || 'live/stream_web';
 const incomingStreamPath = `/${streamPath}/`;
 const micStreamName = 'wizard';
+const GPS_DISTANCE_THRESHOLD_METERS = 5
+const GPS_MIN_POINTS_BEFORE_FILTERING = 3
 
 console.log('Configuration:', {
     streamDomain,
@@ -70,7 +78,7 @@ const startMicStreaming = async () => {
         });
 
         const whipUrl = `${streamDomain}/${micStreamName}/whip`;
-        
+
         micPublisher = new MediaMTXWebRTCPublisher({
             url: whipUrl,
             stream: stream,
@@ -109,7 +117,7 @@ const stopMicStreaming = () => {
         micPublisher.close();
         micPublisher = null;
     }
-    
+
     isMicStreaming = false;
     setMicStatus('');
 };
@@ -144,3 +152,235 @@ window.addEventListener('DOMContentLoaded', () => {
         micButton.style.display = 'none';
     }
 });
+
+// Map
+
+const map = new maplibregl.Map({
+    container: 'map',
+    style: 'https://tiles.openfreemap.org/styles/bright',
+    center: [-73.955, 40.756],
+    zoom: 14
+});
+
+const gpsTrail = {
+    'type': 'FeatureCollection',
+    'features': [{
+        'type': 'Feature',
+        'geometry': {
+            'type': 'LineString',
+            'coordinates': []
+        }
+    }]
+};
+
+
+let currentPosition = null;
+let lastTrailPoint = null;
+
+map.on('load', () => {
+    // Add GPS trail source
+    map.addSource('gps-trail', {
+        'type': 'geojson',
+        'data': gpsTrail
+    });
+
+    // Add GPS trail line
+    map.addLayer({
+        'id': 'gps-trail-line',
+        'type': 'line',
+        'source': 'gps-trail',
+        'layout': {
+            'line-cap': 'round',
+            'line-join': 'round'
+        },
+        'paint': {
+            'line-color': '#3b82f6',
+            'line-width': 4,
+            'line-opacity': 0.8
+        }
+    });
+
+    // Add trail shadow for depth
+    map.addLayer({
+        'id': 'gps-trail-shadow',
+        'type': 'line',
+        'source': 'gps-trail',
+        'layout': {
+            'line-cap': 'round',
+            'line-join': 'round'
+        },
+        'paint': {
+            'line-color': '#000',
+            'line-width': 6,
+            'line-opacity': 0.2,
+            'line-blur': 2
+        }
+    }, 'gps-trail-line');
+
+    map.addSource('current-position', {
+        'type': 'geojson',
+        'data': {
+            'type': 'FeatureCollection',
+            'features': []
+        }
+    });
+
+    map.addLayer({
+        'id': 'current-position-outer',
+        'type': 'circle',
+        'source': 'current-position',
+        'paint': {
+            'circle-radius': 12,
+            'circle-color': '#ffffff',
+            'circle-opacity': 1
+        }
+    });
+
+    map.addLayer({
+        'id': 'current-position-inner',
+        'type': 'circle',
+        'source': 'current-position',
+        'paint': {
+            'circle-radius': 8,
+            'circle-color': '#3b82f6',
+            'circle-opacity': 1
+        }
+    });
+
+
+});
+
+const sensorWs = new ReconnectingWebSocket(`${sensorServerUrl}/?stream=${streamPath}&type=viewer`, [], {
+    maxRetries: 10,
+    reconnectionDelayGrowFactor: 1.3,
+    maxReconnectionDelay: 10000,
+    minReconnectionDelay: 1000,
+    connectionTimeout: 4000,
+});
+sensorWs.onmessage = (event) => {
+    try {
+        const message = JSON.parse(event.data);
+
+        if (message.type === 'sensor_update' && message.data && message.data.location) {
+            const { lat, lng } = message.data.location;
+            const coords = gpsTrail.features[0].geometry.coordinates;
+
+            // Determine if we should add this point to the trail
+            let shouldAddToTrail = false;
+
+            if (coords.length < GPS_MIN_POINTS_BEFORE_FILTERING) {
+                // Always add initial points
+                shouldAddToTrail = true;
+            } else if (lastTrailPoint) {
+                // Check distance from last added trail point
+                const from = point(lastTrailPoint);
+                const to = point([lng, lat]);
+                const dist = distance(from, to, { units: 'meters' });
+
+                if (dist >= GPS_DISTANCE_THRESHOLD_METERS) {
+                    shouldAddToTrail = true;
+                }
+            }
+
+            // Update trail if needed
+            if (shouldAddToTrail) {
+                coords.push([lng, lat]);
+                lastTrailPoint = [lng, lat];
+
+                if (map.getSource('gps-trail')) {
+                    map.getSource('gps-trail').setData(gpsTrail);
+                }
+            }
+
+            // Always update current position marker
+            if (!currentPosition) {
+                map.flyTo({
+                    center: [lng, lat],
+                    zoom: 15,
+                    essential: true
+                });
+            }
+
+            addGPSPoint(lng, lat);
+        }
+    } catch (err) {
+        console.error('Error processing sensor data:', err);
+    }
+};
+
+sensorWs.onerror = (error) => {
+    console.error('Sensor WebSocket error:', error);
+};
+
+sensorWs.onclose = () => {
+    console.log('Sensor WebSocket closed');
+};
+
+
+let isFollowing = true;
+let userInteractionTimeout = null;
+
+map.on('mousedown', () => {
+    isFollowing = false;
+    clearRecenterButton();
+});
+
+map.on('touchstart', () => {
+    isFollowing = false;
+    clearRecenterButton();
+});
+
+// Also detect zoom/pan
+map.on('dragstart', () => {
+    isFollowing = false;
+    clearRecenterButton();
+});
+
+// Show re-center button when not following
+function clearRecenterButton() {
+    const recenterBtn = document.getElementById('recenter-btn');
+    if (recenterBtn) {
+        recenterBtn.style.display = 'block';
+    }
+}
+
+document.getElementById('recenter-btn').addEventListener('click', () => {
+    isFollowing = true;
+    document.getElementById('recenter-btn').style.display = 'none';
+
+    // Fly to current position
+    if (currentPosition) {
+        map.flyTo({
+            center: currentPosition,
+            zoom: 15,
+            duration: 1000
+        });
+    }
+});
+
+
+
+function addGPSPoint(lng, lat) {
+    currentPosition = [lng, lat];
+    if (map.getSource('current-position')) {
+        map.getSource('current-position').setData({
+            'type': 'FeatureCollection',
+            'features': [{
+                'type': 'Feature',
+                'geometry': {
+                    'type': 'Point',
+                    'coordinates': [lng, lat]
+                }
+            }]
+        });
+    }
+
+
+    if (isFollowing) {
+        map.easeTo({
+            center: [lng, lat],
+            duration: 700, // Smooth animation
+            essential: true
+        });
+    }
+}
