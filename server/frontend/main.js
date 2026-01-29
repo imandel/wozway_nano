@@ -384,3 +384,152 @@ function addGPSPoint(lng, lat) {
         });
     }
 }
+
+
+// WIZARD SPEAK
+// WIZARD SPEAK
+
+const PHRASES_KEY = 'commonPhrases';
+let currentPhrases = [];
+
+const phrasesTextarea = document.getElementById('phrases-textarea');
+const sayingsFileInput = document.getElementById('sayings');
+const applyButton = document.getElementById('apply-phrases');
+const resetButton = document.getElementById('reset-phrases');
+const phraseButtonsContainer = document.getElementById('phrase-buttons');
+const phrasesDetails = document.getElementById('phrases-details');
+
+function loadPhrasesFromStorage() {
+    const stored = localStorage.getItem(PHRASES_KEY);
+    if (stored) {
+        try {
+            currentPhrases = JSON.parse(stored);
+            phrasesTextarea.value = currentPhrases.join('\n');
+            renderPhraseButtons();
+
+            // Close details if we have stored phrases
+            if (currentPhrases.length > 0) {
+                phrasesDetails.open = false;
+            }
+        } catch (e) {
+            console.error('Failed to load phrases from localStorage:', e);
+        }
+    }
+}
+
+function savePhrasesToStorage(phrases) {
+    localStorage.setItem(PHRASES_KEY, JSON.stringify(phrases));
+}
+
+// Handle file upload
+sayingsFileInput.addEventListener('change', (e) => {
+    const file = e.target.files[0];
+    if (file && file.type === 'text/plain') {
+        const reader = new FileReader();
+        reader.onload = (event) => {
+            phrasesTextarea.value = event.target.result;
+        };
+        reader.readAsText(file);
+    }
+});
+
+function renderPhraseButtons() {
+    // Clear all buttons
+    phraseButtonsContainer.innerHTML = '';
+
+    // Create new buttons
+    currentPhrases.forEach(phrase => {
+        const button = document.createElement('button');
+        button.className = 'action-button';
+        button.textContent = phrase;
+        button.onclick = () => handlePhraseClick(button);
+        phraseButtonsContainer.appendChild(button);
+    });
+}
+
+function handlePhraseClick(button) {
+    const text = button.textContent;
+    console.log('Phrase clicked:', text);
+
+    // Add visual feedback (only if it's an actual button element)
+    if (button.classList) {
+        button.classList.add('clicked');
+        setTimeout(() => {
+            button.classList.remove('clicked');
+        }, 500);
+    }
+}
+
+applyButton.addEventListener('click', () => {
+    // Get text from textarea
+    const text = phrasesTextarea.value;
+
+    // Split by lines and filter out empty lines
+    const phrases = text.split('\n')
+        .map(line => line.trim())
+        .filter(line => line.length > 0);
+
+    // Update current phrases
+    currentPhrases = phrases;
+
+    // Save to localStorage
+    savePhrasesToStorage(currentPhrases);
+
+    // Render buttons
+    renderPhraseButtons();
+
+    // Close details
+    phrasesDetails.open = false;
+});
+
+resetButton.addEventListener('click', () => {
+    // Clear textarea
+    phrasesTextarea.value = '';
+
+    // Clear file input
+    sayingsFileInput.value = '';
+
+    // Clear phrases
+    currentPhrases = [];
+
+    // Clear localStorage
+    localStorage.removeItem(PHRASES_KEY);
+
+    // Clear all buttons
+    phraseButtonsContainer.innerHTML = '';
+});
+
+loadPhrasesFromStorage();
+
+// CHAT INPUT
+const chatInput = document.getElementById('chat-input');
+const chatMessagesContainer = document.getElementById('chat-messages');
+
+// Handle chat input
+chatInput.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') {
+        const text = chatInput.value.trim();
+        
+        if (text.length > 0) {
+            // Call the same handler
+            handlePhraseClick({ textContent: text });
+            
+            // Create button
+            addChatButton(text);
+            
+            // Clear input
+            chatInput.value = '';
+        }
+    }
+});
+
+// Add chat button (prepend so newest is at top)
+function addChatButton(text) {
+    const button = document.createElement('button');
+    button.className = 'action-button';
+    button.textContent = text;
+    button.onclick = () => handlePhraseClick(button);
+    
+    // Insert at the beginning (newest first)
+    chatMessagesContainer.insertBefore(button, chatMessagesContainer.firstChild);
+}

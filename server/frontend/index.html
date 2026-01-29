@@ -8,34 +8,71 @@
     <script defer src="/reader.js"></script>
     <script type="module" defer src="./main.js"></script>
     <link rel="stylesheet" href="style.css">
-
 </head>
 
 <body>
+    <!-- Top Half: Video (full width) -->
     <div id="video-container">
         <video id="video"></video>
         <div id="message"></div>
         <div id="controls">
-            <button id="micButton" title="Toggle Microphone">
-            </button>
+            <button id="micButton" title="Toggle Microphone"></button>
         </div>
     </div>
-    <div id="wizard-panel">
-        <div id="speak">
-            <h3>Wizard</h3>
-            <details>
-                <summary>Common Phrases</summary>
-                Upload a plain text file with each phrase on a new line.
-                <br>
-                <label for="sayings">Input File:</label>
-                <input type="file" id="sayings" name="sayings" accept="text/plain, .txt" />
-                <br>
-                <textarea  rows="5" cols="55">hi</textarea>
-            </details>
 
+    <div id="bottom-container">
+        <div id="left-panel">
+            <div class="wizard-column">
+                <h3 class="column-header">Chat</h3>
+                <div class="column-content">
+                    <div class="chat-input-container">
+                        <input type="text" id="chat-input" placeholder="Press Enter to speak..." />
+                    </div>
+                     <div class="button-list" id="chat-messages">
+                    </div>
+                </div>
+            </div>
+
+            <div class="wizard-column">
+                <h3 class="column-header">Common Phrases</h3>
+                <div class="column-content">
+                    <details open id="phrases-details">
+                        <summary>Manage Phrases</summary>
+                        <div class="phrases-content">
+                            <p class="phrases-description">
+                                Upload a text file or edit phrases directly.
+                            </p>
+
+                            <div class="form-group">
+                                <label for="sayings">Upload File:</label>
+                                <input type="file" id="sayings" accept="text/plain, .txt" />
+                            </div>
+
+                            <div class="form-group">
+                                <label for="phrases-textarea">Edit Phrases:</label>
+                                <textarea id="phrases-textarea" rows="8" placeholder="One phrase per line...">hi
+hello
+good morning
+thank you</textarea>
+                            </div>
+
+                            <div class="button-group">
+                                <button class="btn-reset" id="reset-phrases">Reset</button>
+                                <button class="btn-apply" id="apply-phrases">Apply</button>
+                            </div>
+                        </div>
+                    </details>
+                    <div class="button-list" id="phrase-buttons"></div>
+                </div>
+            </div>
         </div>
-        <div id="map"></div>
-        <button id="recenter-btn" style="display: none;">Re-center</button>
+
+        <div id="right-panel">
+            <div class="column-content map-content">
+                <div id="map"></div>
+                <button id="recenter-btn" style="display: none;">Re-center</button>
+            </div>
+        </div>
     </div>
 </body>
 
