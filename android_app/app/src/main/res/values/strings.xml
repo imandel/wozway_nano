@@ -1,4 +1,0 @@
-<resources>
-    <string name="app_name">wozway</string>
-    <string name="rtmp_farlab_infosci_cornell_edu_3001_live_stream">rtmp://farlab.infosci.cornell.edu:3001/live/stream</string>
-</resources>
