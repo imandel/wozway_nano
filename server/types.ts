@@ -76,11 +76,12 @@ export interface DeviceState {
 // COMMANDS (from Wizard to Device)
 // =============================================================================
 
-export type CommandAction = 
+export type CommandAction =
   | 'connect_camera'
   | 'disconnect_camera'
   | 'start_stream'
   | 'stop_stream'
+  | 'shutdown_camera'
   | 'speak';
 
 export interface Command {
@@ -132,8 +133,8 @@ export interface PongMessage {
   timestamp: number;
 }
 
-export type OutgoingMessage = 
-  | ConnectionEstablishedMessage 
+export type OutgoingMessage =
+  | ConnectionEstablishedMessage
   | DeviceConnectedMessage
   | DeviceDisconnectedMessage
   | DeviceState

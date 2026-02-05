@@ -54,7 +54,6 @@ const setMessage = (str) => {
     if (str !== '') {
         video.controls = false;
     } else {
-        w
         video.controls = defaultControls;
     }
     message.innerText = str;
@@ -511,8 +510,8 @@ window.addEventListener('DOMContentLoaded', () => {
     });
 
     document.getElementById('btn-shutdown-camera')?.addEventListener('click', () => {
-    window.wizardCommands.shutdownCamera();
-});
+        window.wizardCommands.shutdownCamera();
+    });
 
     // Initialize UI state
     updateDeviceStatusUI();

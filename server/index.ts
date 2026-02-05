@@ -212,7 +212,7 @@ function validateCommand(data: any): data is Command {
     if (typeof data !== 'object' || data === null) return false;
     if (data.type !== 'command') return false;
 
-    const validActions = ['connect_camera', 'disconnect_camera', 'start_stream', 'stop_stream', 'speak'];
+    const validActions = ['connect_camera', 'disconnect_camera', 'start_stream', 'shutdown_camera', 'stop_stream', 'speak'];
     if (!validActions.includes(data.action)) return false;
 
     if (data.action === 'speak' && typeof data.text !== 'string') return false;
