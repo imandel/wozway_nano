@@ -11,15 +11,17 @@ import { point } from "@turf/helpers";
 const streamDomain = import.meta.env.VITE_MEDIAMTX_DOMAIN;
 const sensorServerUrl = import.meta.env.VITE_SENSOR_SERVER_URL;
 const params = new URLSearchParams(window.location.search);
-const streamPath = params.get('stream') || 'live/stream_web';
-const incomingStreamPath = `/${streamPath}/`;
+const videoStreamPath = params.get('stream') || 'live/stream_web';
+const wsStreamPath = params.get('wsStream') || 'live/stream';
+const incomingStreamPath = `/${videoStreamPath}/`;
 const GPS_DISTANCE_THRESHOLD_METERS = 5;
 const GPS_MIN_POINTS_BEFORE_FILTERING = 3;
 
 console.log('Configuration:', {
     streamDomain,
     sensorServerUrl,
-    streamPath,
+    videoStreamPath,
+    wsStreamPath,
     mode: import.meta.env.MODE
 });
 
@@ -52,6 +54,7 @@ const setMessage = (str) => {
     if (str !== '') {
         video.controls = false;
     } else {
+        w
         video.controls = defaultControls;
     }
     message.innerText = str;
@@ -78,7 +81,7 @@ const loadAttributesFromQuery = () => {
 // =============================================================================
 
 const sensorWs = new ReconnectingWebSocket(
-    `${sensorServerUrl}/?stream=${streamPath}&type=wizard`,
+    `${sensorServerUrl}/?stream=${wsStreamPath}&type=wizard`,  // Use wsStreamPath
     [],
     {
         maxRetries: 10,
@@ -114,6 +117,7 @@ window.wizardCommands = {
     startStream: () => sendCommand('start_stream'),
     stopStream: () => sendCommand('stop_stream'),
     speak: (text) => sendCommand('speak', { text }),
+    shutdownCamera: () => sendCommand('shutdown_camera'),
 };
 
 sensorWs.onopen = () => {
@@ -199,6 +203,7 @@ function updateDeviceStatusUI() {
     const streamStatus = document.getElementById('stream-status');
     const summaryCameraBattery = document.getElementById('summary-camera-battery');
     const summaryPhoneBattery = document.getElementById('summary-phone-battery');
+    const shutdownBtn = document.getElementById('btn-shutdown-camera');
 
     // Device connection indicator
     if (deviceDot) {
@@ -230,6 +235,10 @@ function updateDeviceStatusUI() {
         if (val) val.textContent = deviceState.phoneBattery !== null
             ? `${deviceState.phoneBattery}%`
             : '--';
+    }
+
+    if (shutdownBtn) {
+        shutdownBtn.disabled = !deviceState.connected || deviceState.camera === 'disconnected';
     }
 
     // Update button states
@@ -500,6 +509,10 @@ window.addEventListener('DOMContentLoaded', () => {
     document.getElementById('btn-stop-stream')?.addEventListener('click', () => {
         window.wizardCommands.stopStream();
     });
+
+    document.getElementById('btn-shutdown-camera')?.addEventListener('click', () => {
+    window.wizardCommands.shutdownCamera();
+});
 
     // Initialize UI state
     updateDeviceStatusUI();
