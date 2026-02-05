@@ -27,12 +27,99 @@ export interface SensorData {
   confidence?: number;         // Activity confidence 0-100
 }
 
-export interface LoggedSensorData {
-  video_ms: number | null;    // Milliseconds since stream started (null if not streaming)
-  timestamp: number;          // Original client timestamp
-  server_timestamp: number;   // Server timestamp when data was received
+// =============================================================================
+// UNIFIED LOG ENTRY ENVELOPE
+// =============================================================================
+//
+// Every line in the JSONL file follows this envelope structure.
+// `type` discriminates the entry kind. All entries have `server_timestamp`.
+// Entries originating from the device also have `timestamp` (phone clock)
+// and `video_ms` (offset from stream start, null if not streaming).
+//
+
+export type LogEntryType =
+  | 'session_header'
+  | 'sensor'
+  | 'stream_lifecycle'
+  | 'speech_event'
+  | 'video_segment'
+  | 'device_event'
+  | 'mediamtx_hook';
+
+/** Base fields present on every log entry */
+interface LogEntryBase {
+  type: LogEntryType;
+  server_timestamp: number;
+}
+
+/** Fields present on entries that originate from the device */
+interface DeviceOriginFields {
+  timestamp: number;          // Phone clock (System.currentTimeMillis)
+  video_ms: number | null;    // ms since stream start, null if not streaming
+}
+
+// --- Concrete log entry types ---
+
+export interface SessionHeaderEntry extends LogEntryBase {
+  type: 'session_header';
+  session_id: string;
+  stream_id: string;
+  created_at: string;         // ISO 8601
+}
+
+export interface SensorLogEntry extends LogEntryBase, DeviceOriginFields {
+  type: 'sensor';
   data: SensorData;
 }
+
+export interface StreamLifecycleEntry extends LogEntryBase, Partial<DeviceOriginFields> {
+  type: 'stream_lifecycle';
+  event: 'starting' | 'live' | 'stopping' | 'idle' | 'error';
+  stream_start_time?: number | null;   // Phone's streamStartTime (epoch ms)
+  clock_offset?: number | null;        // server_timestamp - stream_start_time
+  camera_state?: string;
+  error_message?: string;
+}
+
+export interface SpeechEventEntry extends LogEntryBase, DeviceOriginFields {
+  type: 'speech_event';
+  event: 'started' | 'done' | 'error';
+  text: string;
+}
+
+export interface VideoSegmentEntry extends LogEntryBase {
+  type: 'video_segment';
+  event: 'create' | 'complete';
+  segment_path: string;
+  mtx_path: string;
+  duration?: string;          // Only on 'complete', from $MTX_SEGMENT_DURATION
+}
+
+export interface DeviceEventEntry extends LogEntryBase {
+  type: 'device_event';
+  event: 'connected' | 'disconnected';
+  connection_id?: number;
+}
+
+export interface MediaMTXHookEntry extends LogEntryBase {
+  type: 'mediamtx_hook';
+  event: 'stream_ready' | 'stream_not_ready';
+  mtx_path: string;
+  source_type?: string;
+  source_id?: string;
+}
+
+export type LogEntry =
+  | SessionHeaderEntry
+  | SensorLogEntry
+  | StreamLifecycleEntry
+  | SpeechEventEntry
+  | VideoSegmentEntry
+  | DeviceEventEntry
+  | MediaMTXHookEntry;
+
+// Keep the old type as an alias for backward compat in case anything references it
+export type LoggedSensorData = SensorLogEntry;
 
 // =============================================================================
 // CONNECTION TYPES
@@ -73,6 +160,17 @@ export interface DeviceState {
 }
 
 // =============================================================================
+// SPEECH EVENT (from Device)
+// =============================================================================
+
+export interface SpeechEvent {
+  type: 'speech_event';
+  event: 'started' | 'done' | 'error';
+  text: string;
+  timestamp: number;              // Phone clock
+}
+
+// =============================================================================
 // COMMANDS (from Wizard to Device)
 // =============================================================================
 
@@ -88,6 +186,24 @@ export interface Command {
   type: 'command';
   action: CommandAction;
   text?: string;  // Required for 'speak' action
+}
+
+// =============================================================================
+// MEDIAMTX HOOK PAYLOADS (from curl in mediamtx.yml)
+// =============================================================================
+
+export interface SegmentHookPayload {
+  event: 'create' | 'complete';
+  path: string;                   // $MTX_PATH
+  segmentPath: string;            // $MTX_SEGMENT_PATH
+  duration?: string;              // $MTX_SEGMENT_DURATION (only on complete)
+}
+
+export interface StreamHookPayload {
+  event: 'ready' | 'not_ready';
+  path: string;                   // $MTX_PATH
+  sourceType?: string;            // $MTX_SOURCE_TYPE
+  sourceId?: string;              // $MTX_SOURCE_ID
 }
 
 // =============================================================================
@@ -141,7 +257,8 @@ export type OutgoingMessage =
   | SensorUpdateMessage
   | ErrorMessage
   | PongMessage
-  | Command;
+  | Command
+  | { type: string; [key: string]: any };  // For speech_event broadcasts etc.
 
 // =============================================================================
 // SESSION & SERVER CONFIG
@@ -154,6 +271,8 @@ export interface StreamSession {
   startTimestamp: number;           // Server timestamp when session started
   streamStartTime: number | null;   // Device timestamp when RTMP started (for video_ms)
   logFilePath: string | null;
+  logFileWriter: any | null;        // Bun file writer for append-only logging
+  headerWritten: boolean;           // Whether session_header has been written
   wizards: Set<any>;                // Set of wizard WebSocket connections
   device: any | null;               // Device WebSocket connection
 }

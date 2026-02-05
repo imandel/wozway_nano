@@ -4,12 +4,15 @@ import type {
     OutgoingMessage,
     ServerConfig,
     StreamSession,
-    LoggedSensorData,
     DeviceState,
     SensorData,
     Command,
+    LogEntry,
+    SpeechEvent,
+    SegmentHookPayload,
+    StreamHookPayload,
 } from './types';
-import { mkdir, exists } from 'fs/promises';
+import { mkdir, exists, appendFile } from 'fs/promises';
 import { join } from 'path';
 
 // =============================================================================
@@ -113,7 +116,8 @@ async function createLogFile(streamId: string, sessionId: string): Promise<strin
         if (!await exists(streamDir)) {
             await mkdir(streamDir, { recursive: true });
         }
-        const logFilePath = join(streamDir, `${sessionId}_sensors.jsonl`);
+        const logFilePath = join(streamDir, `${sessionId}_events.jsonl`);
+        // Create empty file
         await Bun.write(logFilePath, '');
         return logFilePath;
     } catch (error) {
@@ -133,6 +137,8 @@ function getOrCreateSession(streamId: string): StreamSession {
             startTimestamp: Date.now(),
             streamStartTime: null,
             logFilePath: null,
+            logFileWriter: null,
+            headerWritten: false,
             wizards: new Set(),
             device: null,
         };
@@ -142,43 +148,72 @@ function getOrCreateSession(streamId: string): StreamSession {
     return session;
 }
 
-async function logSensorData(session: StreamSession, sensorData: SensorData, videoMs: number | null): Promise<void> {
-    // Create log file on first sensor data if not exists
-    if (!session.logFilePath) {
-        session.logFilePath = await createLogFile(session.streamId, session.sessionId);
-        if (session.logFilePath) {
-            console.log(`Sensor log: ${session.logFilePath}`);
-        }
-    }
-
-    if (!session.logFilePath) return;
-
-    const logEntry: LoggedSensorData = {
-        video_ms: videoMs,
-        timestamp: sensorData.timestamp,
-        server_timestamp: Date.now(),
-        data: sensorData
-    };
-
-    try {
-        const logLine = JSON.stringify(logEntry) + '\n';
-        const existingContent = await Bun.file(session.logFilePath).text().catch(() => '');
-        await Bun.write(session.logFilePath, existingContent + logLine);
-    } catch (error) {
-        console.error(`Failed to write to log file:`, error);
-    }
-}
-
 function endSession(streamId: string): void {
     const session = streamSessions.get(streamId);
     if (session) {
         const duration = Date.now() - session.startTimestamp;
         console.log(`Ended session: ${streamId} (${Math.floor(duration / 1000)}s)`);
         if (session.logFilePath) {
-            console.log(`Sensor log saved: ${session.logFilePath}`);
+            console.log(`Event log saved: ${session.logFilePath}`);
         }
+        // Writer will be garbage collected; appendFile doesn't hold a handle
         streamSessions.delete(streamId);
     }
+}
+
+// =============================================================================
+// UNIFIED LOG WRITER
+// =============================================================================
+
+/**
+ * Append a log entry to the session's JSONL file.
+ * Creates the file and writes the session header on first call.
+ * Uses appendFile for true append-only writes (no read-then-write).
+ */
+async function writeLogEntry(session: StreamSession, entry: LogEntry): Promise<void> {
+    // Create log file on first write if not exists
+    if (!session.logFilePath) {
+        session.logFilePath = await createLogFile(session.streamId, session.sessionId);
+        if (session.logFilePath) {
+            console.log(`Event log: ${session.logFilePath}`);
+        }
+    }
+
+    if (!session.logFilePath) return;
+
+    // Write session header as first entry
+    if (!session.headerWritten) {
+        const header: LogEntry = {
+            type: 'session_header',
+            server_timestamp: session.startTimestamp,
+            session_id: session.sessionId,
+            stream_id: session.streamId,
+            created_at: session.startTime.toISOString(),
+        };
+        try {
+            await appendFile(session.logFilePath, JSON.stringify(header) + '\n');
+            session.headerWritten = true;
+        } catch (error) {
+            console.error('Failed to write session header:', error);
+            return;
+        }
+    }
+
+    // Write the actual entry
+    try {
+        await appendFile(session.logFilePath, JSON.stringify(entry) + '\n');
+    } catch (error) {
+        console.error('Failed to write log entry:', error);
+    }
+}
+
+/**
+ * Compute video_ms for a given device timestamp.
+ * Returns null if stream hasn't started or timestamp is missing.
+ */
+function computeVideoMs(session: StreamSession, deviceTimestamp: number | undefined): number | null {
+    if (!session.streamStartTime || !deviceTimestamp) return null;
+    return deviceTimestamp - session.streamStartTime;
 }
 
 // =============================================================================
@@ -233,6 +268,15 @@ function validateDeviceState(data: any): data is DeviceState {
     return true;
 }
 
+function validateSpeechEvent(data: any): data is SpeechEvent {
+    if (typeof data !== 'object' || data === null) return false;
+    if (data.type !== 'speech_event') return false;
+    if (!['started', 'done', 'error'].includes(data.event)) return false;
+    if (typeof data.text !== 'string') return false;
+    if (typeof data.timestamp !== 'number') return false;
+    return true;
+}
+
 // =============================================================================
 // HEARTBEAT
 // =============================================================================
@@ -261,7 +305,7 @@ function startHeartbeatChecker(): void {
 // MESSAGE HANDLERS
 // =============================================================================
 
-function handleDeviceMessage(ws: any, connInfo: ConnectionInfo, data: any): void {
+async function handleDeviceMessage(ws: any, connInfo: ConnectionInfo, data: any): Promise<void> {
     const { streamId } = connInfo;
 
     // Heartbeat
@@ -274,6 +318,9 @@ function handleDeviceMessage(ws: any, connInfo: ConnectionInfo, data: any): void
     if (data.type === 'device_state' && validateDeviceState(data)) {
         const session = getOrCreateSession(streamId);
 
+        // --- Stream lifecycle logging ---
+        const prevStreamState = session.streamStartTime !== null ? 'live' : 'idle';
+
         // Capture stream start time for video_ms calculation
         if (data.streamStartTime && !session.streamStartTime) {
             session.streamStartTime = data.streamStartTime;
@@ -284,6 +331,33 @@ function handleDeviceMessage(ws: any, connInfo: ConnectionInfo, data: any): void
         if (data.stream === 'idle' || data.stream === 'error') {
             session.streamStartTime = null;
         }
+
+        // Log stream lifecycle transitions
+        const streamEvent = data.stream as 'starting' | 'live' | 'stopping' | 'idle' | 'error';
+        const lifecycleEntry: LogEntry = {
+            type: 'stream_lifecycle',
+            server_timestamp: Date.now(),
+            event: streamEvent,
+            camera_state: data.camera,
+        };
+
+        // Add device-origin fields when available
+        if (data.timestamp) {
+            (lifecycleEntry as any).timestamp = data.timestamp;
+            (lifecycleEntry as any).video_ms = computeVideoMs(session, data.timestamp);
+        }
+
+        // On stream going live, record the critical sync point
+        if (data.stream === 'live' && data.streamStartTime) {
+            lifecycleEntry.stream_start_time = data.streamStartTime;
+            lifecycleEntry.clock_offset = Date.now() - data.streamStartTime;
+        }
+
+        if (data.stream === 'error' && data.error) {
+            lifecycleEntry.error_message = data.error;
+        }
+
+        writeLogEntry(session, lifecycleEntry);
 
         // Broadcast to wizards
         broadcastToWizards(streamId, {
@@ -304,15 +378,19 @@ function handleDeviceMessage(ws: any, connInfo: ConnectionInfo, data: any): void
         }
 
         const session = getOrCreateSession(streamId);
+        const videoMs = computeVideoMs(session, sensorData.timestamp);
 
-        // Calculate video_ms
-        let videoMs: number | null = null;
-        if (session.streamStartTime && sensorData.timestamp) {
-            videoMs = sensorData.timestamp - session.streamStartTime;
-        }
+        // Log with unified envelope
+        const sensorEntry: LogEntry = {
+            type: 'sensor',
+            server_timestamp: Date.now(),
+            timestamp: sensorData.timestamp,
+            video_ms: videoMs,
+            data: sensorData,
+        };
+        writeLogEntry(session, sensorEntry);
 
-        // Log and broadcast
-        logSensorData(session, sensorData, videoMs);
+        // Broadcast to wizards
         broadcastToWizards(streamId, {
             type: 'sensor_update',
             video_ms: videoMs,
@@ -323,6 +401,36 @@ function handleDeviceMessage(ws: any, connInfo: ConnectionInfo, data: any): void
         if (sensorData.location) {
             console.log(`GPS: ${sensorData.location.lat.toFixed(6)}, ${sensorData.location.lng.toFixed(6)}`);
         }
+        return;
+    }
+
+    // Speech events from device TTS
+    if (validateSpeechEvent(data)) {
+        const session = getOrCreateSession(streamId);
+        const videoMs = computeVideoMs(session, data.timestamp);
+
+        console.log(`Speech ${data.event}: "${data.text}" (video_ms: ${videoMs})`);
+
+        // Log to JSONL
+        const speechEntry: LogEntry = {
+            type: 'speech_event',
+            server_timestamp: Date.now(),
+            timestamp: data.timestamp,
+            video_ms: videoMs,
+            event: data.event,
+            text: data.text,
+        };
+        writeLogEntry(session, speechEntry);
+
+        // Broadcast to wizards so dashboard can show feedback
+        broadcastToWizards(streamId, {
+            type: 'speech_event',
+            event: data.event,
+            text: data.text,
+            video_ms: videoMs,
+            timestamp: Date.now(),
+        });
+
         return;
     }
 
@@ -358,13 +466,115 @@ function handleWizardMessage(ws: any, connInfo: ConnectionInfo, data: any): void
 }
 
 // =============================================================================
+// MEDIAMTX HOOK HANDLERS
+// =============================================================================
+
+/**
+ * Handle segment create/complete hooks from MediaMTX.
+ * Maps the MTX path back to a stream session and logs the segment info.
+ */
+async function handleSegmentHook(payload: SegmentHookPayload): Promise<void> {
+    // Map MTX path to our stream ID
+    // MediaMTX records on "live/stream_web", our sessions are keyed on "live/stream"
+    // We need to find the active session - typically there's one device streaming
+    const streamId = findStreamIdForMtxPath(payload.path);
+    if (!streamId) {
+        console.warn(`Segment hook: no active session for MTX path "${payload.path}"`);
+        return;
+    }
+
+    const session = streamSessions.get(streamId);
+    if (!session) return;
+
+    const entry: LogEntry = {
+        type: 'video_segment',
+        server_timestamp: Date.now(),
+        event: payload.event,
+        segment_path: payload.segmentPath,
+        mtx_path: payload.path,
+    };
+
+    if (payload.event === 'complete' && payload.duration) {
+        entry.duration = payload.duration;
+    }
+
+    console.log(`Video segment ${payload.event}: ${payload.segmentPath}`);
+    await writeLogEntry(session, entry);
+}
+
+/**
+ * Handle stream ready/not_ready hooks from MediaMTX.
+ */
+async function handleStreamHook(payload: StreamHookPayload): Promise<void> {
+    const streamId = findStreamIdForMtxPath(payload.path);
+    if (!streamId) {
+        // For the raw RTMP path, the stream ID matches directly
+        // Try the path itself
+        const session = streamSessions.get(payload.path);
+        if (session) {
+            const entry: LogEntry = {
+                type: 'mediamtx_hook',
+                server_timestamp: Date.now(),
+                event: payload.event === 'ready' ? 'stream_ready' : 'stream_not_ready',
+                mtx_path: payload.path,
+                source_type: payload.sourceType,
+                source_id: payload.sourceId,
+            };
+            console.log(`MediaMTX ${payload.event}: ${payload.path} (${payload.sourceType})`);
+            await writeLogEntry(session, entry);
+        } else {
+            console.log(`MediaMTX ${payload.event}: ${payload.path} (no session)`);
+        }
+        return;
+    }
+
+    const session = streamSessions.get(streamId);
+    if (!session) return;
+
+    const entry: LogEntry = {
+        type: 'mediamtx_hook',
+        server_timestamp: Date.now(),
+        event: payload.event === 'ready' ? 'stream_ready' : 'stream_not_ready',
+        mtx_path: payload.path,
+        source_type: payload.sourceType,
+        source_id: payload.sourceId,
+    };
+
+    console.log(`MediaMTX ${payload.event}: ${payload.path} (${payload.sourceType})`);
+    await writeLogEntry(session, entry);
+}
+
+/**
+ * Find our internal stream ID that corresponds to a MediaMTX path.
+ * MediaMTX records on "live/stream_web" but our sessions are keyed on "live/stream".
+ * This also handles direct matches.
+ */
+function findStreamIdForMtxPath(mtxPath: string): string | null {
+    // Direct match
+    if (streamSessions.has(mtxPath)) return mtxPath;
+
+    // The transcoded path "live/stream_web" maps to session "live/stream"
+    // Strip the "_web" suffix as a convention
+    const basePath = mtxPath.replace(/_web$/, '');
+    if (streamSessions.has(basePath)) return basePath;
+
+    // Fallback: find any active session with a device connected
+    // (handles cases where path naming doesn't follow convention)
+    for (const [streamId, session] of streamSessions) {
+        if (session.device) return streamId;
+    }
+
+    return null;
+}
+
+// =============================================================================
 // SERVER
 // =============================================================================
 
 const server = Bun.serve({
     port: config.port,
 
-    fetch(req, server) {
+    async fetch(req, server) {
         const url = new URL(req.url);
 
         // WebSocket upgrade
@@ -393,6 +603,49 @@ const server = Bun.serve({
 
             return new Response("WebSocket upgrade failed", { status: 400 });
         }
+
+        // =====================================================================
+        // HTTP HOOK ENDPOINTS (called by MediaMTX via curl)
+        // =====================================================================
+
+        // Segment hook: POST /hooks/segment
+        if (url.pathname === "/hooks/segment" && req.method === "POST") {
+            try {
+                const payload: SegmentHookPayload = await req.json();
+                if (!payload.event || !payload.path || !payload.segmentPath) {
+                    return new Response("Missing required fields", { status: 400 });
+                }
+                // Fire and forget - don't block MediaMTX
+                handleSegmentHook(payload).catch(err =>
+                    console.error('Error handling segment hook:', err)
+                );
+                return new Response("OK", { status: 200 });
+            } catch (error) {
+                console.error("Invalid segment hook payload:", error);
+                return new Response("Invalid JSON", { status: 400 });
+            }
+        }
+
+        // Stream hook: POST /hooks/stream
+        if (url.pathname === "/hooks/stream" && req.method === "POST") {
+            try {
+                const payload: StreamHookPayload = await req.json();
+                if (!payload.event || !payload.path) {
+                    return new Response("Missing required fields", { status: 400 });
+                }
+                handleStreamHook(payload).catch(err =>
+                    console.error('Error handling stream hook:', err)
+                );
+                return new Response("OK", { status: 200 });
+            } catch (error) {
+                console.error("Invalid stream hook payload:", error);
+                return new Response("Invalid JSON", { status: 400 });
+            }
+        }
+
+        // =====================================================================
+        // EXISTING HTTP ENDPOINTS
+        // =====================================================================
 
         // Health check
         if (url.pathname === "/health") {
@@ -425,7 +678,8 @@ const server = Bun.serve({
                     hasDevice: !!session.device,
                     wizardCount: session.wizards.size,
                     streamStartTime: session.streamStartTime,
-                    startTime: session.startTime.toISOString()
+                    startTime: session.startTime.toISOString(),
+                    logFilePath: session.logFilePath,
                 });
             });
 
@@ -464,6 +718,14 @@ const server = Bun.serve({
                 deviceConnections.set(streamId, ws);
                 session.device = ws;
 
+                // Log device connection
+                writeLogEntry(session, {
+                    type: 'device_event',
+                    server_timestamp: Date.now(),
+                    event: 'connected',
+                    connection_id: connectionId,
+                });
+
                 // Notify wizards
                 broadcastToWizards(streamId, {
                     type: 'device_connected',
@@ -499,7 +761,7 @@ const server = Bun.serve({
             console.log(`Total connections: ${connections.size}`);
         },
 
-        message(ws, message) {
+        async message(ws, message) {
             const connInfo = connections.get(ws);
             if (!connInfo) return;
 
@@ -515,7 +777,7 @@ const server = Bun.serve({
             }
 
             if (connInfo.type === 'device') {
-                handleDeviceMessage(ws, connInfo, data);
+                await handleDeviceMessage(ws, connInfo, data);
             } else {
                 handleWizardMessage(ws, connInfo, data);
             }
@@ -532,14 +794,23 @@ const server = Bun.serve({
                 if (deviceConnections.get(streamId) === ws) {
                     deviceConnections.delete(streamId);
 
+                    // Log device disconnection
+                    const session = streamSessions.get(streamId);
+                    if (session) {
+                        session.device = null;
+                        writeLogEntry(session, {
+                            type: 'device_event',
+                            server_timestamp: Date.now(),
+                            event: 'disconnected',
+                            connection_id: connectionId,
+                        });
+                    }
+
                     broadcastToWizards(streamId, {
                         type: 'device_disconnected',
                         streamId,
                         timestamp: Date.now()
                     });
-
-                    const session = streamSessions.get(streamId);
-                    if (session) session.device = null;
                 }
 
             } else if (type === 'wizard') {
@@ -577,6 +848,10 @@ console.log(`
   WebSocket: ws://localhost:${server.port}/?stream=STREAM_ID&type=TYPE
   Health:    http://localhost:${server.port}/health
   Status:    http://localhost:${server.port}/status
+  
+  Hooks:
+    POST http://localhost:${server.port}/hooks/segment
+    POST http://localhost:${server.port}/hooks/stream
   
   Types: device | wizard
 ════════════════════════════════════════

@@ -721,30 +721,41 @@ pathDefaults:
 # for example "~^(test1|test2)$" will match both "test1" and "test2",
 # for example "~^prefix" will match all paths that start with "prefix".
 paths:
-# path for browser based video (mostly for testing)
+  # Path for browser based video (mostly for testing)
   browser:
     source: publisher
     overridePublisher: yes
     record: yes
-    recordPath: ./recordings/%path/%Y-%m-%d_%H-%M-%S-%f
+    recordPath: ./recordings/%path/%Y-%m-%d_%H-%M-%S_%s_%f
 
   # Audio stream from browser microphone
   wizard:
     source: publisher
     overridePublisher: yes
     record: yes
-    recordPath: ./recordings/%path/%Y-%m-%d_%H-%M-%S-%f
+    recordPath: ./recordings/%path/%Y-%m-%d_%H-%M-%S_%s_%f
     
   # Destination for transcoded stream - this is what gets recorded
   "live/stream_web":
     record: yes
-    recordPath: ./recordings/%path/%Y-%m-%d_%H-%M-%S-%f
+    recordPath: ./recordings/%path/%Y-%m-%d_%H-%M-%S_%s_%f
+    runOnRecordSegmentCreate: >
+      curl -s -X POST http://localhost:3002/hooks/segment
+      -H "Content-Type: application/json"
+      -d "{\"event\":\"create\",\"path\":\"$MTX_PATH\",\"segmentPath\":\"$MTX_SEGMENT_PATH\"}"
+    runOnRecordSegmentComplete: >
+      curl -s -X POST http://localhost:3002/hooks/segment
+      -H "Content-Type: application/json"
+      -d "{\"event\":\"complete\",\"path\":\"$MTX_PATH\",\"segmentPath\":\"$MTX_SEGMENT_PATH\",\"duration\":\"$MTX_SEGMENT_DURATION\"}"
   
-  # Your Android app publishes here - no recording
+  # Android app publishes here via RTMP - no recording (recorded via stream_web)
   "live/stream":
     source: publisher
     runOnReady: >
-      ffmpeg -i rtmp://localhost:3001/$MTX_PATH
+      curl -s -X POST http://localhost:3002/hooks/stream
+      -H "Content-Type: application/json"
+      -d "{\"event\":\"ready\",\"path\":\"$MTX_PATH\",\"sourceType\":\"$MTX_SOURCE_TYPE\",\"sourceId\":\"$MTX_SOURCE_ID\"}"
+      && ffmpeg -i rtmp://localhost:3001/$MTX_PATH
       -c:v copy
       -c:a libopus
       -b:a 128k
@@ -752,5 +763,9 @@ paths:
       -tune zerolatency
       -f rtsp rtsp://localhost:8554/live/stream_web
     runOnReadyRestart: yes
+    runOnNotReady: >
+      curl -s -X POST http://localhost:3002/hooks/stream
+      -H "Content-Type: application/json"
+      -d "{\"event\":\"not_ready\",\"path\":\"$MTX_PATH\"}"
     
   all_others:
