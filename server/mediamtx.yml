@@ -752,20 +752,16 @@ paths:
   "live/stream":
     source: publisher
     runOnReady: >
-      curl -s -X POST http://localhost:3002/hooks/stream
+      bash -c 'curl -s -X POST http://localhost:3002/hooks/stream
       -H "Content-Type: application/json"
-      -d "{\"event\":\"ready\",\"path\":\"$MTX_PATH\",\"sourceType\":\"$MTX_SOURCE_TYPE\",\"sourceId\":\"$MTX_SOURCE_ID\"}"
-      && ffmpeg -i rtmp://localhost:3001/$MTX_PATH
-      -c:v copy
-      -c:a libopus
-      -b:a 128k
-      -preset ultrafast
-      -tune zerolatency
-      -f rtsp rtsp://localhost:8554/live/stream_web
+      -d "{\"event\":\"ready\",\"path\":\"$MTX_PATH\",\"sourceType\":\"$MTX_SOURCE_TYPE\",\"sourceId\":\"$MTX_SOURCE_ID\"}" &
+      ffmpeg -i rtmp://localhost:3001/$MTX_PATH
+      -c:v copy -c:a libopus -b:a 128k
+      -f rtsp rtsp://localhost:8554/live/stream_web'
     runOnReadyRestart: yes
     runOnNotReady: >
       curl -s -X POST http://localhost:3002/hooks/stream
       -H "Content-Type: application/json"
       -d "{\"event\":\"not_ready\",\"path\":\"$MTX_PATH\"}"
-    
+      
   all_others:

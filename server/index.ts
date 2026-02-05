@@ -259,7 +259,7 @@ function validateDeviceState(data: any): data is DeviceState {
     if (typeof data !== 'object' || data === null) return false;
     if (data.type !== 'device_state') return false;
 
-    const validCameraStates = ['disconnected', 'connecting', 'connected'];
+    const validCameraStates = ['disconnected', 'connecting', 'connected', 'waking_up', 'shutting_down'];
     const validStreamStates = ['idle', 'starting', 'live', 'stopping', 'error'];
 
     if (!validCameraStates.includes(data.camera)) return false;
