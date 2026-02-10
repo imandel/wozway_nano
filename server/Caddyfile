@@ -1,0 +1,49 @@
+{$DOMAIN} {
+	# WebSocket (wizard + device connections)
+	@websocket {
+		header Connection *Upgrade*
+		header Upgrade websocket
+	}
+	handle @websocket {
+		reverse_proxy localhost:{$WIZARD_SERVER_PORT:3002}
+	}
+
+	# Wizard server API
+	handle /health {
+		reverse_proxy localhost:{$WIZARD_SERVER_PORT:3002}
+	}
+	handle /status {
+		reverse_proxy localhost:{$WIZARD_SERVER_PORT:3002}
+	}
+
+	# WebRTC signaling
+	@whep {
+		path_regexp /.+/whep
+	}
+	handle @whep {
+		reverse_proxy localhost:{$MEDIAMTX_WEBRTC_PORT:8889}
+	}
+	@whip {
+		path_regexp /.+/whip
+	}
+	handle @whip {
+		reverse_proxy localhost:{$MEDIAMTX_WEBRTC_PORT:8889}
+	}
+
+	# HLS
+	handle /live/* {
+		reverse_proxy localhost:{$MEDIAMTX_HLS_PORT:8888}
+	}
+
+	# Playback
+	handle /playback/* {
+		reverse_proxy localhost:{$MEDIAMTX_PLAYBACK_PORT:9996}
+	}
+
+	# Static frontend (catch-all, must be last)
+	handle {
+		root * {$FRONTEND_DIST_PATH:./dist}
+		try_files {path} /index.html
+		file_server
+	}
+}

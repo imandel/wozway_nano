@@ -6,8 +6,11 @@
     "dev": "bun run dev:backend & bun run dev:vite",
     "dev:all": "bun run dev:mediamtx & bun run dev:backend & bun run dev:vite",
     "dev:backend": "bun run --watch index.ts",
-    "dev:vite": "vite",
-    "dev:mediamtx": "mediamtx mediamtx.yml"
+    "dev:vite": "bunx --bun vite",
+    "dev:mediamtx": "mediamtx mediamtx.yml",
+    "build": "bunx --bun vite build",
+    "start:all": "mediamtx mediamtx.yml & bun run index.ts"
+
   },
   "private": true,
   "devDependencies": {
