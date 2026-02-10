@@ -44,5 +44,6 @@ object WizardEvents {
     sealed class Command {
         object StartStream : Command()
         object StopStream : Command()
+        object CloseCaptureActivity : Command()
     }
 }

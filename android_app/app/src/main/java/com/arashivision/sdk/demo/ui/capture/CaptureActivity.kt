@@ -1,8 +1,9 @@
 package com.arashivision.sdk.demo.ui.capture
 
-import android.annotation.SuppressLint
 import android.view.View
-import androidx.core.view.isVisible
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleOwner
+import androidx.lifecycle.LifecycleRegistry
 import androidx.lifecycle.lifecycleScope
 import com.arashivision.sdk.demo.R
 import com.arashivision.sdk.demo.base.BaseActivity
@@ -32,14 +33,43 @@ class CaptureActivity : BaseActivity<ActivityCaptureBinding, CaptureViewModel>()
     private var shouldAutoStartLive = false
     private var pipelineReady = false
 
+    /**
+     * Custom lifecycle owner that stays in RESUMED state until explicitly destroyed.
+     * This prevents InstaCapturePlayerView from releasing the camera pipeline
+     * when the screen turns off (which normally triggers Activity STOP -> player teardown).
+     */
+    private val streamingLifecycleOwner = StreamingLifecycleOwner()
+
+    private class StreamingLifecycleOwner : LifecycleOwner {
+        private val registry = LifecycleRegistry(this)
+        override val lifecycle: Lifecycle get() = registry
+
+        fun resume() {
+            registry.currentState = Lifecycle.State.RESUMED
+        }
+
+        fun destroy() {
+            registry.currentState = Lifecycle.State.DESTROYED
+        }
+    }
+
     override fun onStop() {
         super.onStop()
         if (isFinishing) viewModel.closePreviewStream()
     }
 
+    override fun onDestroy() {
+        streamingLifecycleOwner.destroy()
+        super.onDestroy()
+    }
+
     override fun initView() {
         super.initView()
-        binding.capturePlayerView.setLifecycle(this.lifecycle)
+
+        // Use streaming lifecycle so the player view won't tear down on screen off
+        streamingLifecycleOwner.resume()
+        binding.capturePlayerView.setLifecycle(streamingLifecycleOwner.lifecycle)
+
         binding.pickCaptureSetting.setTitleText(getString(R.string.capture_settings))
         binding.btnCapture.setState(CaptureShutterButton.State.RECORD_IDLE)
 
@@ -60,21 +90,21 @@ class CaptureActivity : BaseActivity<ActivityCaptureBinding, CaptureViewModel>()
             WizardEvents.commands.collectLatest { command ->
                 logger.d("Received wizard command: $command")
                 when (command) {
-                    is WizardEvents.Command.StartStream -> {
-                        if (!viewModel.isLiving && pipelineReady) {
-                            logger.d("Wizard: Starting stream")
+                    WizardEvents.Command.StartStream -> {
+                        if (!viewModel.isLiving) {
+                            logger.d("Starting stream via wizard command")
                             viewModel.toggleLive()
-                        } else {
-                            logger.d("Wizard: Cannot start - isLiving=${viewModel.isLiving}, pipelineReady=$pipelineReady")
                         }
                     }
-                    is WizardEvents.Command.StopStream -> {
+                    WizardEvents.Command.StopStream -> {
                         if (viewModel.isLiving) {
-                            logger.d("Wizard: Stopping stream")
+                            logger.d("Stopping stream via wizard command")
                             viewModel.toggleLive()
-                        } else {
-                            logger.d("Wizard: Not streaming, ignoring stop command")
                         }
+                    }
+                    WizardEvents.Command.CloseCaptureActivity -> {
+                        logger.d("Closing CaptureActivity via wizard command")
+                        finish()
                     }
                 }
             }
@@ -99,7 +129,7 @@ class CaptureActivity : BaseActivity<ActivityCaptureBinding, CaptureViewModel>()
 
     private val captureSettingDataList: List<PickData>
         get() {
-            val supportCaptureSettingList: List<CaptureSetting> =
+            val supportCaptureSettingList =
                 instaCameraManager.getSupportCaptureSettingList(viewModel.cameraOfflineData.currentCaptureMode)
             return supportCaptureSettingList.map { getCaptureSettingData(it) }
         }
@@ -240,44 +270,24 @@ class CaptureActivity : BaseActivity<ActivityCaptureBinding, CaptureViewModel>()
                 // AUTO-START: If first frame already rendered, start now
                 if (shouldAutoStartLive && !viewModel.isLiving) {
                     logger.d("=== AUTO-START: Pipeline ready, starting live stream! ===")
-                    shouldAutoStartLive = false  // Only auto-start once
-                    // Small delay to ensure everything is ready
-                    binding.capturePlayerView.postDelayed({
-                        if (!viewModel.isLiving) {
-                            viewModel.toggleLive()
-                        }
-                    }, 500)
+                    shouldAutoStartLive = false
+                    viewModel.toggleLive()
                 }
+            }
+
+            override fun onLoadingStatusChanged(isLoading: Boolean) {}
+
+            override fun onFail(errorCode: Int, errorMsg: String?) {
+                logger.e("capturePlayerView onFail: code=$errorCode msg=$errorMsg")
             }
 
             override fun onReleaseCameraPipeline() {
                 logger.d("capturePlayerView onReleaseCameraPipeline")
-                instaCameraManager.setPipeline(null)
-                pipelineReady = false
             }
         })
 
-        binding.capturePlayerView.post {
-            binding.capturePlayerView.prepare(viewModel.getCaptureParams().apply {
-                width = binding.capturePlayerView.width
-                height = binding.capturePlayerView.height
-            })
-            binding.capturePlayerView.play()
-            binding.capturePlayerView.keepScreenOn = true
-        }
-    }
-
-    @Deprecated("Deprecated in Java")
-    override fun onBackPressed() {
-        if (binding.pickCaptureSetting.isVisible) {
-            binding.pickCaptureSetting.hide()
-            return
-        }
-        if (!viewModel.isLiving) super.onBackPressed()
-    }
-
-    override fun onDestroy() {
-        binding.capturePlayerView.destroy()
-        super.onDestroy()
+        showLoading(R.string.capture_rendering_player)
+        binding.capturePlayerView.prepare(viewModel.getCaptureParams())
+        binding.capturePlayerView.play()
     }
 }
