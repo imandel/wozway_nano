@@ -16,6 +16,7 @@ const wsStreamPath = params.get('wsStream') || 'live/stream';
 const incomingStreamPath = `/${videoStreamPath}/`;
 const GPS_DISTANCE_THRESHOLD_METERS = 5;
 const GPS_MIN_POINTS_BEFORE_FILTERING = 3;
+const GPS_MAX_JUMP_METERS = 50;
 
 console.log('Configuration:', {
     streamDomain,
@@ -414,6 +415,17 @@ document.getElementById('recenter-btn')?.addEventListener('click', () => {
 function updateGPSPosition(lng, lat, locationData) {
     const coords = gpsTrail.features[0].geometry.coordinates;
 
+    if (currentPosition) {
+        const from = point(currentPosition);
+        const to = point([lng, lat]);
+        const dist = distance(from, to, { units: 'meters' });
+
+        if (dist > GPS_MAX_JUMP_METERS) {
+            console.warn(`GPS spike rejected: ${dist.toFixed(1)}m jump`);
+            return;
+        }
+    }
+
     // Determine if we should add this point to the trail
     let shouldAddToTrail = false;
 
@@ -573,12 +585,43 @@ function renderPhraseButtons() {
 
     phraseButtonsContainer.innerHTML = '';
 
+    let currentDetails = null;
+    let currentButtonList = null;
+
     currentPhrases.forEach(phrase => {
-        const button = document.createElement('button');
-        button.className = 'action-button';
-        button.textContent = phrase;
-        button.onclick = () => handlePhraseClick(button);
-        phraseButtonsContainer.appendChild(button);
+        // Check if this is a markdown header (starts with #)
+        if (phrase.startsWith('#')) {
+            const headerText = phrase.replace(/^#+\s*/, '');
+
+            const details = document.createElement('details');
+            details.className = 'phrase-section';
+            details.open = true;
+
+            const summary = document.createElement('summary');
+            summary.className = 'phrase-section-header';
+            summary.textContent = headerText;
+            details.appendChild(summary);
+
+            const buttonList = document.createElement('div');
+            buttonList.className = 'button-list phrase-section-buttons';
+            details.appendChild(buttonList);
+
+            phraseButtonsContainer.appendChild(details);
+
+            currentDetails = details;
+            currentButtonList = buttonList;
+        } else {
+            const button = document.createElement('button');
+            button.className = 'action-button';
+            button.textContent = phrase;
+            button.onclick = () => handlePhraseClick(button);
+
+            if (currentButtonList) {
+                currentButtonList.appendChild(button);
+            } else {
+                phraseButtonsContainer.appendChild(button);
+            }
+        }
     });
 }
 

@@ -10,12 +10,15 @@ import com.elvishew.xlog.Logger
 import com.elvishew.xlog.XLog
 import kotlinx.coroutines.*
 import kotlin.coroutines.resume
+import android.content.Context
+import android.os.PowerManager
 
 /**
  * Shared camera connection utility with BLE wakeup support.
  * Used by both ConnectViewModel and WizardService.
  */
 class CameraConnector(
+    private val context: Context,
     private val instaCameraManager: InstaCameraManager,
     private val onStateChanged: (ConnectionState) -> Unit
 ) {
@@ -64,6 +67,13 @@ class CameraConnector(
 
     private suspend fun doConnect() {
         isConnecting = true
+        val powerManager = context.getSystemService(Context.POWER_SERVICE) as PowerManager
+        val wakeLock = powerManager.newWakeLock(
+            PowerManager.PARTIAL_WAKE_LOCK,
+            "wozway:CameraConnector"
+        ).apply {
+            acquire(60_000) // 60 second timeout max
+        }
 
         try {
             // Step 1: Try quick BLE scan to see if camera is already awake
@@ -87,7 +97,27 @@ class CameraConnector(
             }
 
             if (!cameraAwake) {
-                logger.e("Camera failed to wake")
+                // BLE scanning failed (likely screen off) - try direct USB as fallback
+                logger.d("BLE wakeup failed, trying direct USB connection as fallback...")
+                onStateChanged(ConnectionState.CONNECTING)
+
+                withContext(Dispatchers.Main) {
+                    instaCameraManager.openCamera(InstaCameraManager.CONNECT_TYPE_USB)
+                }
+
+                // Wait up to 8 seconds for USB to connect
+                var waited = 0L
+                while (waited < 8000) {
+                    delay(500)
+                    waited += 500
+                    if (instaCameraManager.cameraConnectedType == InstaCameraManager.CONNECT_TYPE_USB) {
+                        logger.d("Direct USB fallback succeeded!")
+                        onStateChanged(ConnectionState.CONNECTED)
+                        return
+                    }
+                }
+
+                logger.e("Camera failed to wake and direct USB also failed")
                 onStateChanged(ConnectionState.FAILED)
                 return
             }
@@ -114,6 +144,9 @@ class CameraConnector(
             onStateChanged(ConnectionState.FAILED)
         } finally {
             isConnecting = false
+            if (wakeLock.isHeld) {
+                wakeLock.release()
+            }
         }
     }
 

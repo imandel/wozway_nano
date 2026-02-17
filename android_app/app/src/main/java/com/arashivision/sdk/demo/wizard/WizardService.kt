@@ -32,6 +32,7 @@ import kotlinx.coroutines.flow.collectLatest
 import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
 import java.util.Locale
+import android.media.AudioManager
 
 /**
  * Foreground service that maintains connection to the Wizard server
@@ -55,6 +56,9 @@ class WizardService : Service(), ICameraChangedCallback {
     private var streamStartTime: Long? = null
     private var cameraBattery: Int? = null
     private var isLiveStreaming = false
+    private var streamStartTimeoutJob: Job? = null
+
+
 
     // Battery monitoring
     private var batteryReceiver: BroadcastReceiver? = null
@@ -70,6 +74,8 @@ class WizardService : Service(), ICameraChangedCallback {
         private const val ACTION_START = "com.arashivision.sdk.demo.wizard.START"
         private const val ACTION_STOP = "com.arashivision.sdk.demo.wizard.STOP"
 
+        @Volatile
+        var isWizardDisconnecting = false
         fun start(context: Context) {
             val intent = Intent(context, WizardService::class.java).apply {
                 action = ACTION_START
@@ -96,7 +102,7 @@ class WizardService : Service(), ICameraChangedCallback {
         instaCameraManager.registerCameraChangedCallback(this)
 
         // Initialize camera connector
-        cameraConnector = CameraConnector(instaCameraManager) { state ->
+        cameraConnector = CameraConnector(this, instaCameraManager) { state ->
             logger.d("CameraConnector state: $state")
             currentCameraState = when (state) {
                 CameraConnector.ConnectionState.IDLE -> "disconnected"
@@ -267,6 +273,7 @@ class WizardService : Service(), ICameraChangedCallback {
                         StreamProtection.acquire(this@WizardService)
                     }
                     is WizardEvents.StreamState.Live -> {
+                        streamStartTimeoutJob?.cancel()
                         isLiveStreaming = true
                         currentStreamState = "live"
                         streamStartTime = System.currentTimeMillis()
@@ -284,6 +291,7 @@ class WizardService : Service(), ICameraChangedCallback {
                         StreamProtection.release()
                     }
                     is WizardEvents.StreamState.Error -> {
+                        streamStartTimeoutJob?.cancel()
                         isLiveStreaming = false
                         currentStreamState = "error"
                         streamStartTime = null
@@ -334,49 +342,102 @@ class WizardService : Service(), ICameraChangedCallback {
 
     private fun disconnectCamera() {
         logger.d("Disconnecting camera")
-
+        isWizardDisconnecting = true
         // Cancel any in-progress connection
         cameraConnector?.cancel()
 
-        // Stop stream first if running
+        // Cancel any stream start timeout
+        streamStartTimeoutJob?.cancel()
+
+        // Close CaptureActivity first (this stops the stream and preview cleanly)
+        logger.d("Sending CloseCaptureActivity command")
+        WizardEvents.emitCommand(WizardEvents.Command.CloseCaptureActivity)
+
+        // Stop stream if running
         if (isLiveStreaming) {
-            stopStream()
+            instaCameraManager.stopLive()
         }
 
-        mainHandler.post {
-            instaCameraManager.closeCamera()
+        // Reset stream state unconditionally
+        isLiveStreaming = false
+        currentStreamState = "idle"
+        streamStartTime = null
+        StreamProtection.release()
+        sendCurrentState()
+
+        // Close preview if still open
+        if (instaCameraManager.previewStatus != InstaCameraManager.PREVIEW_STATUS_IDLE) {
+            instaCameraManager.closePreviewStream()
         }
+
+        // Small delay to let CaptureActivity close before disconnecting camera
+        // This prevents ConnectViewModel from seeing an "unexpected" disconnect
+        mainHandler.postDelayed({
+            instaCameraManager.closeCamera()
+            mainHandler.postDelayed({ isWizardDisconnecting = false }, 1000)
+        }, 300)
     }
 
     private fun startStream() {
+
         logger.d("Starting live stream")
 
         if (instaCameraManager.cameraConnectedType == InstaCameraManager.CONNECT_TYPE_NONE) {
+
             logger.e("Cannot start stream: camera not connected")
+
             currentStreamState = "error"
+
             sendCurrentState()
+
             return
+
         }
 
-        // Check if already streaming
         if (isLiveStreaming) {
+
             logger.d("Already streaming, ignoring start command")
+
             return
+
         }
+
+        // Don't re-enter if already starting
+
+        if (currentStreamState == "starting") {
+
+            logger.d("Already starting stream, ignoring")
+
+            return
+
+        }
+
+
+        // Cancel any existing timeout
+        streamStartTimeoutJob?.cancel()
 
         currentStreamState = "starting"
         sendCurrentState()
+
+        // Start a timeout - if we don't go live within 30s, transition to error
+        streamStartTimeoutJob = serviceScope.launch {
+            delay(30_000)
+            if (currentStreamState == "starting") {
+                logger.e("Stream start timed out after 30s")
+                currentStreamState = "error"
+                sendCurrentState()
+                StreamProtection.release()
+            }
+        }
 
         // Check if preview is already open (CaptureActivity is showing)
         val previewStatus = instaCameraManager.previewStatus
         logger.d("Preview status: $previewStatus")
 
         if (previewStatus == InstaCameraManager.PREVIEW_STATUS_OPENED) {
-            // CaptureActivity is open with preview, send command to start
             logger.d("Preview is open, sending StartStream command")
             WizardEvents.emitCommand(WizardEvents.Command.StartStream)
         } else {
-            // CaptureActivity not open - launch it with auto_start_stream flag
             logger.d("Preview not open, launching CaptureActivity with auto_start_stream")
             launchCaptureActivity(autoStartStream = true)
         }
@@ -388,9 +449,23 @@ class WizardService : Service(), ICameraChangedCallback {
         currentStreamState = "stopping"
         sendCurrentState()
 
-        // Send command to CaptureActivity (if it's open)
+        // Try to tell CaptureActivity first
         logger.d("Sending StopStream command to CaptureActivity")
         WizardEvents.emitCommand(WizardEvents.Command.StopStream)
+
+        // Also stop directly via SDK in case CaptureActivity can't receive
+        // (e.g. screen is off and lifecycleScope is paused)
+        mainHandler.postDelayed({
+            if (isLiveStreaming) {
+                logger.d("Stopping live stream directly via SDK (CaptureActivity may be paused)")
+                instaCameraManager.stopLive()
+                isLiveStreaming = false
+                currentStreamState = "idle"
+                streamStartTime = null
+                StreamProtection.release()
+                sendCurrentState()
+            }
+        }, 1000) // Give CaptureActivity 1s to handle it, then force stop
     }
 
     private fun shutdownCamera() {
@@ -469,6 +544,7 @@ class WizardService : Service(), ICameraChangedCallback {
 
         if (enabled) {
             currentCameraState = "connected"
+            setPhoneVolume(0.8f)
         } else {
             // Camera disconnected - check if it was a shutdown
             if (currentCameraState == "shutting_down") {
@@ -479,6 +555,23 @@ class WizardService : Service(), ICameraChangedCallback {
             }
         }
         sendCurrentState()
+    }
+
+    private fun setPhoneVolume(minFraction: Float) {
+        try {
+            val audioManager = getSystemService(Context.AUDIO_SERVICE) as AudioManager
+            val maxVolume = audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC)
+            val currentVolume = audioManager.getStreamVolume(AudioManager.STREAM_MUSIC)
+            val minVolume = (maxVolume * minFraction).toInt().coerceIn(0, maxVolume)
+            if (currentVolume < minVolume) {
+                audioManager.setStreamVolume(AudioManager.STREAM_MUSIC, minVolume, 0)
+                logger.d("Raised media volume to ${(minFraction * 100).toInt()}% ($minVolume/$maxVolume), was $currentVolume")
+            } else {
+                logger.d("Media volume already at $currentVolume/$maxVolume, no change needed")
+            }
+        } catch (e: Exception) {
+            logger.e("Failed to set volume: ${e.message}")
+        }
     }
 
     private fun launchCaptureActivity(autoStartStream: Boolean = false) {

@@ -20,6 +20,7 @@ import com.arashivision.sdk.demo.ext.wifiManager
 import com.arashivision.sdk.demo.service.ConnectService
 import com.arashivision.sdk.demo.util.NetworkManager
 import com.arashivision.sdk.demo.util.SPUtils
+import com.arashivision.sdk.demo.wizard.WizardService
 import com.arashivision.sdkcamera.camera.InstaCameraManager
 import com.arashivision.sdkcamera.camera.callback.ICaptureSupportConfigCallback
 import com.arashivision.sdkcamera.camera.callback.ICameraOperateCallback
@@ -733,7 +734,7 @@ class ConnectViewModel : BaseViewModel() {
 
                     // Auto-reconnect for USB disconnections (e.g., cable unplugged/replugged)
                     // Only if we weren't the ones who initiated the disconnect
-                    if (connectType == InstaCameraManager.CONNECT_TYPE_USB && !isDisconnecting) {
+                    if (connectType == InstaCameraManager.CONNECT_TYPE_USB && !isDisconnecting && !WizardService.isWizardDisconnecting) {
                         logger.d("AUTO RECONNECT: USB disconnected unexpectedly, will attempt reconnect...")
                         viewModelScope.launch {
                             // Wait a moment for USB to stabilize after replug
