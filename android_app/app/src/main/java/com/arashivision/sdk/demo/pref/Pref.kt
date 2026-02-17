@@ -9,19 +9,14 @@ object Pref {
 
     // region Live Streaming Settings
 
+    /**
+     * Derive RTMP URL from server address and stream path.
+     * e.g., "rtmp://100.96.187.169:3001/live/stream"
+     */
     fun getLiveRtmp(): String {
-        val sp = PreferenceManager.getDefaultSharedPreferences(InstaApp.instance)
-        return sp.getString(
-            InstaApp.instance.getString(R.string.pref_live_rtmp),
-            "rtmp://100.96.187.169:3001/live/stream"
-        ) ?: "rtmp://100.96.187.169:3001/live/stream"
-    }
-
-    fun setLiveRtmp(rtmp: String) {
-        val sp = PreferenceManager.getDefaultSharedPreferences(InstaApp.instance)
-        sp.edit(commit = true) {
-            putString(InstaApp.instance.getString(R.string.pref_live_rtmp), rtmp)
-        }
+        val server = getWizardServerUrl()
+        val path = getWizardStreamPath()
+        return "rtmp://$server:3001/$path"
     }
 
     fun getLiveBindMobileNetwork(): Boolean {
@@ -123,9 +118,15 @@ object Pref {
         )
     }
 
+    // endregion
+
+    // region Wizard Settings
+
     /**
-     * Get the wizard server base URL (e.g., "100.96.187.169")
-     * Used to derive both RTMP and WebSocket URLs
+     * Get the server address (hostname or IP, e.g. "100.96.187.169").
+     * This is the single source of truth used to derive all server URLs:
+     *   RTMP  → rtmp://<server>:3001/<streamPath>
+     *   WS    → ws://<server>:3002/?stream=<streamPath>&type=device
      */
     fun getWizardServerUrl(): String {
         val sp = PreferenceManager.getDefaultSharedPreferences(InstaApp.instance)
@@ -178,14 +179,5 @@ object Pref {
         }
     }
 
-    /**
-     * Derive RTMP URL from server URL and stream path
-     * e.g., "rtmp://100.96.187.169:3001/live/stream"
-     */
-    fun getLiveRtmpFromServer(): String {
-        val server = getWizardServerUrl()
-        val path = getWizardStreamPath()
-        return "rtmp://$server:3001/$path"
-    }
-
+    // endregion
 }

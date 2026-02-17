@@ -6,14 +6,6 @@
     <PreferenceCategory
         android:title="@string/setting_category_live">
 
-        <EditTextPreference
-            android:dialogTitle="@string/setting_input_live_rtmp"
-            android:key="@string/pref_live_rtmp"
-            android:layout="@layout/layout_preference_edit"
-            android:defaultValue="rtmp://100.96.187.169:3001/live/stream"
-            android:summary="rtmp://100.96.187.169:3001/live/stream"
-            android:title="@string/setting_live_rtmp" />
-
         <ListPreference
             android:key="@string/pref_live_resolution"
             android:layout="@layout/layout_preference"

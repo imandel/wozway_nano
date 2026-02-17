@@ -26,7 +26,6 @@ class SettingFragment : BasePreferenceFragment<SettingViewModel>() {
     override fun onCreatePreferences(savedInstanceState: Bundle?, rootKey: String?) {
         setPreferencesFromResource(R.xml.preferences_setting, rootKey)
 
-        initLiveRtmp()
         initLiveResolution()
         initLiveBitrate()
         initLiveBindMobileNetwork()
@@ -111,15 +110,7 @@ class SettingFragment : BasePreferenceFragment<SettingViewModel>() {
         }
     }
 
-    private fun initLiveRtmp() {
-        val key = getString(R.string.pref_live_rtmp)
-        val editTextPreference = findPreference<EditTextPreference>(key)
-        editTextPreference?.summary = Pref.getLiveRtmp()
-        editTextPreference?.setOnPreferenceChangeListener { preference, newValue ->
-            preference.summary = newValue as String
-            true
-        }
-    }
+
 
     private fun initLiveResolution() {
         val key = getString(R.string.pref_live_resolution)
