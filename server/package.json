@@ -8,7 +8,7 @@
     "dev:backend": "bun run --watch index.ts",
     "dev:vite": "bunx --bun vite",
     "dev:mediamtx": "mediamtx mediamtx.yml",
-    "build": "bunx --bun vite build",
+    "build": "bun vite build",
     "start:all": "mediamtx mediamtx.yml & bun run index.ts"
 
   },

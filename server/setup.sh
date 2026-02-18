@@ -88,7 +88,8 @@ fi
 echo "--- bun"
 if ! command -v bun &>/dev/null; then
     curl -fsSL https://bun.sh/install | bash
-    ln -sf "$HOME/.bun/bin/bun" /usr/local/bin/bun
+    cp "$HOME/.bun/bin/bun" /usr/local/bin/bun
+    chmod +x /usr/local/bin/bun
 else
     echo "    already installed"
 fi
@@ -151,6 +152,12 @@ chmod 640 "$ENV_FILE"
 
 # Load for use in subsequent steps
 set -a; source "$ENV_FILE"; set +a
+
+# Substitute env vars in mediamtx.yml (mediamtx does not do this itself)
+envsubst '${PUBLIC_IP} ${WIZARD_SERVER_PORT} ${MEDIAMTX_RTMP_PORT} ${MEDIAMTX_RTSP_PORT}' \
+    < "$INSTALL_DIR/mediamtx.yml" \
+    > "$INSTALL_DIR/mediamtx.yml.tmp"
+mv "$INSTALL_DIR/mediamtx.yml.tmp" "$INSTALL_DIR/mediamtx.yml"
 
 # ---------------------------------------------------------------------------
 # wizard-caddy service
