@@ -20,8 +20,8 @@ import { join } from 'path';
 // =============================================================================
 
 const config: ServerConfig = {
-    port: 3002,
-    recordingsPath: './recordings',
+    port: parseInt(Bun.env.WIZARD_SERVER_PORT ?? '3002', 10),
+    recordingsPath: Bun.env.RECORDINGS_PATH ?? './recordings',
     heartbeatIntervalMs: 5000,
     heartbeatTimeoutMs: 15000,
 };

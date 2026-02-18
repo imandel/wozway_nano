@@ -1,0 +1,16 @@
+[Unit]
+Description=Wizard Backend
+After=network.target mediamtx.service
+Wants=network.target
+
+[Service]
+Type=simple
+User=wizard
+WorkingDirectory=/opt/wizard
+EnvironmentFile=/opt/wizard/.env.production
+ExecStart=/usr/local/bin/bun run index.ts
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

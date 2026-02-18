@@ -1,6 +1,16 @@
 [Unit]
+Description=MediaMTX
+After=network.target
 Wants=network.target
+
 [Service]
-ExecStart=/usr/local/bin/mediamtx /usr/local/etc/mediamtx.yml
+Type=simple
+User=wizard
+WorkingDirectory=/opt/wizard
+EnvironmentFile=/opt/wizard/.env.production
+ExecStart=/usr/local/bin/mediamtx /opt/wizard/mediamtx.yml
+Restart=on-failure
+RestartSec=5
+
 [Install]
 WantedBy=multi-user.target
