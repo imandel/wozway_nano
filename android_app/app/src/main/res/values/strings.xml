@@ -403,4 +403,8 @@
     <string name="setting_wizard_battery_optimization">Battery Optimization</string>
     <string name="setting_wizard_battery_optimization_summary">Tap to disable battery optimization</string>
     <string name="setting_wizard_battery_optimization_disabled">Disabled ✓ (recommended)</string>
+
+    <string name="setting_wizard_service_toggle">Wizard Service</string>
+    <string name="setting_wizard_service_start">Start</string>
+    <string name="setting_wizard_service_stop">Stop</string>
 </resources>

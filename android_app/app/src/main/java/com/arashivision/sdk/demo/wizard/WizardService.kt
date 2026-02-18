@@ -33,6 +33,10 @@ import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
 import java.util.Locale
 import android.media.AudioManager
+import android.hardware.Sensor
+import android.hardware.SensorEvent
+import android.hardware.SensorEventListener
+import android.hardware.SensorManager
 
 /**
  * Foreground service that maintains connection to the Wizard server
@@ -50,6 +54,16 @@ class WizardService : Service(), ICameraChangedCallback {
     private var fusedLocationClient: FusedLocationProviderClient? = null
     private var locationCallback: LocationCallback? = null
 
+    // IMU
+    private var sensorManager: SensorManager? = null
+    private var imuListener: SensorEventListener? = null
+    private val lastAccel = FloatArray(3)
+    private val lastGyro = FloatArray(3)
+    private val lastMag = FloatArray(3)
+    private var hasAccel = false
+    private var hasGyro = false
+    private var hasMag = false
+
     // State tracking
     private var currentCameraState = "disconnected"
     private var currentStreamState = "idle"
@@ -57,6 +71,7 @@ class WizardService : Service(), ICameraChangedCallback {
     private var cameraBattery: Int? = null
     private var isLiveStreaming = false
     private var streamStartTimeoutJob: Job? = null
+
 
 
 
@@ -117,6 +132,9 @@ class WizardService : Service(), ICameraChangedCallback {
         // Setup location
         setupLocationUpdates()
 
+        // Setup imu
+        setupImuUpdates()
+
         // Setup battery monitoring
         setupBatteryMonitoring()
 
@@ -163,6 +181,7 @@ class WizardService : Service(), ICameraChangedCallback {
         cameraConnector = null
         stopLocationUpdates()
         stopBatteryMonitoring()
+        stopImuUpdates()
 
         tts?.stop()
         tts?.shutdown()
@@ -677,6 +696,75 @@ class WizardService : Service(), ICameraChangedCallback {
         }
         locationCallback = null
         fusedLocationClient = null
+    }
+
+    // =========================================================================
+// IMU Sensor Updates
+// =========================================================================
+
+    private fun setupImuUpdates() {
+        sensorManager = getSystemService(Context.SENSOR_SERVICE) as SensorManager
+
+        imuListener = object : SensorEventListener {
+            override fun onSensorChanged(event: SensorEvent) {
+                when (event.sensor.type) {
+                    Sensor.TYPE_ACCELEROMETER -> {
+                        System.arraycopy(event.values, 0, lastAccel, 0, 3)
+                        hasAccel = true
+                    }
+                    Sensor.TYPE_GYROSCOPE -> {
+                        System.arraycopy(event.values, 0, lastGyro, 0, 3)
+                        hasGyro = true
+                    }
+                    Sensor.TYPE_MAGNETIC_FIELD -> {
+                        System.arraycopy(event.values, 0, lastMag, 0, 3)
+                        hasMag = true
+                    }
+                }
+
+                // Send when we have at least accel + gyro
+                if (hasAccel && hasGyro) {
+                    wizardClient?.sendSensorUpdate(
+                        accel = lastAccel.copyOf(),
+                        gyro = lastGyro.copyOf(),
+                        mag = if (hasMag) lastMag.copyOf() else null
+                    )
+                }
+            }
+
+            override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) {}
+        }
+
+        val accelSensor = sensorManager?.getDefaultSensor(Sensor.TYPE_ACCELEROMETER)
+        val gyroSensor = sensorManager?.getDefaultSensor(Sensor.TYPE_GYROSCOPE)
+        val magSensor = sensorManager?.getDefaultSensor(Sensor.TYPE_MAGNETIC_FIELD)
+
+        // SENSOR_DELAY_GAME = ~50Hz. Good balance of resolution vs overhead.
+        accelSensor?.let {
+            sensorManager?.registerListener(imuListener, it, SensorManager.SENSOR_DELAY_GAME)
+            logger.d("Accelerometer registered")
+        } ?: logger.w("No accelerometer available")
+
+        gyroSensor?.let {
+            sensorManager?.registerListener(imuListener, it, SensorManager.SENSOR_DELAY_GAME)
+            logger.d("Gyroscope registered")
+        } ?: logger.w("No gyroscope available")
+
+        magSensor?.let {
+            sensorManager?.registerListener(imuListener, it, SensorManager.SENSOR_DELAY_GAME)
+            logger.d("Magnetometer registered")
+        } ?: logger.w("No magnetometer available")
+    }
+
+    private fun stopImuUpdates() {
+        imuListener?.let {
+            sensorManager?.unregisterListener(it)
+        }
+        imuListener = null
+        sensorManager = null
+        hasAccel = false
+        hasGyro = false
+        hasMag = false
     }
 
     // =========================================================================

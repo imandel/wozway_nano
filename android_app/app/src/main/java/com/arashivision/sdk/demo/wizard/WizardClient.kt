@@ -51,7 +51,7 @@ class WizardClient(
                 .removePrefix("http://")
                 .removePrefix("https://")
                 .split(":")[0]
-            return "ws://$host:3002/?stream=$streamPath&type=device"
+            return "wss://$host/?stream=$streamPath&type=device"
         }
 
     fun connect() {
@@ -226,25 +226,41 @@ class WizardClient(
     }
 
     fun sendSensorUpdate(
-        lat: Double,
-        lng: Double,
+        lat: Double? = null,
+        lng: Double? = null,
         speed: Float? = null,
         bearing: Float? = null,
         altitude: Double? = null,
-        accuracy: Float? = null
+        accuracy: Float? = null,
+        accel: FloatArray? = null,
+        gyro: FloatArray? = null,
+        mag: FloatArray? = null
     ) {
-        val location = JSONObject().apply {
-            put("lat", lat)
-            put("lng", lng)
-            speed?.let { put("speed", it) }
-            bearing?.let { put("bearing", it) }
-            altitude?.let { put("altitude", it) }
-            accuracy?.let { put("accuracy", it) }
-        }
-
         val data = JSONObject().apply {
             put("timestamp", System.currentTimeMillis())
-            put("location", location)
+
+            // Location (optional now — IMU-only updates won't have it)
+            if (lat != null && lng != null) {
+                val location = JSONObject().apply {
+                    put("lat", lat)
+                    put("lng", lng)
+                    speed?.let { put("speed", it) }
+                    bearing?.let { put("bearing", it) }
+                    altitude?.let { put("altitude", it) }
+                    accuracy?.let { put("accuracy", it) }
+                }
+                put("location", location)
+            }
+
+            // IMU (optional — GPS-only updates won't have it)
+            if (accel != null || gyro != null || mag != null) {
+                val imu = JSONObject().apply {
+                    accel?.let { put("accel", org.json.JSONArray(it.toList())) }
+                    gyro?.let { put("gyro", org.json.JSONArray(it.toList())) }
+                    mag?.let { put("mag", org.json.JSONArray(it.toList())) }
+                }
+                put("imu", imu)
+            }
         }
 
         val json = JSONObject().apply {

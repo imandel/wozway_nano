@@ -13,7 +13,7 @@ android {
         minSdk = 29
         targetSdk = 35
         versionCode = 58
-        versionName = libs.versions.insta.get()
+        versionName = libs.versions.wozway.get()
         multiDexEnabled = true
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         ndk {
@@ -56,7 +56,7 @@ android {
     applicationVariants.configureEach {
         outputs.all {
             if (this is com.android.build.gradle.internal.api.BaseVariantOutputImpl) {
-                outputFileName = "insta_sdk_demo_${buildType.name}_${versionName}.apk"
+                outputFileName = "wozway_${buildType.name}_${versionName}.apk"
             }
         }
     }
