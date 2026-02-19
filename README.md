@@ -103,3 +103,7 @@ The Manage Phrases dialog lets you upload a `txt` file or paste in the box to ge
 - Clicking Start Stream will begin streaming 360 video
 
 All data is stored in the recordings directory on the server. later I'll make an interface to browse, download and vizualize past runs in tandem with data.
+
+
+## WizBots
+WizBots let you consume audio, video, and sensor data to automate wizzard interactions. There are a handful of examples but there's no reason these couldn't be made more complex integrating LLMs or video understanding models.
