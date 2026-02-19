@@ -34,17 +34,21 @@ doctl compute droplet create wizard \
 
 Note the IP address in the output
 
+<details>
 
-> **Optional:** Digital Ocean lets you assign a reserved IP which costs $5/month when not in use, it's free when attached to a droplet. This lets you spin up and tear down a droplet whenever you're running studies without having to reconfigure the android app with a new IP each time. 
-> ```bash
->     # Create a reserved IP in the same region
->     doctl compute reserved-ip create --region nyc3
->     # Assign it to your droplet
->     doctl compute reserved-ip-action assign <reserved-ip> <droplet-id>
-> ```
+<summary> Optional: Reserved IP</summary>
+
+Digital Ocean lets you assign a reserved IP which costs $5/month when not in use, it's free when attached to a droplet. This lets you spin up and tear down a droplet whenever you're running studies without having to reconfigure the android app with a new IP each time. 
+```bash
+# Create a reserved IP in the same region
+doctl compute reserved-ip create --region nyc3
+# Assign it to your droplet
+doctl compute reserved-ip-action assign <reserved-ip> <droplet-id>
+```
+</details>
  
 
-3.  SSH in and clone the repo
+1.  SSH in and clone the repo
 
 ```bash
 ssh root@<your-ip>
@@ -59,12 +63,43 @@ The last line will look like
 
 ![](./assets/empty_wizard.png)
 
-### Phone setup
+5. when you're done with the droplet you can shutdown the droplet 
+```bash
+doctl compute droplet delete <droplet-id> --force
+```
+
+### Phone & Camera Setup
 1. Download the apk from the releases page and [install it on the phone](https://www.lifewire.com/install-apk-on-android-4177185).
 
-2. 
+2. When you open the wozway app for the first time you will get several permissions requests. Allow all.
+
+3. Tap the settings tab on the lower right.
+- Set bind mobile network on
+- Set enable wizard remote on
+- Set server URL to `<your-ip>.nip.io`
+- Tap battery optimization and select Allow.
+- Tap Background Launch Permission to enable accessibility mode.<details><summary>Android will make this step difficult</summary>
+You will have to go to Settings > Apps > All apps > wozway > ⋮ menu > allow restricted settings
+Do not click wozway in recent apps, you must go through the all apps menu.
+Then go back to wozway tap Background Launch Permission to open the accessibility panel and enable wozway there
+</details>
+
+4. Plug the camera into the phone with the camera on. You will see a pop up, check the box that says always open and tap okay.
+5. Tap the connect tab on the bottom left and tap USB Connect. Wait a moment for the screen to update.
+6. Go back to settings and select the bitrate and resolution you want to use for streaming.
+7. On the camera [remove the USB-C cover](https://www.youtube.com/shorts/xrqxgwF2UeE). It will feel like you are breaking it. You are not.
+8. Plug the phone in
+9. Mount in your vehicle or micromobility device.
+
+## Running Sessions
+When running correctly the wizard should be capable of turning the camera on and off. When the camera is plugged into the phone you can set the camera to charge from the phone or not. This can only be done from the camera interface and needs to bey decided before deployment.
+
+Whenever Enable Wizard Remote is toggled on in the phone settings it should automatically be discoverable to the server. If the phone is on and connected to the internet, the device indicator on the top left of the wizard panel should be green.
 
 
-### Camera setup
-1. On the camera [remove the USB-C cover](https://www.youtube.com/shorts/xrqxgwF2UeE). It will feel like you are breaking it. You are not.
-4. 
+The Manage Phrases dialog lets you upload a `txt` file or paste in the box to generate TTS buttons for common phrases. Each phrase should be on a new line. Line's starting with a # will become collapsible sections. 
+
+- Clicking connect on the top left of the wizard interface should both turn the camera on and initiate the handshake between the phone and camera remotely. Phone sensor data including GPS and IMU will begin streaming to the server. 
+- Clicking Start Stream will begin streaming 360 video
+
+All data is stored in the recordings directory on the server. later I'll make an interface to browse, download and vizualize past runs in tandem with data.
