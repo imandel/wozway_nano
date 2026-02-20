@@ -3,6 +3,7 @@ import 'maplibre-gl/dist/maplibre-gl.css';
 import ReconnectingWebSocket from 'reconnecting-websocket';
 import { distance } from "@turf/distance";
 import { point } from "@turf/helpers";
+import { initSensorPanel, pushSpeed, pushAcceleration } from './sensors.js';
 
 // =============================================================================
 // CONFIGURATION
@@ -31,6 +32,19 @@ console.log('Configuration:', {
 // =============================================================================
 
 const video = document.getElementById('video');
+video.controls = false;
+video.muted = false;
+video.autoplay = true;
+video.playsInline = true;
+
+video.addEventListener('enterpictureinpicture', () => {
+    video.style.display = 'none'; // or set width to 0
+});
+
+video.addEventListener('leavepictureinpicture', () => {
+    video.style.display = '';
+});
+
 const message = document.getElementById('message');
 
 // =============================================================================
@@ -58,22 +72,6 @@ const setMessage = (str) => {
         video.controls = defaultControls;
     }
     message.innerText = str;
-};
-
-const parseBoolString = (str, defaultVal) => {
-    str = (str || '');
-    if (['1', 'yes', 'true'].includes(str.toLowerCase())) return true;
-    if (['0', 'no', 'false'].includes(str.toLowerCase())) return false;
-    return defaultVal;
-};
-
-const loadAttributesFromQuery = () => {
-    const params = new URLSearchParams(window.location.search);
-    video.controls = parseBoolString(params.get('controls'), true);
-    video.muted = parseBoolString(params.get('muted'), true);
-    video.autoplay = parseBoolString(params.get('autoplay'), true);
-    video.playsInline = parseBoolString(params.get('playsinline'), true);
-    defaultControls = video.controls;
 };
 
 // =============================================================================
@@ -267,14 +265,26 @@ function updateDeviceStatusUI() {
 
 function handleSensorUpdate(msg) {
     const data = msg.data;
+    const now = data?.timestamp || Date.now();
 
     if (data?.location) {
         const { lat, lng } = data.location;
         updateGPSPosition(lng, lat, data.location);
+
+        // Feed speed into sensor panel (only if GPS fix was accepted)
+        if (data.location.speed != null) {
+            pushSpeed(now, data.location.speed);
+        }
     }
 
-    // Could handle IMU, activity, etc. here
+    if (data?.imu?.accel) {
+        const [x, y, z] = data.imu.accel;
+        pushAcceleration(now, x, y, z);
+    }
 }
+
+initSensorPanel();
+
 
 // =============================================================================
 // MAP
@@ -284,7 +294,8 @@ const map = new maplibregl.Map({
     container: 'map',
     style: 'https://tiles.openfreemap.org/styles/bright',
     center: [-73.955, 40.756],
-    zoom: 14
+    zoom: 14,
+    attributionControl: false,
 });
 
 const gpsTrail = {
@@ -490,8 +501,6 @@ function updateGPSPosition(lng, lat, locationData) {
 // =============================================================================
 
 window.addEventListener('DOMContentLoaded', () => {
-    loadAttributesFromQuery();
-
     // Start receiving video/audio stream
     new MediaMTXWebRTCReader({
         url: new URL('whep', streamDomain + incomingStreamPath) + window.location.search,
@@ -527,6 +536,13 @@ window.addEventListener('DOMContentLoaded', () => {
 
     // Initialize UI state
     updateDeviceStatusUI();
+
+    document.addEventListener('click', (e) => {
+    const details = document.getElementById('device-details');
+    if (details.open && !details.contains(e.target)) {
+        details.open = false;
+    }
+});
 });
 
 // =============================================================================

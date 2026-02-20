@@ -8,9 +8,8 @@
     "dev:backend": "bun run --watch index.ts",
     "dev:vite": "bunx --bun vite",
     "dev:mediamtx": "mediamtx mediamtx.yml",
-    "build": "bun vite build",
+    "build": "bun --bun vite build",
     "start:all": "mediamtx mediamtx.yml & bun run index.ts"
-
   },
   "private": true,
   "devDependencies": {
@@ -21,6 +20,7 @@
     "typescript": "^5"
   },
   "dependencies": {
+    "@observablehq/plot": "^0.6.17",
     "@turf/distance": "^7.3.3",
     "maplibre-gl": "^5.17.0",
     "reconnecting-websocket": "^4.4.0"

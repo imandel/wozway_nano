@@ -10,22 +10,18 @@ body {
     font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Arial, sans-serif;
 }
 
-/* Top Half: Video */
+/* Top Half: Video and Plots */
 #video-container {
-    position: relative;
     height: 50vh;
     width: 100%;
     background: rgb(30, 30, 30);
+    display: flex;
+    flex-direction: row;
 }
 
 #video {
-    position: absolute;
-    top: 0;
-    left: 0;
-    width: 100%;
     height: 100%;
-    background: rgb(30, 30, 30);
-    object-fit: contain;
+    width: auto;
 }
 
 #message {
@@ -400,16 +396,18 @@ summary::-webkit-details-marker {
 }
 
 .phrase-section-header {
-    padding: 12px 12px;
+    padding: 10px 12px;
     cursor: pointer;
     user-select: none;
-    font-size: 15px;
+    font-size: 13px;
     font-weight: 700;
     text-transform: uppercase;
     letter-spacing: 0.5px;
     background: #e8e3d3;
     border: 1px solid #ccc;
     list-style: none;
+    display: flex;
+    align-items: center;
 }
 
 .phrase-section-header::-webkit-details-marker {
@@ -417,13 +415,15 @@ summary::-webkit-details-marker {
 }
 
 .phrase-section-header::before {
-    content: '▸ ';
-    display: inline;
-    font-size: 11px;
+    content: '▶ ';
+    display: inline-block;
+    font-size: 10px;
+    line-height: 0;
+    vertical-align: middle;
 }
 
 .phrase-section[open] > .phrase-section-header::before {
-    content: '▾ ';
+    content: '▼ ';
 }
 
 .phrase-section-buttons {
@@ -557,4 +557,84 @@ summary::-webkit-details-marker {
     100% {
         background: #f0ebe0;
     }
+}
+
+/* Sensor Panel */
+
+#plot-panel {
+    padding-top: 56px;
+    padding-left: 12px;
+    position: relative;
+    flex: 1;
+    min-width: 0;
+    overflow: auto;
+}
+
+#plot-panel .sensor-value {
+    color: #ddd;
+}
+
+#plot-panel .sensor-label {
+    color: #ddd;
+}
+
+#plot-panel .sensor-unit {
+    color: #888;
+}
+
+#plot-panel .units-toggle {
+    background: rgba(255, 255, 255, 0.1);
+    border-color: rgba(255, 255, 255, 0.25);
+    color: #aaa;
+    margin-bottom: 12px;
+}
+
+#plot-panel .units-toggle:hover {
+    background: rgba(255, 255, 255, 0.15);
+}
+
+.sensor-section {
+    margin-bottom: 16px;
+}
+
+.sensor-readout {
+    display: flex;
+    align-items: baseline;
+    gap: 8px;
+    margin-bottom: 6px;
+}
+
+.sensor-label {
+    font-size: 15px;
+    text-transform: uppercase;
+    letter-spacing: 0.5px;
+}
+
+.sensor-value {
+    font-size: 24px;
+    font-weight: 600;
+    font-variant-numeric: tabular-nums;
+    line-height: 1;
+}
+
+.sensor-unit {
+    font-size: 11px;
+}
+
+.sensor-plot {
+    width: 100%;
+    min-height: 64px;
+}
+
+.sensor-plot svg {
+    display: block;
+}
+
+.units-toggle {
+    font-size: 11px;
+    padding: 2px 8px;
+    border: 1px solid #ccc;
+    cursor: pointer;
+    font-weight: 400;
+    text-transform: lowercase;
 }

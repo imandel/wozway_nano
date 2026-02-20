@@ -13,63 +13,88 @@
 <body>
     <!-- Top Half: Video (full width) -->
     <div id="video-container">
-        <video id="video"></video>
+        <div id="plot-panel">
+            <!-- Device Panel Overlay -->
+            <div id="device-panel">
+                <details id="device-details">
+                    <summary>
+                        <span class="device-summary-content">
+                            <span class="status-dot disconnected" id="device-status-dot"></span>
+                            <span class="device-label">Device</span>
+                            <span class="battery-indicators">
+                                <span class="battery" id="summary-camera-battery" title="Camera battery">
+                                    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+                                        stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                                        <path
+                                            d="M14.5 4h-5L7 7H4a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2V9a2 2 0 0 0-2-2h-3l-2.5-3z" />
+                                        <circle cx="12" cy="13" r="3" />
+                                    </svg>
+                                    <span class="battery-value">--</span>
+                                </span>
+                                <span class="battery" id="summary-phone-battery" title="Phone battery">
+                                    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+                                        stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                                        <rect x="5" y="2" width="14" height="20" rx="2" ry="2" />
+                                        <line x1="12" y1="18" x2="12.01" y2="18" />
+                                    </svg>
+                                    <span class="battery-value">--</span>
+                                </span>
+                            </span>
+                        </span>
+                    </summary>
+                    <div class="device-content">
+                        <div class="device-status-row">
+                            <span class="device-status-label">Camera:</span>
+                            <span class="status-value disconnected" id="camera-status">disconnected</span>
+                        </div>
+                        <div class="device-status-row">
+                            <span class="device-status-label">Stream:</span>
+                            <span class="status-value idle" id="stream-status">idle</span>
+                        </div>
+                        <div class="device-buttons">
+                            <button id="btn-connect-camera" disabled>Connect</button>
+                            <button id="btn-disconnect-camera" disabled>Disconnect</button>
+                        </div>
+                        <div class="device-buttons">
+                            <button id="btn-start-stream" disabled>Start<br>Stream</button>
+                            <button id="btn-stop-stream" disabled>Stop<br>Stream</button>
+                        </div>
+                        <div class="device-buttons">
+                            <button id="btn-shutdown-camera" class="full-width" disabled>Shutdown Camera</button>
+                        </div>
+                        <div class="device-buttons">
+                                            <button id="units-toggle" class="full-width" >metric</button>
+                        </div>
+                    </div>
+                </details>
+            </div>
+            
+            <div class="sensor-section">
+                <div class="sensor-readout">
+                    <span class="sensor-label">Speed</span>
+                    <span class="sensor-value" id="speed-value">--</span>
+                    <span class="sensor-unit" id="speed-unit"></span>
+                </div>
+                <div class="sensor-plot" id="speed-plot"></div>
+            </div>
+            <div class="sensor-section">
+                <div class="sensor-readout">
+                    <span class="sensor-label">Accel</span>
+                    <span class="sensor-value" id="accel-value">--</span>
+                    <span class="sensor-unit" id="accel-unit"></span>
+                </div>
+                <div class="sensor-plot" id="accel-plot"></div>
+            </div>
+        </div>
+        <div style="position: relative; height: 100%">
+        <video id="video" autoplay playsinline></video>
         <div id="message"></div>
+        </div>
         <div id="controls">
             <!-- <button id="micButton" title="Toggle Microphone"></button> -->
         </div>
 
-        <!-- Device Panel Overlay -->
-        <div id="device-panel">
-            <details id="device-details">
-                <summary>
-                    <span class="device-summary-content">
-                        <span class="status-dot disconnected" id="device-status-dot"></span>
-                        <span class="device-label">Device</span>
-                        <span class="battery-indicators">
-                            <span class="battery" id="summary-camera-battery" title="Camera battery">
-                                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor"
-                                    stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-                                    <path
-                                        d="M14.5 4h-5L7 7H4a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2V9a2 2 0 0 0-2-2h-3l-2.5-3z" />
-                                    <circle cx="12" cy="13" r="3" />
-                                </svg>
-                                <span class="battery-value">--</span>
-                            </span>
-                            <span class="battery" id="summary-phone-battery" title="Phone battery">
-                                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor"
-                                    stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-                                    <rect x="5" y="2" width="14" height="20" rx="2" ry="2" />
-                                    <line x1="12" y1="18" x2="12.01" y2="18" />
-                                </svg>
-                                <span class="battery-value">--</span>
-                            </span>
-                        </span>
-                    </span>
-                </summary>
-                <div class="device-content">
-                    <div class="device-status-row">
-                        <span class="device-status-label">Camera:</span>
-                        <span class="status-value disconnected" id="camera-status">disconnected</span>
-                    </div>
-                    <div class="device-status-row">
-                        <span class="device-status-label">Stream:</span>
-                        <span class="status-value idle" id="stream-status">idle</span>
-                    </div>
-                    <div class="device-buttons">
-                        <button id="btn-connect-camera" disabled>Connect</button>
-                        <button id="btn-disconnect-camera" disabled>Disconnect</button>
-                    </div>
-                    <div class="device-buttons">
-                        <button id="btn-start-stream" disabled>Start<br>Stream</button>
-                        <button id="btn-stop-stream" disabled>Stop<br>Stream</button>
-                    </div>
-                    <div class="device-buttons">
-                        <button id="btn-shutdown-camera" class="full-width" disabled>Shutdown Camera</button>
-                    </div>
-                </div>
-            </details>
-        </div>
+
     </div>
 
     <div id="bottom-container">
