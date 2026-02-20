@@ -54,6 +54,7 @@ doctl compute reserved-ip-action assign <reserved-ip> <droplet-id>
 ssh root@<your-ip>
 git clone https://github.com/imandel/wozway_nano.git
 cd wozway_nano/server
+chmod +x setup.sh
 ./setup.sh <your-ip>.nip.io <your-ip>
 ```
 The last line will look like   
@@ -75,8 +76,8 @@ doctl compute droplet delete <droplet-id> --force
 
 3. Tap the settings tab on the lower right.
 - Set bind mobile network on
-- Set enable wizard remote on
 - Set server URL to `<your-ip>.nip.io`
+- - Set enable wizard remote on. (you may need to toggle this whne you change the server URL)
 - Tap battery optimization and select Allow.
 - Tap Background Launch Permission to enable accessibility mode.<details><summary>Android will make this step difficult</summary>
 You will have to go to Settings > Apps > All apps > wozway > ⋮ menu > allow restricted settings
@@ -103,7 +104,6 @@ The Manage Phrases dialog lets you upload a `txt` file or paste in the box to ge
 - Clicking Start Stream will begin streaming 360 video
 
 All data is stored in the recordings directory on the server. later I'll make an interface to browse, download and vizualize past runs in tandem with data.
-
 
 ## WizBots
 WizBots let you consume audio, video, and sensor data to automate wizzard interactions. There are a handful of examples but there's no reason these couldn't be made more complex integrating LLMs or video understanding models.
