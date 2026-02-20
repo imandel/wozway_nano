@@ -1,9 +1,8 @@
-# WozWay Wizard Bot Examples
+# WizBot Examples
 
 Simple scripts that connect to the WozWay server as automated wizards,
 react to sensor data and/or the video stream, and speak messages to the user.
 
-All scripts use inline dependencies and run with `uv run` -- no manual install needed.
 
 ## Files
 
@@ -17,10 +16,10 @@ All scripts use inline dependencies and run with `uv run` -- no manual install n
 ## Usage
 
 ```
-uv run periodic_prompt.py --server 192.168.1.100:3002
-uv run gps_narrator.py --server 192.168.1.100:3002 --csv example_route.csv
-uv run motion_alerts.py --server 192.168.1.100:3002 --speed-limit 13.4
-uv run stream_watcher.py --server 192.168.1.100:3002
+uv run periodic_prompt.py --server 157.245.218.34.nip.io
+uv run gps_narrator.py --server 157.245.218.34.nip.io --csv example_route.csv
+uv run motion_alerts.py --server 157.245.218.34.nip.io --speed-limit 13.4
+uv run stream_watcher.py --server 157.245.218.34.nip.io
 ```
 
 The server can be an ip:port (direct) or a domain (via Caddy with TLS).

@@ -24,7 +24,6 @@ async def main():
         while True:
             await asyncio.sleep(random.uniform(30, 120))
             await client.speak("Is now a good time?")
-            print("IGNAT")
 
 
 if __name__ == "__main__":
