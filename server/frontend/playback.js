@@ -69,6 +69,36 @@ const chatLogEl = document.getElementById('chat-log');
 
 controller.setVideoElement(video);
 
+// Size the video to fit without black bars, capped at 60vh.
+// The video sets the row height; the map fills the remaining width.
+let videoAspect = 0;
+
+function sizeVideoToFit() {
+    if (!videoAspect) return;
+    const maxH = window.innerHeight * 0.6;
+    const mapMinW = 200;
+    const availW = window.innerWidth - mapMinW;
+    // Video width from aspect ratio at max height
+    let w = maxH * videoAspect;
+    let h = maxH;
+    // If that's wider than available, shrink to fit width
+    if (w > availW) {
+        w = availW;
+        h = w / videoAspect;
+    }
+    video.style.width = `${Math.round(w)}px`;
+    video.style.height = `${Math.round(h)}px`;
+}
+
+video.addEventListener('loadedmetadata', () => {
+    if (video.videoWidth && video.videoHeight) {
+        videoAspect = video.videoWidth / video.videoHeight;
+        sizeVideoToFit();
+    }
+});
+
+window.addEventListener('resize', sizeVideoToFit);
+
 // =============================================================================
 // SESSION LIST
 // =============================================================================
@@ -123,9 +153,13 @@ async function loadSessionList() {
 // SESSION LOADING
 // =============================================================================
 
-async function openSession(index) {
+async function openSession(index, { pushState = true } = {}) {
     currentSessionIndex = index;
     const meta = sessions[index];
+
+    if (pushState) {
+        history.pushState({ sessionId: meta.id }, '', `?session=${encodeURIComponent(meta.id)}`);
+    }
 
     sessionListView.style.display = 'none';
     playbackView.style.display = 'flex';
@@ -210,10 +244,14 @@ async function buildVideoTimespans(sessionData) {
     return timespans;
 }
 
-function showSessionList() {
+function showSessionList({ pushState = true } = {}) {
     controller.pause();
     sessionListView.style.display = '';
     playbackView.style.display = 'none';
+
+    if (pushState) {
+        history.pushState({}, '', window.location.pathname);
+    }
 }
 
 function updateNavButtons() {
@@ -784,17 +822,35 @@ unitsToggle.addEventListener('click', () => {
 
 // Timeline slider
 let sliderDragging = false;
+let wasPlayingBeforeScrub = false;
+
+timelineSlider.addEventListener('mousedown', () => {
+    sliderDragging = true;
+    wasPlayingBeforeScrub = controller.isPlaying;
+    if (controller.isPlaying) controller.pause();
+});
+
+timelineSlider.addEventListener('touchstart', () => {
+    sliderDragging = true;
+    wasPlayingBeforeScrub = controller.isPlaying;
+    if (controller.isPlaying) controller.pause();
+}, { passive: true });
 
 timelineSlider.addEventListener('input', () => {
-    sliderDragging = true;
     const pct = timelineSlider.value / 1000;
     const ts = controller.startTime + pct * controller.duration;
     controller.seek(ts);
 });
 
-timelineSlider.addEventListener('change', () => {
+function endScrub() {
+    if (!sliderDragging) return;
     sliderDragging = false;
-});
+    if (wasPlayingBeforeScrub) controller.play();
+}
+
+timelineSlider.addEventListener('mouseup', endScrub);
+timelineSlider.addEventListener('touchend', endScrub);
+timelineSlider.addEventListener('change', endScrub);
 
 // =============================================================================
 // UNIFIED TIME UPDATE
@@ -920,6 +976,19 @@ function checkUrlForSession() {
 // =============================================================================
 // STARTUP
 // =============================================================================
+
+window.addEventListener('popstate', () => {
+    const params = new URLSearchParams(window.location.search);
+    const sessionId = params.get('session');
+    if (sessionId) {
+        const idx = sessions.findIndex(s => s.id === sessionId);
+        if (idx >= 0) {
+            openSession(idx, { pushState: false });
+        }
+    } else {
+        showSessionList({ pushState: false });
+    }
+});
 
 window.addEventListener('DOMContentLoaded', async () => {
     await loadSessionList();

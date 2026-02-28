@@ -1070,6 +1070,9 @@ const server = Bun.serve({
                         streamId,
                         timestamp: Date.now()
                     });
+
+                    // End the session so next connection gets a fresh JSONL file
+                    endSession(streamId);
                 }
 
             } else if (type === 'wizard') {
