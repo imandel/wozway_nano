@@ -12,7 +12,7 @@ import type {
     SegmentHookPayload,
     StreamHookPayload,
 } from './types';
-import { mkdir, exists, appendFile } from 'fs/promises';
+import { mkdir, exists, appendFile, readdir, readFile } from 'fs/promises';
 import { join } from 'path';
 
 // =============================================================================
@@ -568,6 +568,232 @@ function findStreamIdForMtxPath(mtxPath: string): string | null {
 }
 
 // =============================================================================
+// PLAYBACK API HELPERS
+// =============================================================================
+
+const GRAVITY = 9.81;
+
+async function findSessionFiles(): Promise<{ dir: string; file: string; path: string }[]> {
+    const results: { dir: string; file: string; path: string }[] = [];
+
+    async function scanDir(dirPath: string) {
+        try {
+            if (!await exists(dirPath)) return;
+            const entries = await readdir(dirPath, { withFileTypes: true });
+            for (const entry of entries) {
+                const fullPath = join(dirPath, entry.name);
+                if (entry.isDirectory()) {
+                    await scanDir(fullPath);
+                } else if (entry.name.endsWith('_events.jsonl')) {
+                    results.push({ dir: dirPath, file: entry.name, path: fullPath });
+                }
+            }
+        } catch (error) {
+            console.error(`Error scanning ${dirPath}:`, error);
+        }
+    }
+
+    await scanDir(config.recordingsPath);
+    return results;
+}
+
+async function listSessions(): Promise<any[]> {
+    const files = await findSessionFiles();
+    const sessions: any[] = [];
+
+    for (const { path: filePath } of files) {
+        try {
+            const content = await readFile(filePath, 'utf-8');
+            const lines = content.trim().split('\n').filter(l => l.length > 0);
+            if (lines.length === 0) continue;
+
+            const header = JSON.parse(lines[0]);
+            if (header.type !== 'session_header') continue;
+
+            // Quick stats pass
+            let hasGPS = false;
+            let hasSpeech = false;
+            let hasVideo = false;
+            let sensorCount = 0;
+            let speechCount = 0;
+            let videoSegmentCount = 0;
+            let lastTs = header.server_timestamp;
+
+            for (let i = 1; i < lines.length; i++) {
+                try {
+                    const entry = JSON.parse(lines[i]);
+                    if (entry.server_timestamp > lastTs) lastTs = entry.server_timestamp;
+
+                    switch (entry.type) {
+                        case 'sensor':
+                            sensorCount++;
+                            if (entry.data?.location) hasGPS = true;
+                            break;
+                        case 'speech_event':
+                            if (entry.event === 'started') speechCount++;
+                            hasSpeech = hasSpeech || entry.event === 'started';
+                            break;
+                        case 'video_segment':
+                            videoSegmentCount++;
+                            hasVideo = true;
+                            break;
+                    }
+                } catch { /* skip malformed lines */ }
+            }
+
+            sessions.push({
+                id: header.session_id,
+                streamId: header.stream_id,
+                createdAt: header.created_at,
+                startTimestamp: header.server_timestamp,
+                endTimestamp: lastTs,
+                durationMs: lastTs - header.server_timestamp,
+                hasVideo,
+                hasGPS,
+                hasSpeech,
+                sensorCount,
+                speechCount,
+                videoSegmentCount,
+                entryCount: lines.length,
+            });
+        } catch (error) {
+            console.error(`Error parsing ${filePath}:`, error);
+        }
+    }
+
+    // Sort newest first
+    sessions.sort((a, b) => b.startTimestamp - a.startTimestamp);
+    return sessions;
+}
+
+async function getSessionData(sessionId: string): Promise<any | null> {
+    const files = await findSessionFiles();
+    const match = files.find(f => f.file.startsWith(sessionId));
+    if (!match) return null;
+
+    const content = await readFile(match.path, 'utf-8');
+    const lines = content.trim().split('\n').filter(l => l.length > 0);
+    if (lines.length === 0) return null;
+
+    const header = JSON.parse(lines[0]);
+
+    const gpsTrail: any[] = [];
+    const imuSamples: any[] = [];
+    const speechEvents: any[] = [];
+    const deviceEvents: any[] = [];
+    const lifecycleEvents: any[] = [];
+    const videoSegments: any[] = [];
+
+    let lastTs = header.server_timestamp;
+
+    for (let i = 1; i < lines.length; i++) {
+        try {
+            const entry = JSON.parse(lines[i]);
+            if (entry.server_timestamp > lastTs) lastTs = entry.server_timestamp;
+
+            switch (entry.type) {
+                case 'sensor':
+                    if (entry.data?.location) {
+                        gpsTrail.push({
+                            ts: entry.server_timestamp,
+                            lat: entry.data.location.lat,
+                            lng: entry.data.location.lng,
+                            speed: entry.data.location.speed ?? null,
+                            bearing: entry.data.location.bearing ?? null,
+                            accuracy: entry.data.location.accuracy ?? null,
+                            altitude: entry.data.location.altitude ?? null,
+                        });
+                    }
+                    if (entry.data?.imu) {
+                        const [x, y, z] = entry.data.imu.accel;
+                        imuSamples.push({
+                            ts: entry.server_timestamp,
+                            accelMag: Math.sqrt(x * x + y * y + z * z) - GRAVITY,
+                        });
+                    }
+                    break;
+
+                case 'speech_event':
+                    speechEvents.push({
+                        ts: entry.server_timestamp,
+                        videoMs: entry.video_ms ?? null,
+                        event: entry.event,
+                        text: entry.text,
+                    });
+                    break;
+
+                case 'device_event':
+                    deviceEvents.push({
+                        ts: entry.server_timestamp,
+                        event: entry.event,
+                        connectionId: entry.connection_id ?? null,
+                    });
+                    break;
+
+                case 'stream_lifecycle':
+                    lifecycleEvents.push({
+                        ts: entry.server_timestamp,
+                        event: entry.event,
+                        cameraState: entry.camera_state ?? null,
+                        streamStartTime: entry.stream_start_time ?? null,
+                        videoMs: entry.video_ms ?? null,
+                    });
+                    break;
+
+                case 'video_segment':
+                    videoSegments.push({
+                        ts: entry.server_timestamp,
+                        event: entry.event,
+                        segmentPath: entry.segment_path,
+                        mtxPath: entry.mtx_path,
+                        duration: entry.duration ? parseFloat(entry.duration) : null,
+                    });
+                    break;
+            }
+        } catch { /* skip malformed lines */ }
+    }
+
+    // Compute stream segments (live periods)
+    const streamSegments: any[] = [];
+    let currentSegment: any = null;
+
+    for (const evt of lifecycleEvents) {
+        if (evt.event === 'live' && !currentSegment) {
+            currentSegment = {
+                streamStartTime: evt.streamStartTime,
+                startServerTs: evt.ts,
+                endServerTs: null,
+            };
+        } else if ((evt.event === 'idle' || evt.event === 'stopping') && currentSegment && !currentSegment.endServerTs) {
+            currentSegment.endServerTs = evt.ts;
+            streamSegments.push(currentSegment);
+            currentSegment = null;
+        }
+    }
+    // Handle segment still live at session end
+    if (currentSegment) {
+        currentSegment.endServerTs = lastTs;
+        streamSegments.push(currentSegment);
+    }
+
+    return {
+        header: {
+            sessionId: header.session_id,
+            streamId: header.stream_id,
+            createdAt: header.created_at,
+        },
+        startTimestamp: header.server_timestamp,
+        endTimestamp: lastTs,
+        streamSegments,
+        videoSegments,
+        gpsTrail,
+        imuSamples,
+        speechEvents,
+        deviceEvents,
+    };
+}
+
+// =============================================================================
 // SERVER
 // =============================================================================
 
@@ -684,6 +910,39 @@ const server = Bun.serve({
             });
 
             return Response.json(status);
+        }
+
+        // =====================================================================
+        // PLAYBACK API
+        // =====================================================================
+
+        // List all sessions
+        if (url.pathname === "/api/sessions" && req.method === "GET") {
+            try {
+                const sessions = await listSessions();
+                return Response.json(sessions);
+            } catch (error) {
+                console.error("Failed to list sessions:", error);
+                return Response.json({ error: "Failed to list sessions" }, { status: 500 });
+            }
+        }
+
+        // Get full session data
+        if (url.pathname.startsWith("/api/sessions/") && req.method === "GET") {
+            const id = url.pathname.replace("/api/sessions/", "");
+            if (!id || id.includes("/")) {
+                return new Response("Invalid session ID", { status: 400 });
+            }
+            try {
+                const session = await getSessionData(id);
+                if (!session) {
+                    return new Response("Session not found", { status: 404 });
+                }
+                return Response.json(session);
+            } catch (error) {
+                console.error("Failed to get session:", error);
+                return Response.json({ error: "Failed to get session" }, { status: 500 });
+            }
         }
 
         return new Response("Not Found", { status: 404 });

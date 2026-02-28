@@ -1,0 +1,98 @@
+<!DOCTYPE html>
+<html>
+
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width">
+    <title>Session Playback</title>
+    <link rel="stylesheet" href="style.css">
+    <link rel="stylesheet" href="playback.css">
+    <script type="module" defer src="./playback.js"></script>
+</head>
+
+<body>
+    <!-- Session List (shown when no session is loaded) -->
+    <div id="session-list-view">
+        <div class="session-list-header">
+            <h2>Recorded Sessions</h2>
+        </div>
+        <div id="session-list" class="session-list"></div>
+    </div>
+
+    <!-- Playback View (shown when a session is loaded) -->
+    <div id="playback-view" style="display: none;">
+        <!-- Top: Video + Map -->
+        <div id="playback-top">
+            <div id="playback-video-container">
+                <video id="playback-video" playsinline></video>
+                <div id="video-overlay">No video</div>
+            </div>
+            <div id="playback-map-container">
+                <div id="playback-map"></div>
+                <div id="map-controls">
+                    <label class="map-color-label">Color by</label>
+                    <select id="color-mode">
+                        <option value="speed">Speed</option>
+                        <option value="acceleration">Acceleration</option>
+                        <option value="chat">Chat Events</option>
+                    </select>
+                </div>
+                <button id="pb-recenter-btn" style="display: none;">Re-center</button>
+            </div>
+        </div>
+
+        <!-- Plots + Timeline: vertically stacked, same width -->
+        <div id="playback-tracks">
+            <div class="playback-sensor-section">
+                <div class="sensor-readout">
+                    <span class="sensor-label">Speed</span>
+                    <span class="sensor-value" id="pb-speed-value">--</span>
+                    <span class="sensor-unit" id="pb-speed-unit">km/h</span>
+                </div>
+                <div class="playback-plot" id="pb-speed-plot"></div>
+            </div>
+            <div class="playback-sensor-section">
+                <div class="sensor-readout">
+                    <span class="sensor-label">Accel</span>
+                    <span class="sensor-value" id="pb-accel-value">--</span>
+                    <span class="sensor-unit" id="pb-accel-unit">m/s²</span>
+                </div>
+                <div class="playback-plot" id="pb-accel-plot"></div>
+            </div>
+        </div>
+
+        <!-- Timeline Scrubber -->
+        <div id="playback-timeline">
+            <div id="transport-controls">
+                <button id="btn-prev-session" title="Previous session">◀◀</button>
+                <button id="btn-play-pause" title="Play/Pause">▶</button>
+                <button id="btn-next-session" title="Next session">▶▶</button>
+                <select id="playback-rate">
+                    <option value="0.5">0.5×</option>
+                    <option value="1" selected>1×</option>
+                    <option value="2">2×</option>
+                    <option value="4">4×</option>
+                </select>
+                <span id="time-display">0:00 / 0:00</span>
+                <button id="pb-units-toggle" class="units-toggle">metric</button>
+                <button id="btn-back-to-list" title="Back to session list">Sessions</button>
+            </div>
+            <div id="timeline-track">
+                <div id="timeline-segments"></div>
+                <div id="timeline-markers"></div>
+                <div id="timeline-playhead"></div>
+                <input type="range" id="timeline-slider" min="0" max="1000" value="0" step="1">
+            </div>
+        </div>
+
+        <!-- Bottom: Chat Log -->
+        <div id="playback-bottom">
+            <div id="playback-chat">
+                <div class="playback-section-header">Chat Log</div>
+                <div id="chat-log" class="column-content"></div>
+            </div>
+        </div>
+    </div>
+</body>
+
+</html>

@@ -35,9 +35,15 @@
 		reverse_proxy localhost:{$MEDIAMTX_HLS_PORT:8888}
 	}
 
-	# Playback
+	# Playback API (MediaMTX)
 	handle /playback/* {
+		uri strip_prefix /playback
 		reverse_proxy localhost:{$MEDIAMTX_PLAYBACK_PORT:9996}
+	}
+
+	# Session API
+	handle /api/* {
+		reverse_proxy localhost:{$WIZARD_SERVER_PORT:3002}
 	}
 
 	# Static frontend (catch-all, must be last)

@@ -19,6 +19,7 @@ export default defineConfig({
     rollupOptions: {
       input: {
         main: resolve(__dirname, 'frontend/index.html'),
+        playback: resolve(__dirname, 'frontend/playback.html'),
         publisher: resolve(__dirname, 'frontend/local-publisher.html'),
         test: resolve(__dirname, 'frontend/test.html'),
       }
@@ -29,6 +30,13 @@ export default defineConfig({
   server: {
     port: 5173,
     open: false,
+    proxy: {
+      '/api': 'http://localhost:3002',
+      '/playback/': {
+        target: 'http://localhost:9996',
+        rewrite: (path: string) => path.replace(/^\/playback/, ''),
+      },
+    },
   },
   
   // Environment variable prefix
