@@ -316,50 +316,55 @@ async function handleDeviceMessage(ws: any, connInfo: ConnectionInfo, data: any)
 
     // Device state updates
     if (data.type === 'device_state' && validateDeviceState(data)) {
-        const session = getOrCreateSession(streamId);
-
-        // --- Stream lifecycle logging ---
-        const prevStreamState = session.streamStartTime !== null ? 'live' : 'idle';
-
-        // Capture stream start time for video_ms calculation
-        if (data.streamStartTime && !session.streamStartTime) {
-            session.streamStartTime = data.streamStartTime;
-            console.log(`Stream started at: ${data.streamStartTime}`);
-        }
-
-        // Clear stream start time if stream stopped
-        if (data.stream === 'idle' || data.stream === 'error') {
-            session.streamStartTime = null;
-        }
-
-        // Log stream lifecycle transitions
         const streamEvent = data.stream as 'starting' | 'live' | 'stopping' | 'idle' | 'error';
-        const lifecycleEntry: LogEntry = {
-            type: 'stream_lifecycle',
-            server_timestamp: Date.now(),
-            event: streamEvent,
-            camera_state: data.camera,
-        };
+        const isStreamActive = streamEvent === 'starting' || streamEvent === 'live' || streamEvent === 'stopping';
 
-        // Add device-origin fields when available
-        if (data.timestamp) {
-            (lifecycleEntry as any).timestamp = data.timestamp;
-            (lifecycleEntry as any).video_ms = computeVideoMs(session, data.timestamp);
+        // Only create a session when the stream starts — JSONL files correspond to video sessions
+        let session = streamSessions.get(streamId);
+        if (!session && isStreamActive) {
+            session = getOrCreateSession(streamId);
         }
 
-        // On stream going live, record the critical sync point
-        if (data.stream === 'live' && data.streamStartTime) {
-            lifecycleEntry.stream_start_time = data.streamStartTime;
-            lifecycleEntry.clock_offset = Date.now() - data.streamStartTime;
+        if (session) {
+            // Capture stream start time for video_ms calculation
+            if (data.streamStartTime && !session.streamStartTime) {
+                session.streamStartTime = data.streamStartTime;
+                console.log(`Stream started at: ${data.streamStartTime}`);
+            }
+
+            // Clear stream start time if stream stopped
+            if (data.stream === 'idle' || data.stream === 'error') {
+                session.streamStartTime = null;
+            }
+
+            // Log stream lifecycle transitions
+            const lifecycleEntry: LogEntry = {
+                type: 'stream_lifecycle',
+                server_timestamp: Date.now(),
+                event: streamEvent,
+                camera_state: data.camera,
+            };
+
+            // Add device-origin fields when available
+            if (data.timestamp) {
+                (lifecycleEntry as any).timestamp = data.timestamp;
+                (lifecycleEntry as any).video_ms = computeVideoMs(session, data.timestamp);
+            }
+
+            // On stream going live, record the critical sync point
+            if (data.stream === 'live' && data.streamStartTime) {
+                lifecycleEntry.stream_start_time = data.streamStartTime;
+                lifecycleEntry.clock_offset = Date.now() - data.streamStartTime;
+            }
+
+            if (data.stream === 'error' && data.error) {
+                lifecycleEntry.error_message = data.error;
+            }
+
+            writeLogEntry(session, lifecycleEntry);
         }
 
-        if (data.stream === 'error' && data.error) {
-            lifecycleEntry.error_message = data.error;
-        }
-
-        writeLogEntry(session, lifecycleEntry);
-
-        // Broadcast to wizards
+        // Always broadcast to wizards (live dashboard needs state regardless)
         broadcastToWizards(streamId, {
             ...data,
             timestamp: Date.now()
@@ -377,20 +382,22 @@ async function handleDeviceMessage(ws: any, connInfo: ConnectionInfo, data: any)
             return;
         }
 
-        const session = getOrCreateSession(streamId);
-        const videoMs = computeVideoMs(session, sensorData.timestamp);
+        const session = streamSessions.get(streamId);
+        const videoMs = session ? computeVideoMs(session, sensorData.timestamp) : null;
 
-        // Log with unified envelope
-        const sensorEntry: LogEntry = {
-            type: 'sensor',
-            server_timestamp: Date.now(),
-            timestamp: sensorData.timestamp,
-            video_ms: videoMs,
-            data: sensorData,
-        };
-        writeLogEntry(session, sensorEntry);
+        // Only log to JSONL if a session exists (stream has been started)
+        if (session) {
+            const sensorEntry: LogEntry = {
+                type: 'sensor',
+                server_timestamp: Date.now(),
+                timestamp: sensorData.timestamp,
+                video_ms: videoMs,
+                data: sensorData,
+            };
+            writeLogEntry(session, sensorEntry);
+        }
 
-        // Broadcast to wizards
+        // Always broadcast to wizards (live dashboard needs it regardless)
         broadcastToWizards(streamId, {
             type: 'sensor_update',
             video_ms: videoMs,
@@ -406,21 +413,23 @@ async function handleDeviceMessage(ws: any, connInfo: ConnectionInfo, data: any)
 
     // Speech events from device TTS
     if (validateSpeechEvent(data)) {
-        const session = getOrCreateSession(streamId);
-        const videoMs = computeVideoMs(session, data.timestamp);
+        const session = streamSessions.get(streamId);
+        const videoMs = session ? computeVideoMs(session, data.timestamp) : null;
 
         console.log(`Speech ${data.event}: "${data.text}" (video_ms: ${videoMs})`);
 
-        // Log to JSONL
-        const speechEntry: LogEntry = {
-            type: 'speech_event',
-            server_timestamp: Date.now(),
-            timestamp: data.timestamp,
-            video_ms: videoMs,
-            event: data.event,
-            text: data.text,
-        };
-        writeLogEntry(session, speechEntry);
+        // Only log to JSONL if a session exists (stream has been started)
+        if (session) {
+            const speechEntry: LogEntry = {
+                type: 'speech_event',
+                server_timestamp: Date.now(),
+                timestamp: data.timestamp,
+                video_ms: videoMs,
+                event: data.event,
+                text: data.text,
+            };
+            writeLogEntry(session, speechEntry);
+        }
 
         // Broadcast to wizards so dashboard can show feedback
         broadcastToWizards(streamId, {
@@ -964,7 +973,8 @@ const server = Bun.serve({
 
             console.log(`Connected: ${type} #${connectionId} (${streamId})`);
 
-            const session = getOrCreateSession(streamId);
+            // Don't create a session on device connect — wait for stream to start
+            let session = streamSessions.get(streamId);
 
             if (type === 'device') {
                 // Replace existing device
@@ -975,15 +985,17 @@ const server = Bun.serve({
                 }
 
                 deviceConnections.set(streamId, ws);
-                session.device = ws;
+                if (session) session.device = ws;
 
-                // Log device connection
-                writeLogEntry(session, {
-                    type: 'device_event',
-                    server_timestamp: Date.now(),
-                    event: 'connected',
-                    connection_id: connectionId,
-                });
+                // Log device connection (only if session already exists)
+                if (session) {
+                    writeLogEntry(session, {
+                        type: 'device_event',
+                        server_timestamp: Date.now(),
+                        event: 'connected',
+                        connection_id: connectionId,
+                    });
+                }
 
                 // Notify wizards
                 broadcastToWizards(streamId, {
@@ -997,7 +1009,7 @@ const server = Bun.serve({
                     wizardConnections.set(streamId, new Set());
                 }
                 wizardConnections.get(streamId)!.add(ws);
-                session.wizards.add(ws);
+                if (session) session.wizards.add(ws);
 
                 // Send current device status
                 sendMessage(ws, {
