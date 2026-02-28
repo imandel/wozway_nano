@@ -189,57 +189,38 @@ async function openSession(index, { pushState = true } = {}) {
     }
 }
 
-async function buildVideoTimespans(sessionData) {
+function buildVideoTimespans(sessionData) {
     const timespans = [];
 
-    // Use stream segments from our data + match with MediaMTX recordings
-    const streamPath = sessionData.header.streamId.replace(/\//g, '/') + '_web';
-    const startDate = new Date(sessionData.startTimestamp).toISOString();
-    const endDate = new Date(sessionData.endTimestamp).toISOString();
+    // Build timespans from actual MP4 files recorded by MediaMTX.
+    // Each "complete" video_segment entry has a file path and duration.
+    // The segment_path filename encodes the start timestamp.
+    for (const seg of sessionData.videoSegments) {
+        if (seg.event !== 'complete' || !seg.segmentPath || !seg.duration) continue;
 
-    try {
-        const resp = await fetch(
-            `/playback/list?path=${encodeURIComponent(streamPath)}` +
-            `&start=${encodeURIComponent(startDate)}` +
-            `&end=${encodeURIComponent(endDate)}`
-        );
+        // segment_path looks like: ./recordings/live/stream_web/2026-02-27_17-56-36_1772232996_307007.mp4
+        // Format: date_time_epochSeconds_microseconds.mp4
+        const filename = seg.segmentPath.split('/').pop();
+        const match = filename.match(/(\d{10})_(\d+)\.mp4$/);
+        if (!match) continue;
 
-        if (resp.ok) {
-            const mtxSpans = await resp.json();
-            if (Array.isArray(mtxSpans)) {
-                for (const span of mtxSpans) {
-                    const startMs = new Date(span.start).getTime();
-                    const durationMs = span.duration * 1000;
-                    // Always build our own URL with /playback/ prefix —
-                    // MediaMTX returns URLs relative to its own address
-                    // which won't have the proxy prefix.
-                    const videoUrl = `/playback/get?path=${encodeURIComponent(streamPath)}&start=${encodeURIComponent(span.start)}&duration=${span.duration}`;
-                    timespans.push({
-                        startServerTs: startMs,
-                        endServerTs: startMs + durationMs,
-                        durationSec: span.duration,
-                        url: videoUrl,
-                    });
-                }
-            }
-        }
-    } catch (err) {
-        console.error('MediaMTX playback list failed, falling back to stream segments:', err);
+        const startMs = parseInt(match[1], 10) * 1000 + Math.floor(parseInt(match[2], 10) / 1000);
+        const durationMs = seg.duration * 1000;
+
+        // Build URL: strip leading ./ from segment_path and serve via /recordings/
+        const urlPath = seg.segmentPath.replace(/^\.\/recordings\//, '');
+        const url = `/recordings/${urlPath}`;
+
+        timespans.push({
+            startServerTs: startMs,
+            endServerTs: startMs + durationMs,
+            durationSec: seg.duration,
+            url,
+        });
     }
 
-    // Fallback: if no MediaMTX data, use stream segments from JSONL
-    if (timespans.length === 0 && sessionData.streamSegments.length > 0) {
-        for (const seg of sessionData.streamSegments) {
-            const startDate = new Date(seg.startServerTs).toISOString();
-            const durationSec = (seg.endServerTs - seg.startServerTs) / 1000;
-            timespans.push({
-                startServerTs: seg.startServerTs,
-                endServerTs: seg.endServerTs,
-                durationSec,
-                url: `/playback/get?path=${encodeURIComponent(streamPath)}&start=${encodeURIComponent(startDate)}&duration=${durationSec}`,
-            });
-        }
-    }
+    // Sort by start time
+    timespans.sort((a, b) => a.startServerTs - b.startServerTs);
 
     return timespans;
 }

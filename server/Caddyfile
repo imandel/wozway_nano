@@ -41,6 +41,13 @@
 		reverse_proxy localhost:{$MEDIAMTX_PLAYBACK_PORT:9996}
 	}
 
+	# Recordings (static MP4 files)
+	handle /recordings/* {
+		root * {$RECORDINGS_PATH:./recordings}
+		uri strip_prefix /recordings
+		file_server
+	}
+
 	# Session API
 	handle /api/* {
 		reverse_proxy localhost:{$WIZARD_SERVER_PORT:3002}

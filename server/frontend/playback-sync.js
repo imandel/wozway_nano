@@ -6,8 +6,8 @@
 //   1. Video timeupdate — when playing inside a video span
 //   2. RAF ticker — when playing in a gap (no video)
 //
-// Key invariant: _videoDriving is only set to true AFTER the video element
-// has been confirmed at the correct position (seeked event fired).
+// Video spans map to seekable MP4 files served statically.
+// span.startServerTs + video.currentTime*1000 = server timestamp.
 // =============================================================================
 
 export class PlaybackController {
@@ -27,18 +27,15 @@ export class PlaybackController {
         this._currentVideoSpan = null;
         this._videoElement = null;
 
-        // Guards against async races
-        this._syncId = 0;           // incremented on every _syncAndStart call; stale calls bail out
-        this._videoDriving = false;  // true only when video timeupdate should drive the clock
+        this._syncId = 0;
+        this._videoDriving = false;
     }
 
     setVideoElement(el) {
         this._videoElement = el;
 
         el.addEventListener('timeupdate', () => {
-            // Only drive the clock if we explicitly handed control to the video
             if (!this._videoDriving) return;
-
             const span = this._currentVideoSpan;
             if (!span) return;
 
@@ -93,14 +90,9 @@ export class PlaybackController {
     seek(serverTs) {
         serverTs = Math.max(this.startTime, Math.min(this.endTime, serverTs));
         this.currentTime = serverTs;
-
-        // Stop any clock driver — we'll restart after positioning
         this._videoDriving = false;
         this._stopTicking();
-
         this._notify();
-
-        // Position the video (or clear it) and restart clock if playing
         this._syncAndStart();
     }
 
@@ -168,7 +160,6 @@ export class PlaybackController {
                 return;
             }
 
-            // Check if we've entered a video span
             const span = this.findVideoSpan(this.currentTime);
             if (span) {
                 this._syncAndStart();
@@ -197,11 +188,7 @@ export class PlaybackController {
         this._currentVideoSpan = null;
     }
 
-    /**
-     * Wait for a video event with a timeout. Returns true if the event fired,
-     * false if timed out.
-     */
-    _waitForVideoEvent(eventName, timeoutMs = 3000) {
+    _waitForEvent(eventName, timeoutMs = 5000) {
         const video = this._videoElement;
         return new Promise((resolve) => {
             const timer = setTimeout(() => { cleanup(); resolve(false); }, timeoutMs);
@@ -214,10 +201,6 @@ export class PlaybackController {
         });
     }
 
-    /**
-     * The single entry point for "position the video and (re)start the clock".
-     * Fully async — uses _syncId to discard stale calls after any await.
-     */
     async _syncAndStart() {
         const mySyncId = ++this._syncId;
         const video = this._videoElement;
@@ -226,31 +209,27 @@ export class PlaybackController {
 
         // ----- No video at this time -----
         if (!span) {
-            if (video && this._currentVideoSpan) {
+            if (this._currentVideoSpan) {
                 video.pause();
                 video.removeAttribute('src');
                 video.load();
             }
             this._currentVideoSpan = null;
             this._videoDriving = false;
-
-            if (this.isPlaying) {
-                this._startTicking();
-            }
+            if (this.isPlaying) this._startTicking();
             return;
         }
 
         const offsetSec = (targetTime - span.startServerTs) / 1000;
 
-        // ----- Same span: seek within it -----
+        // ----- Same MP4 file already loaded — just seek -----
         if (this._currentVideoSpan === span && video.src) {
             this._videoDriving = false;
 
-            // Only issue a seek if the video isn't already close
             const drift = Math.abs(video.currentTime - offsetSec);
-            if (drift > 0.05) {
+            if (drift > 0.1) {
                 video.currentTime = offsetSec;
-                await this._waitForVideoEvent('seeked');
+                await this._waitForEvent('seeked');
                 if (mySyncId !== this._syncId) return;
             }
 
@@ -261,7 +240,7 @@ export class PlaybackController {
             return;
         }
 
-        // ----- Different span: load new video source -----
+        // ----- Different MP4 file — load it -----
         this._videoDriving = false;
         this._stopTicking();
         if (!video.paused) video.pause();
@@ -270,7 +249,6 @@ export class PlaybackController {
         video.src = span.url;
         video.playbackRate = this.playbackRate;
 
-        // Wait for video to be loadable
         try {
             await new Promise((resolve, reject) => {
                 const onCanPlay = () => { cleanup(); resolve(); };
@@ -284,7 +262,7 @@ export class PlaybackController {
                 video.load();
             });
         } catch (e) {
-            console.warn('Video load failed:', span.url);
+            console.warn('Video load failed:', span.url, e);
             span._failed = true;
             this._currentVideoSpan = null;
             if (mySyncId !== this._syncId) return;
@@ -294,9 +272,9 @@ export class PlaybackController {
 
         if (mySyncId !== this._syncId) return;
 
-        // Seek to the right position and wait for it to complete
+        // Seek to the right position within the MP4
         video.currentTime = offsetSec;
-        await this._waitForVideoEvent('seeked');
+        await this._waitForEvent('seeked');
         if (mySyncId !== this._syncId) return;
 
         if (this.isPlaying) {
