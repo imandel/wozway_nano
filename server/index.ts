@@ -941,6 +941,130 @@ const server = Bun.serve({
             }
         }
 
+        // Download session bundle (zip)
+        if (url.pathname.match(/^\/api\/sessions\/[^/]+\/bundle$/) && req.method === "GET") {
+            const id = url.pathname.replace("/api/sessions/", "").replace("/bundle", "");
+            try {
+                const sessionData = await getSessionData(id);
+                if (!sessionData) {
+                    return new Response("Session not found", { status: 404 });
+                }
+
+                // Find the JSONL file
+                const files = await findSessionFiles();
+                const jsonlMatch = files.find(f => f.file.startsWith(id));
+
+                // Resolve video files: prefer faststart, fall back to original
+                const videoFiles: { arcName: string; diskPath: string; startMs: number; durationSec: number }[] = [];
+                let videoIdx = 0;
+                for (const seg of sessionData.videoSegments) {
+                    if (seg.event !== 'complete' || !seg.segmentPath || !seg.duration) continue;
+                    const origPath = seg.segmentPath.replace(/^\.\//, '');
+                    const base = origPath.replace(/\.mp4$/, '');
+                    const faststartPath = `${base}_faststart.mp4`;
+
+                    let diskPath: string;
+                    if (await exists(faststartPath)) {
+                        diskPath = faststartPath;
+                    } else if (await exists(origPath)) {
+                        diskPath = origPath;
+                    } else {
+                        continue;
+                    }
+
+                    // Parse start timestamp from filename
+                    const filename = origPath.split('/').pop()!;
+                    const match = filename.match(/(\d{10})_(\d+)\.mp4$/);
+                    const startMs = match
+                        ? parseInt(match[1], 10) * 1000 + Math.floor(parseInt(match[2], 10) / 1000)
+                        : 0;
+
+                    videoFiles.push({
+                        arcName: `video_${String(videoIdx++).padStart(3, '0')}.mp4`,
+                        diskPath,
+                        startMs,
+                        durationSec: seg.duration,
+                    });
+                }
+
+                // Build manifest
+                const manifest = {
+                    version: 1,
+                    sessionId: sessionData.header.sessionId,
+                    streamId: sessionData.header.streamId,
+                    createdAt: sessionData.header.createdAt,
+                    videos: videoFiles.map(v => ({
+                        filename: v.arcName,
+                        startMs: v.startMs,
+                        durationSec: v.durationSec,
+                    })),
+                };
+
+                // Create zip via system `zip` command in a temp directory
+                const tmpDir = `/tmp/bundle_${id}_${Date.now()}`;
+                await mkdir(tmpDir, { recursive: true });
+
+                // Write manifest
+                await Bun.write(join(tmpDir, 'manifest.json'), JSON.stringify(manifest, null, 2));
+
+                // Write session data JSON (pre-computed, so offline viewer doesn't need to parse JSONL)
+                await Bun.write(join(tmpDir, 'session.json'), JSON.stringify(sessionData));
+
+                // Copy JSONL
+                if (jsonlMatch) {
+                    const jsonlContent = await readFile(jsonlMatch.path);
+                    await Bun.write(join(tmpDir, 'events.jsonl'), jsonlContent);
+                }
+
+                // Symlink video files (avoid copying large files)
+                for (const v of videoFiles) {
+                    const absPath = join(process.cwd(), v.diskPath);
+                    const linkPath = join(tmpDir, v.arcName);
+                    try {
+                        await Bun.write(linkPath, ''); // create placeholder
+                        const { unlinkSync, symlinkSync } = await import('fs');
+                        unlinkSync(linkPath);
+                        symlinkSync(absPath, linkPath);
+                    } catch {
+                        // Fall back to referencing directly
+                    }
+                }
+
+                // Create zip (store-only for mp4s, compress text files)
+                const zipPath = `${tmpDir}.zip`;
+                const zipProc = Bun.spawn(
+                    ['zip', '-r', '-0', zipPath, '.'],
+                    { cwd: tmpDir, stdout: 'pipe', stderr: 'pipe' }
+                );
+                await zipProc.exited;
+
+                // Clean up tmp dir
+                Bun.spawn(['rm', '-rf', tmpDir]);
+
+                if (!await exists(zipPath)) {
+                    return new Response("Failed to create bundle", { status: 500 });
+                }
+
+                const zipFile = Bun.file(zipPath);
+                const zipSize = zipFile.size;
+                const safeName = `session_${id}.zip`;
+
+                // Stream the zip file, then clean up
+                const stream = zipFile.stream();
+                return new Response(stream, {
+                    headers: {
+                        'Content-Type': 'application/zip',
+                        'Content-Disposition': `attachment; filename="${safeName}"`,
+                        'Content-Length': String(zipSize),
+                    },
+                });
+
+            } catch (error) {
+                console.error("Failed to create bundle:", error);
+                return Response.json({ error: "Failed to create bundle" }, { status: 500 });
+            }
+        }
+
         // Get full session data
         if (url.pathname.startsWith("/api/sessions/") && req.method === "GET") {
             const id = url.pathname.replace("/api/sessions/", "");

@@ -12,6 +12,9 @@
 
 .session-list-header {
     padding: 20px 20px 0;
+    display: flex;
+    align-items: center;
+    gap: 12px;
 }
 
 .session-list-header h2 {
@@ -20,6 +23,21 @@
     font-weight: 600;
     text-transform: uppercase;
     letter-spacing: 0.5px;
+}
+
+.import-btn {
+    padding: 6px 14px;
+    font-size: 12px;
+    border: 1px solid #999;
+    background: #e8e3d3;
+    cursor: pointer;
+    text-transform: uppercase;
+    letter-spacing: 0.5px;
+}
+
+.import-btn:hover {
+    background: #ddd8c8;
+    border-color: #666;
 }
 
 .session-list {
@@ -62,9 +80,31 @@
     gap: 12px;
 }
 
+.session-card-right {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+}
+
 .session-card-badges {
     display: flex;
     gap: 6px;
+}
+
+.session-download-btn {
+    padding: 2px 8px;
+    font-size: 11px;
+    border: 1px solid #ccc;
+    background: #e8e3d3;
+    cursor: pointer;
+    text-transform: uppercase;
+    letter-spacing: 0.5px;
+    line-height: 1;
+}
+
+.session-download-btn:hover {
+    background: #ddd8c8;
+    border-color: #999;
 }
 
 .session-badge {

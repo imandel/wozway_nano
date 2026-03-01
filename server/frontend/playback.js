@@ -1,6 +1,7 @@
 import maplibregl from 'maplibre-gl';
 import 'maplibre-gl/dist/maplibre-gl.css';
 import * as Plot from '@observablehq/plot';
+import JSZip from 'jszip';
 import { PlaybackController } from './playback-sync.js';
 
 // =============================================================================
@@ -137,16 +138,106 @@ async function loadSessionList() {
                     <span>${s.speechCount} speech</span>
                 </span>
             </div>
-            <div class="session-card-badges">
-                <span class="session-badge ${s.hasVideo ? '' : 'inactive'}">video</span>
-                <span class="session-badge ${s.hasGPS ? '' : 'inactive'}">gps</span>
-                <span class="session-badge ${s.hasSpeech ? '' : 'inactive'}">chat</span>
+            <div class="session-card-right">
+                <div class="session-card-badges">
+                    <span class="session-badge ${s.hasVideo ? '' : 'inactive'}">video</span>
+                    <span class="session-badge ${s.hasGPS ? '' : 'inactive'}">gps</span>
+                    <span class="session-badge ${s.hasSpeech ? '' : 'inactive'}">chat</span>
+                </div>
+                <button class="session-download-btn" title="Download session" data-session-id="${s.id}">download</button>
             </div>
         `;
 
+        card.querySelector('.session-download-btn').addEventListener('click', (e) => {
+            e.stopPropagation();
+            downloadBundle(s.id);
+        });
         card.addEventListener('click', () => openSession(i));
         sessionListEl.appendChild(card);
     });
+}
+
+function downloadBundle(sessionId) {
+    const a = document.createElement('a');
+    a.href = `/api/sessions/${encodeURIComponent(sessionId)}/bundle`;
+    a.download = `session_${sessionId}.zip`;
+    a.click();
+}
+
+// =============================================================================
+// BUNDLE IMPORT (offline playback)
+// =============================================================================
+
+const btnImport = document.getElementById('btn-import-bundle');
+const bundleFileInput = document.getElementById('bundle-file-input');
+
+btnImport.addEventListener('click', () => bundleFileInput.click());
+bundleFileInput.addEventListener('change', async (e) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    bundleFileInput.value = '';
+    await importBundle(file);
+});
+
+async function importBundle(file) {
+    sessionListEl.innerHTML = '<div class="loading-message">Importing bundle…</div>';
+
+    try {
+        const zip = await JSZip.loadAsync(file);
+
+        // Read manifest
+        const manifestText = await zip.file('manifest.json')?.async('string');
+        if (!manifestText) throw new Error('No manifest.json in bundle');
+        const manifest = JSON.parse(manifestText);
+
+        // Read session data
+        const sessionText = await zip.file('session.json')?.async('string');
+        if (!sessionText) throw new Error('No session.json in bundle');
+        const sessionData = JSON.parse(sessionText);
+
+        // Extract video files as blob URLs
+        const videoTimespans = [];
+        for (const v of manifest.videos) {
+            const videoFile = zip.file(v.filename);
+            if (!videoFile) continue;
+            const blob = await videoFile.async('blob');
+            const blobUrl = URL.createObjectURL(blob);
+            videoTimespans.push({
+                startServerTs: v.startMs,
+                endServerTs: v.startMs + v.durationSec * 1000,
+                durationSec: v.durationSec,
+                url: blobUrl,
+                _blobUrl: true,
+            });
+        }
+        videoTimespans.sort((a, b) => a.startServerTs - b.startServerTs);
+
+        // Clip session start to first video
+        if (videoTimespans.length > 0) {
+            sessionData.startTimestamp = videoTimespans[0].startServerTs;
+        }
+
+        // Switch to playback view
+        sessionListView.style.display = 'none';
+        playbackView.style.display = 'flex';
+        isFollowing = true;
+        document.getElementById('pb-recenter-btn').style.display = 'none';
+
+        controller.loadSession(sessionData, videoTimespans);
+        renderTimeline(sessionData, videoTimespans);
+        renderChatLog(sessionData.speechEvents);
+        initMap(sessionData);
+        renderPlots(sessionData);
+
+        // Disable nav buttons (imported session has no list context)
+        btnPrev.disabled = true;
+        btnNext.disabled = true;
+        currentSessionIndex = -1;
+
+    } catch (err) {
+        console.error('Failed to import bundle:', err);
+        sessionListEl.innerHTML = `<div class="loading-message">Failed to import: ${err.message}</div>`;
+    }
 }
 
 // =============================================================================
@@ -172,8 +263,14 @@ async function openSession(index, { pushState = true } = {}) {
         const resp = await fetch(`/api/sessions/${meta.id}`);
         const sessionData = await resp.json();
 
-        // Build video timespans from MediaMTX playback API
-        const videoTimespans = await buildVideoTimespans(sessionData);
+        // Build video timespans and probe for faststart versions
+        const videoTimespans = buildVideoTimespans(sessionData);
+        await probeVideoUrls(videoTimespans);
+
+        // Clip session start to first video if available, so playback begins at the action
+        if (videoTimespans.length > 0) {
+            sessionData.startTimestamp = videoTimespans[0].startServerTs;
+        }
 
         controller.loadSession(sessionData, videoTimespans);
 
@@ -207,21 +304,43 @@ function buildVideoTimespans(sessionData) {
         const startMs = parseInt(match[1], 10) * 1000 + Math.floor(parseInt(match[2], 10) / 1000);
         const durationMs = seg.duration * 1000;
 
-        // Build URL: strip leading ./ from segment_path and serve via /recordings/
+        // Build URL: prefer _faststart.mp4 (seekable), fall back to original fMP4
         const urlPath = seg.segmentPath.replace(/^\.\/recordings\//, '');
-        const url = `/recordings/${urlPath}`;
+        const base = urlPath.replace(/\.mp4$/, '');
+        const faststartUrl = `/recordings/${base}_faststart.mp4`;
+        const originalUrl = `/recordings/${urlPath}`;
 
         timespans.push({
             startServerTs: startMs,
             endServerTs: startMs + durationMs,
             durationSec: seg.duration,
-            url,
+            faststartUrl,
+            originalUrl,
+            url: null, // resolved during probe
         });
     }
 
     // Sort by start time
     timespans.sort((a, b) => a.startServerTs - b.startServerTs);
 
+    return timespans;
+}
+
+/**
+ * Probe each video timespan: use faststart version if available, else original.
+ * Uses HEAD requests to check existence without downloading.
+ */
+async function probeVideoUrls(timespans) {
+    await Promise.all(timespans.map(async (span) => {
+        try {
+            const resp = await fetch(span.faststartUrl, { method: 'HEAD' });
+            if (resp.ok) {
+                span.url = span.faststartUrl;
+                return;
+            }
+        } catch {}
+        span.url = span.originalUrl;
+    }));
     return timespans;
 }
 

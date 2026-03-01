@@ -68,6 +68,12 @@ export class PlaybackController {
         this._videoDriving = false;
         this._clearVideo();
         this._notify();
+
+        // Preload the first video segment so it's ready when the user hits play
+        const firstSpan = this.findVideoSpan(this.startTime);
+        if (firstSpan) {
+            this._preloadSpan(firstSpan);
+        }
     }
 
     play() {
@@ -179,6 +185,15 @@ export class PlaybackController {
         }
     }
 
+    _preloadSpan(span) {
+        const video = this._videoElement;
+        if (!video || !span?.url) return;
+        this._currentVideoSpan = span;
+        video.preload = 'auto';
+        video.src = span.url;
+        video.load();
+    }
+
     _clearVideo() {
         const video = this._videoElement;
         if (!video) return;
@@ -249,15 +264,17 @@ export class PlaybackController {
         video.src = span.url;
         video.playbackRate = this.playbackRate;
 
+        // Use loadeddata (first frame decoded) rather than canplay (enough buffered)
+        // so playback begins as soon as possible — the fMP4 files are streaming-friendly.
         try {
             await new Promise((resolve, reject) => {
-                const onCanPlay = () => { cleanup(); resolve(); };
+                const onReady = () => { cleanup(); resolve(); };
                 const onError = () => { cleanup(); reject(new Error('Video load failed')); };
                 const cleanup = () => {
-                    video.removeEventListener('canplay', onCanPlay);
+                    video.removeEventListener('loadeddata', onReady);
                     video.removeEventListener('error', onError);
                 };
-                video.addEventListener('canplay', onCanPlay);
+                video.addEventListener('loadeddata', onReady);
                 video.addEventListener('error', onError);
                 video.load();
             });

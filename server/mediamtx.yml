@@ -744,9 +744,10 @@ paths:
       -H "Content-Type: application/json"
       -d "{\"event\":\"create\",\"path\":\"$MTX_PATH\",\"segmentPath\":\"$MTX_SEGMENT_PATH\"}"
     runOnRecordSegmentComplete: >
-      curl -s -X POST http://localhost:3002/hooks/segment
+      bash -c 'curl -s -X POST http://localhost:3002/hooks/segment
       -H "Content-Type: application/json"
-      -d "{\"event\":\"complete\",\"path\":\"$MTX_PATH\",\"segmentPath\":\"$MTX_SEGMENT_PATH\",\"duration\":\"$MTX_SEGMENT_DURATION\"}"
+      -d "{\"event\":\"complete\",\"path\":\"$MTX_PATH\",\"segmentPath\":\"$MTX_SEGMENT_PATH\",\"duration\":\"$MTX_SEGMENT_DURATION\"}";
+      ./scripts/process-segment.sh "$MTX_SEGMENT_PATH"'
   
   # Android app publishes here via RTMP - no recording (recorded via stream_web)
   "live/stream":
