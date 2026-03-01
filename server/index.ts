@@ -362,6 +362,11 @@ async function handleDeviceMessage(ws: any, connInfo: ConnectionInfo, data: any)
             }
 
             writeLogEntry(session, lifecycleEntry);
+
+            // End session when stream stops — JSONL files correspond to video sessions
+            if (data.stream === 'idle' || data.stream === 'error') {
+                endSession(streamId);
+            }
         }
 
         // Always broadcast to wizards (live dashboard needs state regardless)
