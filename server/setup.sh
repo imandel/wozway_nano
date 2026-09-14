@@ -57,6 +57,7 @@ apt-get update -qq
 apt-get install -y -qq \
     curl \
     unzip \
+    zip \
     ffmpeg \
     ufw \
     gettext-base \

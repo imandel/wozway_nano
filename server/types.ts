@@ -39,6 +39,7 @@ export interface SensorData {
 
 export type LogEntryType =
   | 'session_header'
+  | 'session_end'
   | 'sensor'
   | 'stream_lifecycle'
   | 'speech_event'
@@ -109,7 +110,13 @@ export interface MediaMTXHookEntry extends LogEntryBase {
   source_id?: string;
 }
 
+export interface SessionEndEntry extends LogEntryBase {
+  type: 'session_end';
+  reason: string;
+}
+
 export type LogEntry =
+  | SessionEndEntry
   | SessionHeaderEntry
   | SensorLogEntry
   | StreamLifecycleEntry
@@ -145,7 +152,7 @@ export interface WebSocketData {
 // DEVICE STATE (from Android app)
 // =============================================================================
 
-export type CameraState = 'disconnected' | 'connecting' | 'connected';
+export type CameraState = 'disconnected' | 'connecting' | 'connected' | 'waking_up' | 'shutting_down' | 'shutdown';
 export type StreamState = 'idle' | 'starting' | 'live' | 'stopping' | 'error';
 
 export interface DeviceState {
@@ -154,7 +161,7 @@ export interface DeviceState {
   stream: StreamState;
   streamStartTime?: number | null;  // Epoch ms when onLivePushStarted fired
   cameraBattery?: number | null;    // 0-100, null if unknown
-  phoneBattery?: number;            // 0-100
+  phoneBattery?: number | null;            // 0-100
   error?: string;                   // Error message if stream state is 'error'
   timestamp: number;
 }
@@ -270,8 +277,9 @@ export interface StreamSession {
   startTime: Date;
   startTimestamp: number;           // Server timestamp when session started
   streamStartTime: number | null;   // Device timestamp when RTMP started (for video_ms)
-  logFilePath: string | null;
-  logFileWriter: any | null;        // Bun file writer for append-only logging
+  endedAt: number | null;
+  logFilePath: string;
+  logQueue: Promise<void>;         // Ordered writes, including header initialization
   headerWritten: boolean;           // Whether session_header has been written
   wizards: Set<any>;                // Set of wizard WebSocket connections
   device: any | null;               // Device WebSocket connection

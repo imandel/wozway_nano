@@ -749,7 +749,8 @@ paths:
       -d "{\"event\":\"complete\",\"path\":\"$MTX_PATH\",\"segmentPath\":\"$MTX_SEGMENT_PATH\",\"duration\":\"$MTX_SEGMENT_DURATION\"}";
       ./scripts/process-segment.sh "$MTX_SEGMENT_PATH"'
   
-  # Android app publishes here via RTMP - no recording (recorded via stream_web)
+  # Android RTMP ingest currently inherits raw recording from pathDefaults.
+  # Keep originals until the SD-master migration defines the recording policy.
   "live/stream":
     source: publisher
     runOnReady: >
@@ -763,6 +764,6 @@ paths:
     runOnNotReady: >
       curl -s -X POST http://localhost:3002/hooks/stream
       -H "Content-Type: application/json"
-      -d "{\"event\":\"not_ready\",\"path\":\"$MTX_PATH\"}"
+      -d "{\"event\":\"not_ready\",\"path\":\"$MTX_PATH\",\"sourceType\":\"$MTX_SOURCE_TYPE\",\"sourceId\":\"$MTX_SOURCE_ID\"}"
       
   all_others:

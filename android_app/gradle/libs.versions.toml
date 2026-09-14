@@ -1,7 +1,7 @@
 [versions]
 agp = "8.9.0"
-kotlin = "2.0.21"
-jetbrainsKotlinJvm = "2.0.21"
+kotlin = "2.3.20"
+jetbrainsKotlinJvm = "2.3.20"
 coreKtx = "1.10.1"
 appcompat = "1.6.1"
 swiperefreshlayout = "1.1.0"
@@ -50,6 +50,7 @@ filepicker = { group = "com.github.arteaprogramar", name = "Android-MaterialFile
 
 [plugins]
 android-application = { id = "com.android.application", version.ref = "agp" }
+android-library = { id = "com.android.library", version.ref = "agp" }
 kotlin-android = { id = "org.jetbrains.kotlin.android", version.ref = "kotlin" }
 jetbrains-kotlin-jvm = { id = "org.jetbrains.kotlin.jvm", version.ref = "jetbrainsKotlinJvm" }
 

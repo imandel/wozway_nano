@@ -9,11 +9,12 @@ import type {
     Command,
     LogEntry,
     SpeechEvent,
-    SegmentHookPayload,
-    StreamHookPayload,
 } from './types';
-import { mkdir, exists, appendFile, readdir, readFile } from 'fs/promises';
-import { join } from 'path';
+import { mkdir, exists, readdir, readFile } from 'fs/promises';
+import { Sessions, appendSessionLog } from './sessions';
+import { validateCommand, validateDeviceState, validateSensorData, validateSpeechEvent, validateSegmentHook, validateStreamHook, validStreamId } from './validation';
+import { createBundleResponse } from './bundle';
+import { join, resolve } from 'path';
 
 // =============================================================================
 // CONFIGURATION
@@ -31,7 +32,10 @@ const config: ServerConfig = {
 // =============================================================================
 
 const connections = new Map<any, ConnectionInfo>();
-const streamSessions = new Map<string, StreamSession>();
+const sessions = new Sessions(config.recordingsPath);
+const streamSessions = sessions.active;
+const deviceStates = new Map<string, { state: DeviceState; receivedAt: number }>();
+const latestSensors = new Map<string, OutgoingMessage>();
 let connectionCounter = 0;
 
 // Track devices and wizards per stream
@@ -102,109 +106,26 @@ function sendToDevice(streamId: string, message: OutgoingMessage): boolean {
 // STREAM SESSION MANAGEMENT
 // =============================================================================
 
-function generateSessionId(): string {
-    const now = new Date();
-    const pad2 = (n: number) => String(n).padStart(2, '0');
-    const pad3 = (n: number) => String(n).padStart(3, '0');
-
-    return `${now.getFullYear()}-${pad2(now.getMonth() + 1)}-${pad2(now.getDate())}_${pad2(now.getHours())}-${pad2(now.getMinutes())}-${pad2(now.getSeconds())}-${pad3(now.getMilliseconds())}`;
-}
-
-async function createLogFile(streamId: string, sessionId: string): Promise<string | null> {
-    const streamDir = join(config.recordingsPath, streamId.replace(/\//g, '_'));
-    try {
-        if (!await exists(streamDir)) {
-            await mkdir(streamDir, { recursive: true });
-        }
-        const logFilePath = join(streamDir, `${sessionId}_events.jsonl`);
-        // Create empty file
-        await Bun.write(logFilePath, '');
-        return logFilePath;
-    } catch (error) {
-        console.error(`Failed to create log file:`, error);
-        return null;
-    }
-}
-
 function getOrCreateSession(streamId: string): StreamSession {
-    let session = streamSessions.get(streamId);
-    if (!session) {
-        const sessionId = generateSessionId();
-        session = {
-            streamId,
-            sessionId,
-            startTime: new Date(),
-            startTimestamp: Date.now(),
-            streamStartTime: null,
-            logFilePath: null,
-            logFileWriter: null,
-            headerWritten: false,
-            wizards: new Set(),
-            device: null,
-        };
-        streamSessions.set(streamId, session);
-        console.log(`Created session: ${streamId} (${sessionId})`);
-    }
+    const session = sessions.getOrCreate(streamId);
+    session.device = deviceConnections.get(streamId) ?? null;
+    session.wizards = wizardConnections.get(streamId) ?? new Set();
     return session;
 }
 
-function endSession(streamId: string): void {
-    const session = streamSessions.get(streamId);
-    if (session) {
-        const duration = Date.now() - session.startTimestamp;
-        console.log(`Ended session: ${streamId} (${Math.floor(duration / 1000)}s)`);
-        if (session.logFilePath) {
-            console.log(`Event log saved: ${session.logFilePath}`);
-        }
-        // Writer will be garbage collected; appendFile doesn't hold a handle
-        streamSessions.delete(streamId);
-    }
+function writeLogEntry(session: StreamSession, entry: LogEntry): Promise<void> {
+    return appendSessionLog(session, entry).catch(error => console.error('Session log write failed:', error));
 }
 
-// =============================================================================
-// UNIFIED LOG WRITER
-// =============================================================================
-
-/**
- * Append a log entry to the session's JSONL file.
- * Creates the file and writes the session header on first call.
- * Uses appendFile for true append-only writes (no read-then-write).
- */
-async function writeLogEntry(session: StreamSession, entry: LogEntry): Promise<void> {
-    // Create log file on first write if not exists
-    if (!session.logFilePath) {
-        session.logFilePath = await createLogFile(session.streamId, session.sessionId);
-        if (session.logFilePath) {
-            console.log(`Event log: ${session.logFilePath}`);
-        }
-    }
-
-    if (!session.logFilePath) return;
-
-    // Write session header as first entry
-    if (!session.headerWritten) {
-        const header: LogEntry = {
-            type: 'session_header',
-            server_timestamp: session.startTimestamp,
-            session_id: session.sessionId,
-            stream_id: session.streamId,
-            created_at: session.startTime.toISOString(),
-        };
-        try {
-            await appendFile(session.logFilePath, JSON.stringify(header) + '\n');
-            session.headerWritten = true;
-        } catch (error) {
-            console.error('Failed to write session header:', error);
-            return;
-        }
-    }
-
-    // Write the actual entry
-    try {
-        await appendFile(session.logFilePath, JSON.stringify(entry) + '\n');
-    } catch (error) {
-        console.error('Failed to write log entry:', error);
-    }
+function sendSnapshot(ws: any, streamId: string): void {
+    const cached = deviceStates.get(streamId), session = streamSessions.get(streamId);
+    sendMessage(ws, {
+        type: 'state_snapshot', streamId, deviceConnected: deviceConnections.has(streamId),
+        deviceState: cached?.state ?? null, stateReceivedAt: cached?.receivedAt ?? null,
+        sensor: latestSensors.get(streamId) ?? null,
+        session: session ? { sessionId: session.sessionId, streamStartTime: session.streamStartTime } : null,
+        timestamp: Date.now(),
+    });
 }
 
 /**
@@ -212,69 +133,8 @@ async function writeLogEntry(session: StreamSession, entry: LogEntry): Promise<v
  * Returns null if stream hasn't started or timestamp is missing.
  */
 function computeVideoMs(session: StreamSession, deviceTimestamp: number | undefined): number | null {
-    if (!session.streamStartTime || !deviceTimestamp) return null;
+    if (session.streamStartTime === null || deviceTimestamp === undefined) return null;
     return deviceTimestamp - session.streamStartTime;
-}
-
-// =============================================================================
-// VALIDATION
-// =============================================================================
-
-function validateSensorData(data: any): data is SensorData {
-    if (typeof data !== 'object' || data === null) return false;
-    if (typeof data.timestamp !== 'number') return false;
-
-    if (data.location) {
-        const loc = data.location;
-        if (typeof loc.lat !== 'number' || typeof loc.lng !== 'number') return false;
-    }
-
-    if (data.imu) {
-        const imu = data.imu;
-        if (!Array.isArray(imu.accel) || imu.accel.length !== 3 ||
-            !Array.isArray(imu.gyro) || imu.gyro.length !== 3) return false;
-    }
-
-    if (data.activity) {
-        const validActivities = ['IN_VEHICLE', 'ON_BICYCLE', 'ON_FOOT', 'RUNNING', 'STILL', 'WALKING', 'TILTING', 'UNKNOWN'];
-        if (!validActivities.includes(data.activity)) return false;
-    }
-
-    return true;
-}
-
-function validateCommand(data: any): data is Command {
-    if (typeof data !== 'object' || data === null) return false;
-    if (data.type !== 'command') return false;
-
-    const validActions = ['connect_camera', 'disconnect_camera', 'start_stream', 'shutdown_camera', 'stop_stream', 'speak'];
-    if (!validActions.includes(data.action)) return false;
-
-    if (data.action === 'speak' && typeof data.text !== 'string') return false;
-
-    return true;
-}
-
-function validateDeviceState(data: any): data is DeviceState {
-    if (typeof data !== 'object' || data === null) return false;
-    if (data.type !== 'device_state') return false;
-
-    const validCameraStates = ['disconnected', 'connecting', 'connected', 'waking_up', 'shutting_down'];
-    const validStreamStates = ['idle', 'starting', 'live', 'stopping', 'error'];
-
-    if (!validCameraStates.includes(data.camera)) return false;
-    if (!validStreamStates.includes(data.stream)) return false;
-
-    return true;
-}
-
-function validateSpeechEvent(data: any): data is SpeechEvent {
-    if (typeof data !== 'object' || data === null) return false;
-    if (data.type !== 'speech_event') return false;
-    if (!['started', 'done', 'error'].includes(data.event)) return false;
-    if (typeof data.text !== 'string') return false;
-    if (typeof data.timestamp !== 'number') return false;
-    return true;
 }
 
 // =============================================================================
@@ -307,6 +167,7 @@ function startHeartbeatChecker(): void {
 
 async function handleDeviceMessage(ws: any, connInfo: ConnectionInfo, data: any): Promise<void> {
     const { streamId } = connInfo;
+    if (deviceConnections.get(streamId) !== ws) return; // Ignore replaced connections.
 
     // Heartbeat
     if (data.type === 'pong') {
@@ -316,11 +177,17 @@ async function handleDeviceMessage(ws: any, connInfo: ConnectionInfo, data: any)
 
     // Device state updates
     if (data.type === 'device_state' && validateDeviceState(data)) {
-        const streamEvent = data.stream as 'starting' | 'live' | 'stopping' | 'idle' | 'error';
+        deviceStates.set(streamId, { state: { ...data }, receivedAt: Date.now() });
+        const streamEvent = data.stream;
         const isStreamActive = streamEvent === 'starting' || streamEvent === 'live' || streamEvent === 'stopping';
 
         // Only create a session when the stream starts — JSONL files correspond to video sessions
         let session = streamSessions.get(streamId);
+        if (session && isStreamActive && session.streamStartTime !== null &&
+            (data.stream === 'starting' || (data.streamStartTime && data.streamStartTime !== session.streamStartTime))) {
+            sessions.end(session, 'new_stream_start');
+            session = undefined;
+        }
         if (!session && isStreamActive) {
             session = getOrCreateSession(streamId);
         }
@@ -332,10 +199,7 @@ async function handleDeviceMessage(ws: any, connInfo: ConnectionInfo, data: any)
                 console.log(`Stream started at: ${data.streamStartTime}`);
             }
 
-            // Clear stream start time if stream stopped
-            if (data.stream === 'idle' || data.stream === 'error') {
-                session.streamStartTime = null;
-            }
+            // Preserve the sync point while late segments finalize.
 
             // Log stream lifecycle transitions
             const lifecycleEntry: LogEntry = {
@@ -365,14 +229,14 @@ async function handleDeviceMessage(ws: any, connInfo: ConnectionInfo, data: any)
 
             // End session when stream stops — JSONL files correspond to video sessions
             if (data.stream === 'idle' || data.stream === 'error') {
-                endSession(streamId);
+                sessions.end(session, 'device_' + data.stream);
             }
         }
 
         // Always broadcast to wizards (live dashboard needs state regardless)
         broadcastToWizards(streamId, {
             ...data,
-            timestamp: Date.now()
+            server_timestamp: Date.now()
         } as DeviceState);
 
         console.log(`Device state: camera=${data.camera}, stream=${data.stream}`);
@@ -402,13 +266,14 @@ async function handleDeviceMessage(ws: any, connInfo: ConnectionInfo, data: any)
             writeLogEntry(session, sensorEntry);
         }
 
-        // Always broadcast to wizards (live dashboard needs it regardless)
-        broadcastToWizards(streamId, {
+        const update: OutgoingMessage = {
             type: 'sensor_update',
             video_ms: videoMs,
             data: sensorData,
             timestamp: Date.now()
-        });
+        };
+        latestSensors.set(streamId, update);
+        broadcastToWizards(streamId, update);
 
         if (sensorData.location) {
             console.log(`GPS: ${sensorData.location.lat.toFixed(6)}, ${sensorData.location.lng.toFixed(6)}`);
@@ -448,7 +313,7 @@ async function handleDeviceMessage(ws: any, connInfo: ConnectionInfo, data: any)
         return;
     }
 
-    console.warn(`Unknown message from device: ${data.type}`);
+    sendMessage(ws, { type: 'error', message: 'Invalid device message', timestamp: Date.now() });
 }
 
 function handleWizardMessage(ws: any, connInfo: ConnectionInfo, data: any): void {
@@ -465,7 +330,8 @@ function handleWizardMessage(ws: any, connInfo: ConnectionInfo, data: any): void
     if (validateCommand(data)) {
         console.log(`Command: ${data.action}${data.text ? ` "${data.text}"` : ''}`);
 
-        const sent = sendToDevice(streamId, data);
+        const command: Command = { type: 'command', action: data.action, ...(data.action === 'speak' ? { text: data.text } : {}) };
+        const sent = sendToDevice(streamId, command);
         if (!sent) {
             sendMessage(ws, {
                 type: 'error',
@@ -476,109 +342,7 @@ function handleWizardMessage(ws: any, connInfo: ConnectionInfo, data: any): void
         return;
     }
 
-    console.warn(`Unknown message from wizard: ${data.type}`);
-}
-
-// =============================================================================
-// MEDIAMTX HOOK HANDLERS
-// =============================================================================
-
-/**
- * Handle segment create/complete hooks from MediaMTX.
- * Maps the MTX path back to a stream session and logs the segment info.
- */
-async function handleSegmentHook(payload: SegmentHookPayload): Promise<void> {
-    // Map MTX path to our stream ID
-    // MediaMTX records on "live/stream_web", our sessions are keyed on "live/stream"
-    // We need to find the active session - typically there's one device streaming
-    const streamId = findStreamIdForMtxPath(payload.path);
-    if (!streamId) {
-        console.warn(`Segment hook: no active session for MTX path "${payload.path}"`);
-        return;
-    }
-
-    const session = streamSessions.get(streamId);
-    if (!session) return;
-
-    const entry: LogEntry = {
-        type: 'video_segment',
-        server_timestamp: Date.now(),
-        event: payload.event,
-        segment_path: payload.segmentPath,
-        mtx_path: payload.path,
-    };
-
-    if (payload.event === 'complete' && payload.duration) {
-        entry.duration = payload.duration;
-    }
-
-    console.log(`Video segment ${payload.event}: ${payload.segmentPath}`);
-    await writeLogEntry(session, entry);
-}
-
-/**
- * Handle stream ready/not_ready hooks from MediaMTX.
- */
-async function handleStreamHook(payload: StreamHookPayload): Promise<void> {
-    const streamId = findStreamIdForMtxPath(payload.path);
-    if (!streamId) {
-        // For the raw RTMP path, the stream ID matches directly
-        // Try the path itself
-        const session = streamSessions.get(payload.path);
-        if (session) {
-            const entry: LogEntry = {
-                type: 'mediamtx_hook',
-                server_timestamp: Date.now(),
-                event: payload.event === 'ready' ? 'stream_ready' : 'stream_not_ready',
-                mtx_path: payload.path,
-                source_type: payload.sourceType,
-                source_id: payload.sourceId,
-            };
-            console.log(`MediaMTX ${payload.event}: ${payload.path} (${payload.sourceType})`);
-            await writeLogEntry(session, entry);
-        } else {
-            console.log(`MediaMTX ${payload.event}: ${payload.path} (no session)`);
-        }
-        return;
-    }
-
-    const session = streamSessions.get(streamId);
-    if (!session) return;
-
-    const entry: LogEntry = {
-        type: 'mediamtx_hook',
-        server_timestamp: Date.now(),
-        event: payload.event === 'ready' ? 'stream_ready' : 'stream_not_ready',
-        mtx_path: payload.path,
-        source_type: payload.sourceType,
-        source_id: payload.sourceId,
-    };
-
-    console.log(`MediaMTX ${payload.event}: ${payload.path} (${payload.sourceType})`);
-    await writeLogEntry(session, entry);
-}
-
-/**
- * Find our internal stream ID that corresponds to a MediaMTX path.
- * MediaMTX records on "live/stream_web" but our sessions are keyed on "live/stream".
- * This also handles direct matches.
- */
-function findStreamIdForMtxPath(mtxPath: string): string | null {
-    // Direct match
-    if (streamSessions.has(mtxPath)) return mtxPath;
-
-    // The transcoded path "live/stream_web" maps to session "live/stream"
-    // Strip the "_web" suffix as a convention
-    const basePath = mtxPath.replace(/_web$/, '');
-    if (streamSessions.has(basePath)) return basePath;
-
-    // Fallback: find any active session with a device connected
-    // (handles cases where path naming doesn't follow convention)
-    for (const [streamId, session] of streamSessions) {
-        if (session.device) return streamId;
-    }
-
-    return null;
+    sendMessage(ws, { type: 'error', message: 'Invalid command', timestamp: Date.now() });
 }
 
 // =============================================================================
@@ -621,7 +385,7 @@ async function listSessions(): Promise<any[]> {
             const lines = content.trim().split('\n').filter(l => l.length > 0);
             if (lines.length === 0) continue;
 
-            const header = JSON.parse(lines[0]);
+            const header = JSON.parse(lines[0]!);
             if (header.type !== 'session_header') continue;
 
             // Quick stats pass
@@ -635,7 +399,7 @@ async function listSessions(): Promise<any[]> {
 
             for (let i = 1; i < lines.length; i++) {
                 try {
-                    const entry = JSON.parse(lines[i]);
+                    const entry = JSON.parse(lines[i]!);
                     if (entry.server_timestamp > lastTs) lastTs = entry.server_timestamp;
 
                     switch (entry.type) {
@@ -682,14 +446,14 @@ async function listSessions(): Promise<any[]> {
 
 async function getSessionData(sessionId: string): Promise<any | null> {
     const files = await findSessionFiles();
-    const match = files.find(f => f.file.startsWith(sessionId));
+    const match = files.find(f => f.file === `${sessionId}_events.jsonl`);
     if (!match) return null;
 
     const content = await readFile(match.path, 'utf-8');
     const lines = content.trim().split('\n').filter(l => l.length > 0);
     if (lines.length === 0) return null;
 
-    const header = JSON.parse(lines[0]);
+    const header = JSON.parse(lines[0]!);
 
     const gpsTrail: any[] = [];
     const imuSamples: any[] = [];
@@ -697,12 +461,13 @@ async function getSessionData(sessionId: string): Promise<any | null> {
     const deviceEvents: any[] = [];
     const lifecycleEvents: any[] = [];
     const videoSegments: any[] = [];
+    const seenVideoEvents = new Set<string>();
 
     let lastTs = header.server_timestamp;
 
     for (let i = 1; i < lines.length; i++) {
         try {
-            const entry = JSON.parse(lines[i]);
+            const entry = JSON.parse(lines[i]!);
             if (entry.server_timestamp > lastTs) lastTs = entry.server_timestamp;
 
             switch (entry.type) {
@@ -744,6 +509,10 @@ async function getSessionData(sessionId: string): Promise<any | null> {
                     });
                     break;
 
+                case 'session_end':
+                    lifecycleEvents.push({ ts: entry.server_timestamp, event: 'session_end', reason: entry.reason });
+                    break;
+
                 case 'stream_lifecycle':
                     lifecycleEvents.push({
                         ts: entry.server_timestamp,
@@ -754,7 +523,12 @@ async function getSessionData(sessionId: string): Promise<any | null> {
                     });
                     break;
 
-                case 'video_segment':
+                case 'video_segment': {
+                    // Hooks can be delivered more than once; keep the audit entries,
+                    // but do not present/export the same clip twice.
+                    const key = JSON.stringify([entry.event, entry.mtx_path, resolve(entry.segment_path)]);
+                    if (seenVideoEvents.has(key)) break;
+                    seenVideoEvents.add(key);
                     videoSegments.push({
                         ts: entry.server_timestamp,
                         event: entry.event,
@@ -763,6 +537,7 @@ async function getSessionData(sessionId: string): Promise<any | null> {
                         duration: entry.duration ? parseFloat(entry.duration) : null,
                     });
                     break;
+                }
             }
         } catch { /* skip malformed lines */ }
     }
@@ -778,7 +553,7 @@ async function getSessionData(sessionId: string): Promise<any | null> {
                 startServerTs: evt.ts,
                 endServerTs: null,
             };
-        } else if ((evt.event === 'idle' || evt.event === 'stopping') && currentSegment && !currentSegment.endServerTs) {
+        } else if (['idle', 'stopping', 'error', 'session_end'].includes(evt.event) && currentSegment && !currentSegment.endServerTs) {
             currentSegment.endServerTs = evt.ts;
             streamSegments.push(currentSegment);
             currentSegment = null;
@@ -799,6 +574,7 @@ async function getSessionData(sessionId: string): Promise<any | null> {
         startTimestamp: header.server_timestamp,
         endTimestamp: lastTs,
         streamSegments,
+        lifecycleEvents,
         videoSegments,
         gpsTrail,
         imuSamples,
@@ -811,8 +587,12 @@ async function getSessionData(sessionId: string): Promise<any | null> {
 // SERVER
 // =============================================================================
 
-const server = Bun.serve({
+await initializeRecordingsDirectory();
+
+const server = Bun.serve<WebSocketData, {}>({
+    hostname: Bun.env.WIZARD_SERVER_HOST ?? '0.0.0.0',
     port: config.port,
+    maxRequestBodySize: 64 * 1024,
 
     async fetch(req, server) {
         const url = new URL(req.url);
@@ -822,8 +602,8 @@ const server = Bun.serve({
             const streamId = url.searchParams.get("stream");
             const type = url.searchParams.get("type") as 'device' | 'wizard' | null;
 
-            if (!streamId) {
-                return new Response("Missing parameter: stream", { status: 400 });
+            if (!validStreamId(streamId)) {
+                return new Response("Invalid parameter: stream", { status: 400 });
             }
 
             if (type !== 'device' && type !== 'wizard') {
@@ -851,35 +631,30 @@ const server = Bun.serve({
         // Segment hook: POST /hooks/segment
         if (url.pathname === "/hooks/segment" && req.method === "POST") {
             try {
-                const payload: SegmentHookPayload = await req.json();
-                if (!payload.event || !payload.path || !payload.segmentPath) {
+                const payload = await req.json();
+                if (!validateSegmentHook(payload, config.recordingsPath)) {
                     return new Response("Missing required fields", { status: 400 });
                 }
-                // Fire and forget - don't block MediaMTX
-                handleSegmentHook(payload).catch(err =>
-                    console.error('Error handling segment hook:', err)
-                );
-                return new Response("OK", { status: 200 });
+                const handled = await sessions.segment(payload);
+                return new Response(handled ? "OK" : "No segment owner", { status: handled ? 200 : 409 });
             } catch (error) {
                 console.error("Invalid segment hook payload:", error);
-                return new Response("Invalid JSON", { status: 400 });
+                return new Response("Segment hook failed", { status: error instanceof SyntaxError ? 400 : 500 });
             }
         }
 
         // Stream hook: POST /hooks/stream
         if (url.pathname === "/hooks/stream" && req.method === "POST") {
             try {
-                const payload: StreamHookPayload = await req.json();
-                if (!payload.event || !payload.path) {
+                const payload = await req.json();
+                if (!validateStreamHook(payload)) {
                     return new Response("Missing required fields", { status: 400 });
                 }
-                handleStreamHook(payload).catch(err =>
-                    console.error('Error handling stream hook:', err)
-                );
-                return new Response("OK", { status: 200 });
+                const handled = await sessions.media(payload);
+                return new Response(handled ? "OK" : "No publisher owner", { status: handled ? 200 : 409 });
             } catch (error) {
                 console.error("Invalid stream hook payload:", error);
-                return new Response("Invalid JSON", { status: 400 });
+                return new Response("Stream hook failed", { status: error instanceof SyntaxError ? 400 : 500 });
             }
         }
 
@@ -952,7 +727,7 @@ const server = Bun.serve({
 
                 // Find the JSONL file
                 const files = await findSessionFiles();
-                const jsonlMatch = files.find(f => f.file.startsWith(id));
+                const jsonlMatch = files.find(f => f.file === `${id}_events.jsonl`);
 
                 // Resolve video files: prefer faststart, fall back to original
                 const videoFiles: { arcName: string; diskPath: string; startMs: number; durationSec: number }[] = [];
@@ -976,7 +751,7 @@ const server = Bun.serve({
                     const filename = origPath.split('/').pop()!;
                     const match = filename.match(/(\d{10})_(\d+)\.mp4$/);
                     const startMs = match
-                        ? parseInt(match[1], 10) * 1000 + Math.floor(parseInt(match[2], 10) / 1000)
+                        ? parseInt(match[1]!, 10) * 1000 + Math.floor(parseInt(match[2]!, 10) / 1000)
                         : 0;
 
                     videoFiles.push({
@@ -987,77 +762,8 @@ const server = Bun.serve({
                     });
                 }
 
-                // Build manifest
-                const manifest = {
-                    version: 1,
-                    sessionId: sessionData.header.sessionId,
-                    streamId: sessionData.header.streamId,
-                    createdAt: sessionData.header.createdAt,
-                    videos: videoFiles.map(v => ({
-                        filename: v.arcName,
-                        startMs: v.startMs,
-                        durationSec: v.durationSec,
-                    })),
-                };
-
-                // Create zip via system `zip` command in a temp directory
-                const tmpDir = `/tmp/bundle_${id}_${Date.now()}`;
-                await mkdir(tmpDir, { recursive: true });
-
-                // Write manifest
-                await Bun.write(join(tmpDir, 'manifest.json'), JSON.stringify(manifest, null, 2));
-
-                // Write session data JSON (pre-computed, so offline viewer doesn't need to parse JSONL)
-                await Bun.write(join(tmpDir, 'session.json'), JSON.stringify(sessionData));
-
-                // Copy JSONL
-                if (jsonlMatch) {
-                    const jsonlContent = await readFile(jsonlMatch.path);
-                    await Bun.write(join(tmpDir, 'events.jsonl'), jsonlContent);
-                }
-
-                // Symlink video files (avoid copying large files)
-                for (const v of videoFiles) {
-                    const absPath = join(process.cwd(), v.diskPath);
-                    const linkPath = join(tmpDir, v.arcName);
-                    try {
-                        await Bun.write(linkPath, ''); // create placeholder
-                        const { unlinkSync, symlinkSync } = await import('fs');
-                        unlinkSync(linkPath);
-                        symlinkSync(absPath, linkPath);
-                    } catch {
-                        // Fall back to referencing directly
-                    }
-                }
-
-                // Create zip (store-only for mp4s, compress text files)
-                const zipPath = `${tmpDir}.zip`;
-                const zipProc = Bun.spawn(
-                    ['zip', '-r', '-0', zipPath, '.'],
-                    { cwd: tmpDir, stdout: 'pipe', stderr: 'pipe' }
-                );
-                await zipProc.exited;
-
-                // Clean up tmp dir
-                Bun.spawn(['rm', '-rf', tmpDir]);
-
-                if (!await exists(zipPath)) {
-                    return new Response("Failed to create bundle", { status: 500 });
-                }
-
-                const zipFile = Bun.file(zipPath);
-                const zipSize = zipFile.size;
-                const safeName = `session_${id}.zip`;
-
-                // Stream the zip file, then clean up
-                const stream = zipFile.stream();
-                return new Response(stream, {
-                    headers: {
-                        'Content-Type': 'application/zip',
-                        'Content-Disposition': `attachment; filename="${safeName}"`,
-                        'Content-Length': String(zipSize),
-                    },
-                });
+                return await createBundleResponse({ sessionData, jsonlPath: jsonlMatch?.path,
+                    videos: videoFiles, recordingsPath: config.recordingsPath, signal: req.signal });
 
             } catch (error) {
                 console.error("Failed to create bundle:", error);
@@ -1087,6 +793,7 @@ const server = Bun.serve({
     },
 
     websocket: {
+        maxPayloadLength: 64 * 1024,
         open(ws) {
             const { streamId, type, connectionId } = ws.data as WebSocketData;
 
@@ -1114,6 +821,8 @@ const server = Bun.serve({
                 }
 
                 deviceConnections.set(streamId, ws);
+                deviceStates.delete(streamId);
+                latestSensors.delete(streamId);
                 if (session) session.device = ws;
 
                 // Log device connection (only if session already exists)
@@ -1146,6 +855,7 @@ const server = Bun.serve({
                     streamId,
                     timestamp: Date.now()
                 });
+                sendSnapshot(ws, streamId);
             }
 
             // Welcome message
@@ -1173,6 +883,11 @@ const server = Bun.serve({
                 data = JSON.parse(message.toString());
             } catch {
                 sendMessage(ws, { type: 'error', message: 'Invalid JSON', timestamp: Date.now() });
+                return;
+            }
+
+            if (typeof data !== 'object' || data === null || Array.isArray(data)) {
+                sendMessage(ws, { type: 'error', message: 'Message must be an object', timestamp: Date.now() });
                 return;
             }
 
@@ -1212,8 +927,10 @@ const server = Bun.serve({
                         timestamp: Date.now()
                     });
 
-                    // End the session so next connection gets a fresh JSONL file
-                    endSession(streamId);
+                    // Control loss is not media completion. Keep the session/sync point
+                    // until an explicit stop or a new streamStartTime is observed.
+                    deviceStates.delete(streamId);
+                    latestSensors.delete(streamId);
                 }
 
             } else if (type === 'wizard') {
@@ -1239,8 +956,12 @@ const server = Bun.serve({
 // STARTUP
 // =============================================================================
 
-await initializeRecordingsDirectory();
 startHeartbeatChecker();
+for (const signal of ['SIGINT', 'SIGTERM'] as const) process.on(signal, async () => {
+    await server.stop(true);
+    await sessions.flush();
+    process.exit(0);
+});
 
 console.log(`
 ════════════════════════════════════════

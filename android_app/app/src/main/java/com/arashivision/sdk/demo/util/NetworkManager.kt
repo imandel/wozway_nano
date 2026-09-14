@@ -18,10 +18,9 @@ object NetworkManager {
 
     private val logger: Logger = XLog.tag(NetworkManager::class.java.getSimpleName()).build()
 
-    var mobileNet: Network? = null
-        private set
-
-    var wifiNet: Network?  = null
+    private val handles = NetworkHandles<Network>()
+    val mobileNet: Network? get() = handles.cellular
+    val wifiNet: Network? get() = handles.wifi
 
     val cameraNet: Network?
         get() {
@@ -46,7 +45,8 @@ object NetworkManager {
 
     private var mNetworkCallback: ConnectivityManager.NetworkCallback? = null
 
-    fun startNetworkListener() {
+    @Synchronized fun startNetworkListener() {
+        if (mNetworkCallback != null) return
         val connManager: ConnectivityManager =
             InstaApp.instance.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
         val request = NetworkRequest.Builder()
@@ -55,32 +55,22 @@ object NetworkManager {
             .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
             .build()
 
-        mNetworkCallback = object : ConnectivityManager.NetworkCallback() {
-            override fun onAvailable(network: Network) {
-                super.onAvailable(network)
-                logger.d("onAvailable ==>" + network.networkHandle)
-                connManager.getNetworkCapabilities(network)?.also {
-                    if (it.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) {
-                        wifiNet = network
-                    } else if (it.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)) {
-                        mobileNet = network
-                    }
-                }
+        val callback = object : ConnectivityManager.NetworkCallback() {
+            override fun onCapabilitiesChanged(network: Network, capabilities: NetworkCapabilities) {
+                handles.update(
+                    network,
+                    capabilities.hasTransport(NetworkCapabilities.TRANSPORT_WIFI),
+                    capabilities.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)
+                )
             }
 
             override fun onLost(network: Network) {
-                super.onLost(network)
                 logger.d("onLost ==>" + network.networkHandle)
-                connManager.getNetworkCapabilities(network)?.also {
-                    if (it.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) {
-                        mobileNet = null
-                    } else if (it.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)) {
-                        wifiNet = null
-                    }
-                }
+                handles.lost(network)
             }
         }
-        connManager.registerNetworkCallback(request, mNetworkCallback!!)
+        connManager.registerNetworkCallback(request, callback)
+        mNetworkCallback = callback
     }
 
 

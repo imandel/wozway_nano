@@ -80,22 +80,32 @@ class CaptureViewModel : BaseViewModel(), IPreviewStatusListener, ICaptureStatus
                 return@launch
             }
 
-            // Bind camera network for HTTP communication
-            NetworkManager.cameraNet?.let {
-                connectivityManager.bindProcessToNetwork(it)
-            } ?: run {
+            // Only a Wi-Fi camera needs a camera-network binding. USB camera HTTP
+            // access must not depend on Wi-Fi or disturb the selected internet route.
+            val usesCameraWifi = instaCameraManager.cameraConnectedType == InstaCameraManager.CONNECT_TYPE_WIFI
+            val cameraNetwork = if (usesCameraWifi) NetworkManager.cameraNet else null
+            if (usesCameraWifi && cameraNetwork == null) {
                 emitEvent(CaptureEvent.InitCaptureEvent(EventStatus.FAILED, CaptureEvent.InitStep.INIT_SUPPORT_CONFIG))
                 return@launch
             }
-
-            // Initialize support config
-            emitEvent(CaptureEvent.InitCaptureEvent(EventStatus.PROGRESS, CaptureEvent.InitStep.INIT_SUPPORT_CONFIG))
-            if (!initCameraSupportConfig()) {
-                connectivityManager.bindProcessToNetwork(null)
+            val previousBinding = connectivityManager.boundNetworkForProcess
+            val changeBinding = cameraNetwork != null && previousBinding != cameraNetwork
+            if (changeBinding && !connectivityManager.bindProcessToNetwork(cameraNetwork)) {
                 emitEvent(CaptureEvent.InitCaptureEvent(EventStatus.FAILED, CaptureEvent.InitStep.INIT_SUPPORT_CONFIG))
                 return@launch
             }
-            connectivityManager.bindProcessToNetwork(null)
+            try {
+                emitEvent(CaptureEvent.InitCaptureEvent(EventStatus.PROGRESS, CaptureEvent.InitStep.INIT_SUPPORT_CONFIG))
+                if (!initCameraSupportConfig()) {
+                    emitEvent(CaptureEvent.InitCaptureEvent(EventStatus.FAILED, CaptureEvent.InitStep.INIT_SUPPORT_CONFIG))
+                    return@launch
+                }
+            } finally {
+                // Do not overwrite a binding another owner changed while we waited.
+                if (changeBinding && connectivityManager.boundNetworkForProcess == cameraNetwork) {
+                    connectivityManager.bindProcessToNetwork(previousBinding)
+                }
+            }
 
             // Create offline data
             logger.d("initCapture: Creating CameraOfflineData")

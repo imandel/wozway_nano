@@ -1,0 +1,118 @@
+import { afterAll, beforeAll, expect, test } from 'bun:test';
+import { mkdtemp, mkdir, readdir, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+let root: string, base: string, process: ReturnType<typeof Bun.spawn>, output = '';
+const sockets: WebSocket[] = [];
+async function until<T>(read: () => T | Promise<T>, accept: (v: NoInfer<T>) => boolean, timeout = 3000): Promise<T> {
+    const end = Date.now() + timeout;
+    while (Date.now() < end) { const value = await read(); if (accept(value)) return value; await Bun.sleep(10); }
+    throw Error('Timed out waiting for backend state\n' + output.slice(-2000));
+}
+beforeAll(async () => {
+    root = await mkdtemp(join(tmpdir(), 'wozway-server-'));
+    process = Bun.spawn([Bun.argv[0]!, join(import.meta.dir, 'index.ts')], {
+        cwd: root, env: { ...Bun.env, WIZARD_SERVER_PORT: '0', WIZARD_SERVER_HOST: '127.0.0.1', RECORDINGS_PATH: root },
+        stdout: 'pipe', stderr: 'pipe',
+    });
+    void (async () => { for await (const chunk of process.stdout as any) output += new TextDecoder().decode(chunk); })();
+    void (async () => { for await (const chunk of process.stderr as any) output += new TextDecoder().decode(chunk); })();
+    await until(() => output, s => /Port: (\d+)/.test(s));
+    base = 'http://127.0.0.1:' + output.match(/Port: (\d+)/)![1];
+});
+afterAll(async () => {
+    for (const ws of sockets) ws.close();
+    if (process) { process.kill(); await process.exited; }
+    if (root) await rm(root, { recursive: true, force: true });
+});
+async function client(stream: string, type: 'device' | 'wizard') {
+    const ws = new WebSocket(base.replace('http', 'ws') + '/?stream=' + encodeURIComponent(stream) + '&type=' + type), messages: any[] = [];
+    sockets.push(ws); ws.onmessage = e => messages.push(JSON.parse(String(e.data)));
+    await until(() => ws.readyState, s => s === WebSocket.OPEN);
+    return { ws, messages, send: (v: any) => ws.send(JSON.stringify(v)),
+        wait: (match: (v: any) => boolean) => until(() => messages.find(match), v => v !== undefined) };
+}
+const state = (stream: string, time: number | null = null, camera = 'connected') => ({
+    type: 'device_state', camera, stream, streamStartTime: time, timestamp: Date.now(), cameraBattery: 70, phoneBattery: 50,
+});
+async function session(stream: string): Promise<any> {
+    const status: any = await (await fetch(base + '/status')).json();
+    return status.sessions.find((s: any) => s.streamId === stream);
+}
+async function data(id: string): Promise<any> { return (await fetch(base + '/api/sessions/' + id)).json(); }
+async function hook(path: string, body: any) { return fetch(base + '/hooks/' + path, { method: 'POST', body: JSON.stringify(body) }); }
+
+test('wizard reconnect receives current state, batteries and sync point without waiting for another device update', async () => {
+    const device = await client('snapshot', 'device'); device.send(state('live', 1234));
+    await until(() => session('snapshot'), Boolean);
+    const viewer = await client('snapshot', 'wizard');
+    const snapshot = await viewer.wait(m => m.type === 'state_snapshot');
+    expect(snapshot.deviceConnected).toBe(true); expect(snapshot.deviceState.stream).toBe('live');
+    expect(snapshot.deviceState.cameraBattery).toBe(70); expect(snapshot.deviceState.phoneBattery).toBe(50);
+    expect(snapshot.session.streamStartTime).toBe(1234);
+    viewer.ws.close(); const next = await client('snapshot', 'wizard');
+    expect((await next.wait(m => m.type === 'state_snapshot')).session.sessionId).toBe(snapshot.session.sessionId);
+});
+
+test('control disconnect preserves session; replacement sends unknown state until a new snapshot arrives', async () => {
+    const device = await client('control-loss', 'device'); device.send(state('live', 2345));
+    const initial = await until(() => session('control-loss'), Boolean);
+    device.ws.close();
+    await until(async () => (await session('control-loss'))?.hasDevice, v => v === false);
+    const viewer = await client('control-loss', 'wizard');
+    const offline = await viewer.wait(m => m.type === 'state_snapshot');
+    expect(offline.deviceConnected).toBe(false); expect(offline.deviceState).toBeNull();
+    expect(offline.session.sessionId).toBe(initial.sessionId);
+    const replacement = await client('control-loss', 'device');
+    const freshViewer = await client('control-loss', 'wizard');
+    const syncing = await freshViewer.wait(m => m.type === 'state_snapshot');
+    expect(syncing.deviceConnected).toBe(true); expect(syncing.deviceState).toBeNull();
+    replacement.send(state('live', 2345));
+    await freshViewer.wait(m => m.type === 'device_state' && m.stream === 'live');
+    expect((await session('control-loss')).sessionId).toBe(initial.sessionId);
+    replacement.send(state('starting'));
+    const next = await until(() => session('control-loss'), s => s && s.sessionId !== initial.sessionId);
+    expect(next.streamStartTime).toBeNull();
+});
+
+test('HTTP segment completion after stop/restart remains in the old session and preserves video_ms', async () => {
+    const device = await client('live/stream', 'device'); device.send(state('live', 3000));
+    const old = await until(() => session('live/stream'), Boolean);
+    const dir = join(root, 'live/stream_web'); await mkdir(dir, { recursive: true });
+    const now = Date.now(), segmentPath = join(dir, `test_${Math.floor(now / 1000)}_${String(now % 1000 * 1000).padStart(6, '0')}.mp4`);
+    expect((await hook('segment', { event: 'create', path: 'live/stream_web', segmentPath })).status).toBe(200);
+    device.send({ ...state('idle'), timestamp: 4000 }); await until(() => session('live/stream'), v => !v);
+    device.send(state('live', 5000)); const next = await until(() => session('live/stream'), Boolean);
+    expect(next.sessionId).not.toBe(old.sessionId);
+    expect((await hook('segment', { event: 'complete', path: 'live/stream_web', segmentPath, duration: '1' })).status).toBe(200);
+    expect((await hook('segment', { event: 'complete', path: 'live/stream_web', segmentPath, duration: '1' })).status).toBe(200);
+    const oldData = await data(old.sessionId);
+    expect(oldData.videoSegments.map((s: any) => s.event)).toEqual(['create', 'complete']);
+    expect(oldData.lifecycleEvents.find((s: any) => s.event === 'idle').videoMs).toBe(1000);
+    expect((await data(next.sessionId)).videoSegments).toEqual([]);
+    expect((await hook('segment', { event: 'complete', path: 'live/stream_web', segmentPath: join(dir, 'unowned.mp4') })).status).toBe(409);
+});
+
+test('concurrent WebSocket events survive log initialization and invalid messages do not reach the device', async () => {
+    const device = await client('messages', 'device'), viewer = await client('messages', 'wizard');
+    device.send(state('live', 100));
+    for (let i = 0; i < 50; i++) device.send({ type: 'sensor_update', data: { timestamp: 100 + i, imu: { accel: [1, 2, 3], gyro: [4, 5, 6] } } });
+    const current = await until(() => session('messages'), Boolean);
+    await until(() => data(current.sessionId), d => d.imuSamples?.length === 50);
+    viewer.send({ type: 'command', action: 'speak', text: 123 });
+    await viewer.wait(m => m.type === 'error' && m.message === 'Invalid command');
+    expect(device.messages.some(m => m.type === 'command')).toBe(false);
+    viewer.send(null); await viewer.wait(m => m.type === 'error' && m.message === 'Message must be an object');
+    viewer.send({ type: 'command', action: 'stop_stream' });
+    expect((await device.wait(m => m.type === 'command')).action).toBe('stop_stream');
+    device.send(state('idle', null, 'shutdown'));
+    await viewer.wait(m => m.type === 'device_state' && m.camera === 'shutdown');
+});
+
+test('malformed hooks and unsafe stream IDs are rejected', async () => {
+    expect((await hook('segment', { event: 'delete', path: 'live/stream_web', segmentPath: '/etc/passwd' })).status).toBe(400);
+    expect((await hook('stream', { event: 'not_ready', path: 'live/stream' })).status).toBe(400);
+    const response = await fetch(base + '/?stream=../escape&type=device', { headers: { Upgrade: 'websocket' } });
+    expect(response.status).toBe(400);
+    expect((await readdir(root)).includes('escape')).toBe(false);
+});

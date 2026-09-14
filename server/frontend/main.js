@@ -1,6 +1,7 @@
 import maplibregl from 'maplibre-gl';
 import 'maplibre-gl/dist/maplibre-gl.css';
 import ReconnectingWebSocket from 'reconnecting-websocket';
+import { emptyDeviceState, reduceDeviceState } from './device-state.js';
 import { distance } from "@turf/distance";
 import { point } from "@turf/helpers";
 import { initSensorPanel, pushSpeed, pushAcceleration } from './sensors.js';
@@ -52,14 +53,7 @@ const message = document.getElementById('message');
 // =============================================================================
 
 let defaultControls = false;
-let deviceState = {
-    connected: false,
-    camera: 'disconnected',
-    stream: 'idle',
-    cameraBattery: null,
-    phoneBattery: null,
-    streamStartTime: null
-};
+let deviceState = emptyDeviceState();
 
 // =============================================================================
 // HELPERS
@@ -125,7 +119,7 @@ sensorWs.onopen = () => {
 
 sensorWs.onclose = () => {
     console.log('Wizard WebSocket closed');
-    deviceState.connected = false;
+    deviceState = emptyDeviceState();
     updateDeviceStatusUI();
 };
 
@@ -149,29 +143,12 @@ function handleServerMessage(msg) {
             break;
 
         case 'device_connected':
-            console.log('Device connected');
-            deviceState.connected = true;
-            updateDeviceStatusUI();
-            break;
-
         case 'device_disconnected':
-            console.log('Device disconnected');
-            deviceState.connected = false;
-            deviceState.camera = 'disconnected';
-            deviceState.stream = 'idle';
-            deviceState.cameraBattery = null;
-            deviceState.phoneBattery = null;
-            updateDeviceStatusUI();
-            break;
-
         case 'device_state':
-            deviceState.connected = true;
-            deviceState.camera = msg.camera;
-            deviceState.stream = msg.stream;
-            deviceState.cameraBattery = msg.cameraBattery ?? null;
-            deviceState.phoneBattery = msg.phoneBattery ?? null;
-            deviceState.streamStartTime = msg.streamStartTime ?? null;
+        case 'state_snapshot':
+            deviceState = reduceDeviceState(deviceState, msg);
             updateDeviceStatusUI();
+            if (msg.type === 'state_snapshot' && msg.deviceConnected && msg.sensor) handleSensorUpdate(msg.sensor);
             break;
 
         case 'sensor_update':
@@ -236,7 +213,7 @@ function updateDeviceStatusUI() {
     }
 
     if (shutdownBtn) {
-        shutdownBtn.disabled = !deviceState.connected || deviceState.camera === 'disconnected';
+        shutdownBtn.disabled = !deviceState.connected || !deviceState.stateKnown || ['disconnected', 'shutdown'].includes(deviceState.camera);
     }
 
     // Update button states
@@ -246,10 +223,10 @@ function updateDeviceStatusUI() {
     const stopStreamBtn = document.getElementById('btn-stop-stream');
 
     if (connectBtn) {
-        connectBtn.disabled = !deviceState.connected || deviceState.camera !== 'disconnected';
+        connectBtn.disabled = !deviceState.connected || !deviceState.stateKnown || !['disconnected', 'shutdown'].includes(deviceState.camera);
     }
     if (disconnectBtn) {
-        disconnectBtn.disabled = !deviceState.connected || deviceState.camera === 'disconnected';
+        disconnectBtn.disabled = !deviceState.connected || !deviceState.stateKnown || ['disconnected', 'shutdown'].includes(deviceState.camera);
     }
     if (startStreamBtn) {
         startStreamBtn.disabled = !deviceState.connected || deviceState.camera !== 'connected' || deviceState.stream !== 'idle';
