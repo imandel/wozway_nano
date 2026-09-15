@@ -51,4 +51,4 @@ delivered IMU 20 Hz + GPS 1 Hz + camera connected; TTS events verified over the 
 `DeviceAdmin` is declared so the phone can be provisioned with
 `adb shell dpm set-device-owner com.wozway.app/.DeviceAdmin`. No factory reset is needed: remove the
 Google account, run the command, add the account back. It unlocks remote reboot, silent updates and
-permission grants; `clearDeviceOwnerApp()` reverses it.
+permission grants; `clearDeviceOwnerApp()` reverses it. The rig phone was provisioned this way on 2026-09-15 and runs without any Google account, so Play-distributed apps (Tailscale, WebView, TTS engine) must be updated by sideloading.
