@@ -36,9 +36,11 @@ class MainActivity : Activity() {
         super.onCreate(savedInstanceState)
         val root = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(32, 48, 32, 32) }
         status = TextView(this).apply { textSize = 15f }
-        connect = Button(this).apply { text = "Connect camera"; setOnClickListener { WozwayService.send(this@MainActivity, WozwayService.ACTION_CONNECT_CAMERA) } }
-        val disconnect = Button(this).apply { text = "Disconnect camera"; setOnClickListener { WozwayService.send(this@MainActivity, WozwayService.ACTION_DISCONNECT_CAMERA) } }
-        val shutdown = Button(this).apply { text = "Stop service"; setOnClickListener { WozwayService.send(this@MainActivity, WozwayService.ACTION_SHUTDOWN) } }
+        fun command(label: String, command: Command) = Button(this).apply { text = label; setOnClickListener { WozwayService.send(this@MainActivity, command, CommandSource.LOCAL_UI) } }
+        connect = command("Connect camera", Command.ConnectCamera)
+        val disconnect = command("Disconnect camera", Command.DisconnectCamera)
+        val shutdown = command("Stop service", Command.StopService)
+        val startService = Button(this).apply { text = "Start service"; setOnClickListener { WozwayService.start(this@MainActivity) } }
         val autoStart = Switch(this).apply {
             text = "Start service at boot"
             isChecked = Prefs.autoStart(this@MainActivity)
@@ -50,7 +52,7 @@ class MainActivity : Activity() {
                 startActivity(Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, "package:$packageName".toUri()))
             }
         }
-        listOf(status, connect, disconnect, shutdown, autoStart, battery).forEach { root.addView(it) }
+        listOf(status, startService, connect, disconnect, shutdown, autoStart, battery).forEach { root.addView(it) }
         setContentView(ScrollView(this).apply { addView(root) })
         handleUsbAttach(intent)
     }
@@ -70,14 +72,15 @@ class MainActivity : Activity() {
             status.text = "Ignored USB device ${serial ?: "(no permission)"}; expected $expected"
             return
         }
-        WozwayService.send(this, WozwayService.ACTION_USB_ATTACHED)
+        WozwayService.usbAttached(this)
     }
 
     override fun onStart() {
         super.onStart()
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main).also { ui = it }
         scope.launch {
-            combine(WozwayService.running, WozwayService.camera) { running, camera -> running to camera }.collect { (running, camera) -> render(running, camera) }
+            combine(WozwayService.running, WozwayService.camera, WozwayService.control) { running, camera, control -> Triple(running, camera, control) }
+                .collect { (running, camera, control) -> render(running, camera, control) }
         }
     }
 
@@ -86,7 +89,7 @@ class MainActivity : Activity() {
         super.onStop()
     }
 
-    private fun render(running: Boolean, camera: CameraConnectionOwner.State) {
+    private fun render(running: Boolean, camera: CameraConnectionOwner.State, control: ControlClient.State) {
         val pm = getSystemService(PowerManager::class.java)
         val usb = getSystemService(UsbManager::class.java)
         val devices = usb.deviceList.values.filter { it.vendorId == 0x2e1a || it.vendorId == 0x4255 }
@@ -96,7 +99,7 @@ class MainActivity : Activity() {
             else -> "${devices.size} Insta360 USB devices"
         }
         status.text = buildString {
-            appendLine("Service: ${if (running) "running" else "stopped"}")
+            appendLine("Service: ${if (running) "running" else "stopped"}; control: $control")
             appendLine("Camera: ${camera.phase}${camera.camera?.let { " ${it.serial} fw ${it.firmware} rec=${it.recording} sdFree=${it.sdFreeBytes}" } ?: ""}")
             camera.error?.let { appendLine("Error: $it") }
             appendLine(usbLine)

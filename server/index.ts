@@ -23,8 +23,8 @@ import { join, resolve } from 'path';
 const config: ServerConfig = {
     port: parseInt(Bun.env.WIZARD_SERVER_PORT ?? '3002', 10),
     recordingsPath: Bun.env.RECORDINGS_PATH ?? './recordings',
-    heartbeatIntervalMs: 5000,
-    heartbeatTimeoutMs: 15000,
+    heartbeatIntervalMs: parseInt(Bun.env.WIZARD_HEARTBEAT_INTERVAL_MS ?? "5000", 10),
+    heartbeatTimeoutMs: parseInt(Bun.env.WIZARD_HEARTBEAT_TIMEOUT_MS ?? "15000", 10),
 };
 
 // =============================================================================
@@ -156,7 +156,11 @@ function startHeartbeatChecker(): void {
                 } catch (e) {
                     // Already closed
                 }
+                return;
             }
+            // Server-driven heartbeat: a quiet but healthy client (a device with nothing to report)
+            // must not be dropped. Clients answer with pong; client-initiated pings still count.
+            sendMessage(ws, { type: 'ping', timestamp: now });
         });
     }, config.heartbeatIntervalMs);
 }
@@ -958,7 +962,9 @@ const server = Bun.serve<WebSocketData, {}>({
 
 startHeartbeatChecker();
 for (const signal of ['SIGINT', 'SIGTERM'] as const) process.on(signal, async () => {
-    await server.stop(true);
+    // Bounded: a socket the server closed for heartbeat timeout was observed to make
+    // server.stop(true) never resolve. Logs are flushed regardless, then exit.
+    await Promise.race([server.stop(true), Bun.sleep(2000)]);
     await sessions.flush();
     process.exit(0);
 });

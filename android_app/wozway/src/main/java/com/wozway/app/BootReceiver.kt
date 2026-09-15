@@ -8,6 +8,6 @@ import android.content.Intent
 class BootReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
         if (intent.action != Intent.ACTION_BOOT_COMPLETED) return
-        if (Prefs.autoStart(context)) WozwayService.send(context, WozwayService.ACTION_START)
+        if (Prefs.autoStart(context)) WozwayService.start(context)
     }
 }

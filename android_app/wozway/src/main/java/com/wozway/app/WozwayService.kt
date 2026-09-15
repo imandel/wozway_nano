@@ -10,6 +10,7 @@ import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.IBinder
+import android.os.BatteryManager
 import android.os.PowerManager
 import android.util.Log
 import com.wozway.camera.CameraConnectionOwner
@@ -22,10 +23,14 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import org.json.JSONObject
 
 /**
  * The one process-wide owner of the camera. Local UI and remote commands both go through
  * [connectCamera]/[disconnectCamera]; nothing else may create an SDK session.
+ *
+ * Every operation is a [Command] handled by [handle]; the dashboard (control WebSocket), the local
+ * activity and the debug broadcast are all just command sources.
  *
  * Intentional Stop stays stopped: there is no implicit reconnect here. A USB attach of the
  * configured camera re-enters through [ACTION_USB_ATTACHED] only, which is an explicit event.
@@ -33,10 +38,11 @@ import kotlinx.coroutines.launch
 class WozwayService : Service() {
     companion object {
         const val ACTION_START = "com.wozway.app.START"
-        const val ACTION_CONNECT_CAMERA = "com.wozway.app.CONNECT_CAMERA"
-        const val ACTION_DISCONNECT_CAMERA = "com.wozway.app.DISCONNECT_CAMERA"
+        const val ACTION_COMMAND = "com.wozway.app.COMMAND"
         const val ACTION_USB_ATTACHED = "com.wozway.app.USB_ATTACHED"
-        const val ACTION_SHUTDOWN = "com.wozway.app.SHUTDOWN"
+        const val EXTRA_ACTION = "action"
+        const val EXTRA_TEXT = "text"
+        const val EXTRA_SOURCE = "source"
         private const val CHANNEL = "wozway"
         private const val NOTIFICATION_ID = 1
         private const val TAG = "WozwayService"
@@ -46,47 +52,92 @@ class WozwayService : Service() {
         val camera: StateFlow<CameraConnectionOwner.State> = mutableCamera.asStateFlow()
         private val mutableRunning = MutableStateFlow(false)
         val running: StateFlow<Boolean> = mutableRunning.asStateFlow()
+        private val mutableControl = MutableStateFlow(ControlClient.State.STOPPED)
+        val control: StateFlow<ControlClient.State> = mutableControl.asStateFlow()
 
-        fun send(context: Context, action: String) {
-            val intent = Intent(context, WozwayService::class.java).setAction(action)
+        fun start(context: Context) {
+            context.startForegroundService(Intent(context, WozwayService::class.java).setAction(ACTION_START))
+        }
+
+        /** Delivers a command through the service, starting it if necessary. */
+        fun send(context: Context, command: Command, source: CommandSource) {
+            val intent = Intent(context, WozwayService::class.java).setAction(ACTION_COMMAND)
+                .putExtra(EXTRA_ACTION, command.action).putExtra(EXTRA_SOURCE, source.name)
+            if (command is Command.Speak) intent.putExtra(EXTRA_TEXT, command.text)
             context.startForegroundService(intent)
+        }
+
+        fun usbAttached(context: Context) {
+            context.startForegroundService(Intent(context, WozwayService::class.java).setAction(ACTION_USB_ATTACHED))
         }
     }
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private lateinit var owner: CameraConnectionOwner
     private var wakeLock: PowerManager.WakeLock? = null
+    private var control: ControlClient? = null
     private var shuttingDown = false
 
     override fun onCreate() {
         super.onCreate()
         owner = CameraConnectionOwner(scope, { InstaUsbSession.create(application) }, Prefs.expectedCameraSerial(this))
-        scope.launch { owner.state.collect { mutableCamera.value = it; updateNotification(it) } }
+        scope.launch { owner.state.collect { mutableCamera.value = it; updateNotification(it); reportState() } }
         mutableRunning.value = true
+        startControl()
+    }
+
+    private fun startControl() {
+        val url = Prefs.controlUrl(this) ?: run { Log.w(TAG, "control URL not configured"); return }
+        val client = ControlClient(scope, url, onCommand = { handle(it, CommandSource.DASHBOARD) }, onConnected = { reportState() })
+        control = client
+        scope.launch { client.state.collect { mutableControl.value = it } }
+        client.start()
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         startForeground(NOTIFICATION_ID, buildNotification(owner.state.value), ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE)
         when (intent?.action) {
-            ACTION_CONNECT_CAMERA, ACTION_USB_ATTACHED -> connectCamera(source = intent.action!!)
-            ACTION_DISCONNECT_CAMERA -> disconnectCamera()
-            ACTION_SHUTDOWN -> shutdown()
+            ACTION_COMMAND -> {
+                val source = intent.getStringExtra(EXTRA_SOURCE)?.let { runCatching { CommandSource.valueOf(it) }.getOrNull() } ?: CommandSource.LOCAL_UI
+                val command = Command.parse(intent.getStringExtra(EXTRA_ACTION), intent.getStringExtra(EXTRA_TEXT))
+                if (command == null) Log.w(TAG, "invalid command intent") else handle(command, source)
+            }
+            ACTION_USB_ATTACHED -> handle(Command.ConnectCamera, CommandSource.USB_ATTACH)
             else -> {}
         }
         // Not sticky: after a process death the user or a USB attach decides, not a stale intent.
         return START_NOT_STICKY
     }
 
-    fun connectCamera(source: String) {
-        if (shuttingDown) { Log.w(TAG, "Ignoring connect during shutdown"); return }
-        val accepted = owner.start()
-        Log.i(TAG, "connect requested by $source: accepted=$accepted phase=${owner.state.value.phase}")
-        if (accepted) acquireWakeLock()
+    /** The only entry point for operations. Safe to call from any thread; never blocks on camera work. */
+    fun handle(command: Command, source: CommandSource) {
+        Log.i(TAG, "command ${command.action} from $source (camera=${owner.state.value.phase})")
+        if (shuttingDown && command != Command.StopService) { Log.w(TAG, "ignored during shutdown"); return }
+        when (command) {
+            Command.ConnectCamera -> { if (owner.start()) acquireWakeLock() else Log.w(TAG, "connect not accepted: ${owner.state.value.phase}") }
+            Command.DisconnectCamera -> owner.stop()
+            Command.StartStream, Command.StopStream -> Log.w(TAG, "${command.action}: publishing not implemented in this build")
+            is Command.Speak -> Log.w(TAG, "speak: TTS not implemented in this build")
+            Command.ShutdownCamera -> Log.w(TAG, "shutdown_camera: not implemented in this build")
+            Command.StopService -> shutdown()
+        }
     }
 
-    fun disconnectCamera() {
-        val interrupted = owner.stop()
-        Log.i(TAG, "disconnect requested: interrupted=$interrupted")
+    private fun reportState() {
+        val client = control ?: return
+        val camera = owner.state.value
+        val cameraState = when (camera.phase) {
+            CameraConnectionOwner.Phase.CONNECTED -> "connected"
+            CameraConnectionOwner.Phase.CONNECTING -> "connecting"
+            CameraConnectionOwner.Phase.STOPPING, CameraConnectionOwner.Phase.IDLE,
+            CameraConnectionOwner.Phase.FAILED, CameraConnectionOwner.Phase.RELEASE_FAILED -> "disconnected"
+        }
+        val battery = getSystemService(BatteryManager::class.java).getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY)
+        val message = JSONObject().put("type", "device_state").put("camera", cameraState).put("stream", "idle")
+            .put("timestamp", System.currentTimeMillis())
+        if (battery in 0..100) message.put("phoneBattery", battery)
+        camera.error?.let { message.put("error", it) }
+        client.send(message)
     }
 
     /** Intentional shutdown: stop the camera and the service; nothing may restart it implicitly. */
@@ -105,6 +156,8 @@ class WozwayService : Service() {
 
     override fun onDestroy() {
         mutableRunning.value = false
+        control?.stop(); control = null
+        mutableControl.value = ControlClient.State.STOPPED
         // Cancelling the scope releases the camera through the owner's NonCancellable cleanup.
         scope.cancel()
         releaseWakeLock()

@@ -18,7 +18,25 @@ object Prefs {
     fun autoStart(context: Context) = prefs(context).getBoolean(AUTO_START, false)
     fun setAutoStart(context: Context, enabled: Boolean) = prefs(context).edit().putBoolean(AUTO_START, enabled).apply()
     fun serverUrl(context: Context): String = prefs(context).getString(SERVER_URL, "") ?: ""
+    fun setServerUrl(context: Context, url: String) = prefs(context).edit().putString(SERVER_URL, url).apply()
     fun streamPath(context: Context): String = prefs(context).getString(STREAM_PATH, "live/stream") ?: "live/stream"
+    fun setStreamPath(context: Context, path: String) = prefs(context).edit().putString(STREAM_PATH, path).apply()
+
+    /**
+     * Control WebSocket URL. Legacy preference holds a bare host (WSS/443 assumed); an explicit
+     * ws:// or wss:// value is used verbatim, so a direct Bun port can be configured.
+     */
+    fun controlUrl(context: Context): String? {
+        val raw = serverUrl(context).trim().ifBlank { return null }
+        val path = java.net.URLEncoder.encode(streamPath(context), "UTF-8")
+        val base = when {
+            raw.startsWith("ws://") || raw.startsWith("wss://") -> raw.trimEnd('/')
+            raw.startsWith("http://") -> "ws://" + raw.removePrefix("http://").trimEnd('/')
+            raw.startsWith("https://") -> "wss://" + raw.removePrefix("https://").trimEnd('/')
+            else -> "wss://" + raw.trimEnd('/')
+        }
+        return "$base/?stream=$path&type=device"
+    }
 
     /** Expected camera identity; null accepts any single Insta360 camera. Set once the rig is known. */
     fun expectedCameraSerial(context: Context): String? = prefs(context).getString(CAMERA_SERIAL, null)?.takeIf { it.isNotBlank() }

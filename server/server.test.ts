@@ -12,7 +12,7 @@ async function until<T>(read: () => T | Promise<T>, accept: (v: NoInfer<T>) => b
 beforeAll(async () => {
     root = await mkdtemp(join(tmpdir(), 'wozway-server-'));
     process = Bun.spawn([Bun.argv[0]!, join(import.meta.dir, 'index.ts')], {
-        cwd: root, env: { ...Bun.env, WIZARD_SERVER_PORT: '0', WIZARD_SERVER_HOST: '127.0.0.1', RECORDINGS_PATH: root },
+        cwd: root, env: { ...Bun.env, WIZARD_SERVER_PORT: '0', WIZARD_SERVER_HOST: '127.0.0.1', RECORDINGS_PATH: root, WIZARD_HEARTBEAT_INTERVAL_MS: '200', WIZARD_HEARTBEAT_TIMEOUT_MS: '600' },
         stdout: 'pipe', stderr: 'pipe',
     });
     void (async () => { for await (const chunk of process.stdout as any) output += new TextDecoder().decode(chunk); })();
@@ -22,7 +22,7 @@ beforeAll(async () => {
 });
 afterAll(async () => {
     for (const ws of sockets) ws.close();
-    if (process) { process.kill(); await process.exited; }
+    if (process) { process.kill(); await Promise.race([process.exited, Bun.sleep(2000).then(() => { process.kill(9); return process.exited; })]); }
     if (root) await rm(root, { recursive: true, force: true });
 });
 async function client(stream: string, type: 'device' | 'wizard') {
@@ -115,4 +115,14 @@ test('malformed hooks and unsafe stream IDs are rejected', async () => {
     const response = await fetch(base + '/?stream=../escape&type=device', { headers: { Upgrade: 'websocket' } });
     expect(response.status).toBe(400);
     expect((await readdir(root)).includes('escape')).toBe(false);
+});
+
+test('a quiet device that only answers server pings stays connected past the heartbeat timeout', async () => {
+    const device = await client('quiet', 'device');
+    device.ws.onmessage = e => { const m = JSON.parse(String(e.data)); device.messages.push(m); if (m.type === 'ping') device.send({ type: 'pong', timestamp: Date.now() }); };
+    await Bun.sleep(1500);
+    expect(device.ws.readyState).toBe(WebSocket.OPEN);
+    expect(device.messages.filter(m => m.type === 'ping').length).toBeGreaterThanOrEqual(3);
+    const silent = await client('quiet2', 'device');
+    await until(() => silent.ws.readyState, s => s === WebSocket.CLOSED, 3000);
 });
