@@ -22,10 +22,15 @@ data class CameraInfo(
     val sdFreeBytes: Long? = null,
 )
 
-/** A connection only. No capture, preview, formatting, or network-binding operations. */
+/** A connection plus the record-compatible preview stream. No SD mutation, formatting or network-binding operations. */
 interface CameraSession {
     fun onDisconnected(listener: ((Throwable?) -> Unit)?)
     suspend fun connect(): CameraInfo
+    /**
+     * Opens the raw preview. At most one stream per session; [release] closes it.
+     * Never changes camera mode while the camera is recording.
+     */
+    suspend fun openPreview(sink: PreviewSink): PreviewStream = throw UnsupportedOperationException("Preview not supported")
     suspend fun release()
 }
 
@@ -54,6 +59,16 @@ class CameraConnectionOwner(
     private var active: Attempt? = null
     private val mutableState = MutableStateFlow(State(Phase.IDLE))
     val state = mutableState.asStateFlow()
+
+    /**
+     * The established session, or null unless the owner is CONNECTED and not stopping.
+     * The owner's cleanup releases the session and ends any preview; callers must treat
+     * [PreviewSink.onEnded] as authoritative rather than caching this reference.
+     */
+    fun connectedSession(): CameraSession? = synchronized(lock) {
+        val attempt = active ?: return@synchronized null
+        if (attempt.stopping || mutableState.value.phase != Phase.CONNECTED) null else attempt.session
+    }
 
     /** False means busy, unresolved release, or a terminated owning scope. Never queues a start. */
     fun start(): Boolean = synchronized(lock) {
