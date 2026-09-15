@@ -54,6 +54,9 @@ class WozwayService : Service() {
         val running: StateFlow<Boolean> = mutableRunning.asStateFlow()
         private val mutableControl = MutableStateFlow(ControlClient.State.STOPPED)
         val control: StateFlow<ControlClient.State> = mutableControl.asStateFlow()
+        private val mutableGps = MutableStateFlow("off")
+        /** "off" (no permission), "pending" (needs a foreground/eligible start), or "on". */
+        val gps: StateFlow<String> = mutableGps.asStateFlow()
 
         fun start(context: Context) {
             context.startForegroundService(Intent(context, WozwayService::class.java).setAction(ACTION_START))
@@ -76,6 +79,8 @@ class WozwayService : Service() {
     private lateinit var owner: CameraConnectionOwner
     private var wakeLock: PowerManager.WakeLock? = null
     private var control: ControlClient? = null
+    private var sensors: Sensors? = null
+    private var speech: Speech? = null
     private var shuttingDown = false
 
     override fun onCreate() {
@@ -84,6 +89,36 @@ class WozwayService : Service() {
         scope.launch { owner.state.collect { mutableCamera.value = it; updateNotification(it); reportState() } }
         mutableRunning.value = true
         startControl()
+        speech = Speech(this, ::sendToControl)
+        sensors = Sensors(this, ::sendToControl)
+    }
+
+    private fun sendToControl(message: JSONObject) { control?.send(message) }
+
+    private var locationForeground = false
+
+    /**
+     * Android 14+: the location service type may only be started while the app is in an eligible
+     * state (visible activity, device owner, ...). A background start (boot, USB attach, remote
+     * command) falls back to connectedDevice only and GPS stays pending until an eligible start
+     * upgrades the service. IMU does not depend on the service type.
+     */
+    private fun enterForeground() {
+        val notification = buildNotification(owner.state.value)
+        val wantLocation = sensors?.locationEnabled == true
+        if (wantLocation && !locationForeground) {
+            try {
+                startForeground(NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE or ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION)
+                locationForeground = true
+            } catch (e: SecurityException) {
+                Log.w(TAG, "location foreground type not permitted from this state; GPS pending")
+                startForeground(NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE)
+            }
+        } else if (!locationForeground) {
+            startForeground(NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE)
+        }
+        sensors?.let { it.start(location = locationForeground) }
+        mutableGps.value = when { !wantLocation -> "off"; locationForeground -> "on"; else -> "pending" }
     }
 
     private fun startControl() {
@@ -95,7 +130,7 @@ class WozwayService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        startForeground(NOTIFICATION_ID, buildNotification(owner.state.value), ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE)
+        enterForeground()
         when (intent?.action) {
             ACTION_COMMAND -> {
                 val source = intent.getStringExtra(EXTRA_SOURCE)?.let { runCatching { CommandSource.valueOf(it) }.getOrNull() } ?: CommandSource.LOCAL_UI
@@ -117,7 +152,7 @@ class WozwayService : Service() {
             Command.ConnectCamera -> { if (owner.start()) acquireWakeLock() else Log.w(TAG, "connect not accepted: ${owner.state.value.phase}") }
             Command.DisconnectCamera -> owner.stop()
             Command.StartStream, Command.StopStream -> Log.w(TAG, "${command.action}: publishing not implemented in this build")
-            is Command.Speak -> Log.w(TAG, "speak: TTS not implemented in this build")
+            is Command.Speak -> speech?.speak(command.text)
             Command.ShutdownCamera -> Log.w(TAG, "shutdown_camera: not implemented in this build")
             Command.StopService -> shutdown()
         }
@@ -156,6 +191,8 @@ class WozwayService : Service() {
 
     override fun onDestroy() {
         mutableRunning.value = false
+        sensors?.stop(); sensors = null
+        speech?.shutdown(); speech = null
         control?.stop(); control = null
         mutableControl.value = ControlClient.State.STOPPED
         // Cancelling the scope releases the camera through the owner's NonCancellable cleanup.

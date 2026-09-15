@@ -32,3 +32,14 @@ Every operation is a `Command` (`connect_camera`, `disconnect_camera`, `start_st
 Verified 2026-09-15 with a local Bun server: dashboard `disconnect_camera` / `connect_camera` / `speak`
 reached the dispatcher and `device_state` transitions came back. Server fix in the same change: the
 server now sends `ping` itself (a quiet device was dropped after 15 s), and SIGTERM shutdown is bounded.
+
+## Sensors and speech
+
+`Sensors` emits `sensor_update` with IMU (accel/gyro/mag) at 20 Hz — the previous app sent one
+message per sensor event, ~150/s — and GPS at 1 Hz when granted. `Speech` emits `speech_event`
+(`started`/`done`/`error`) and raises media volume to ≥80 % before speaking.
+
+GPS needs the `location` foreground-service type, which Android 14+ only allows from an eligible
+state (visible activity, device owner, …). A background start falls back to `connectedDevice` only
+and reports `GPS: pending`; opening the activity (or device-owner provisioning) upgrades it.
+Verified: IMU 20 Hz + GPS 1 Hz + TTS events over the dashboard path with the camera connected.

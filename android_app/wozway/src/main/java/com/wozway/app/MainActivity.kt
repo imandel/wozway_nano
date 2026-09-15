@@ -54,6 +54,14 @@ class MainActivity : Activity() {
         }
         listOf(status, startService, connect, disconnect, shutdown, autoStart, battery).forEach { root.addView(it) }
         setContentView(ScrollView(this).apply { addView(root) })
+        val missing = listOf(android.Manifest.permission.ACCESS_FINE_LOCATION, android.Manifest.permission.POST_NOTIFICATIONS)
+            .filter { checkSelfPermission(it) != android.content.pm.PackageManager.PERMISSION_GRANTED }
+        if (missing.isNotEmpty()) requestPermissions(missing.toTypedArray(), 1)
+    }
+
+    override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (WozwayService.running.value) WozwayService.start(this)
         handleUsbAttach(intent)
     }
 
@@ -77,10 +85,12 @@ class MainActivity : Activity() {
 
     override fun onStart() {
         super.onStart()
+        // Visible activity: an eligible state to (re)start the service with the location type.
+        if (WozwayService.running.value) WozwayService.start(this)
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main).also { ui = it }
         scope.launch {
-            combine(WozwayService.running, WozwayService.camera, WozwayService.control) { running, camera, control -> Triple(running, camera, control) }
-                .collect { (running, camera, control) -> render(running, camera, control) }
+            combine(WozwayService.running, WozwayService.camera, WozwayService.control, WozwayService.gps) { running, camera, control, gps -> listOf(running, camera, control, gps) }
+                .collect { (running, camera, control, gps) -> render(running as Boolean, camera as CameraConnectionOwner.State, control as ControlClient.State, gps as String) }
         }
     }
 
@@ -89,7 +99,7 @@ class MainActivity : Activity() {
         super.onStop()
     }
 
-    private fun render(running: Boolean, camera: CameraConnectionOwner.State, control: ControlClient.State) {
+    private fun render(running: Boolean, camera: CameraConnectionOwner.State, control: ControlClient.State, gps: String) {
         val pm = getSystemService(PowerManager::class.java)
         val usb = getSystemService(UsbManager::class.java)
         val devices = usb.deviceList.values.filter { it.vendorId == 0x2e1a || it.vendorId == 0x4255 }
@@ -99,7 +109,7 @@ class MainActivity : Activity() {
             else -> "${devices.size} Insta360 USB devices"
         }
         status.text = buildString {
-            appendLine("Service: ${if (running) "running" else "stopped"}; control: $control")
+            appendLine("Service: ${if (running) "running" else "stopped"}; control: $control; GPS: $gps")
             appendLine("Camera: ${camera.phase}${camera.camera?.let { " ${it.serial} fw ${it.firmware} rec=${it.recording} sdFree=${it.sdFreeBytes}" } ?: ""}")
             camera.error?.let { appendLine("Error: $it") }
             appendLine(usbLine)
