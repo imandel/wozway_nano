@@ -35,3 +35,4 @@ rootProject.name = "sdkdemo2"
 include(":app")
 include(":lib")
 include(":camera")
+include(":wozway")
