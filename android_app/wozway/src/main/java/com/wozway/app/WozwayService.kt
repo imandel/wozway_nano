@@ -117,8 +117,9 @@ class WozwayService : Service() {
         } else if (!locationForeground) {
             startForeground(NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE)
         }
-        sensors?.let { it.start(location = locationForeground) }
-        mutableGps.value = when { !wantLocation -> "off"; locationForeground -> "on"; else -> "pending" }
+        val gps = locationForeground || sensors?.backgroundLocation == true
+        sensors?.let { it.start(location = gps) }
+        mutableGps.value = when { !wantLocation -> "off"; gps -> "on"; else -> "pending" }
     }
 
     private fun startControl() {

@@ -57,10 +57,19 @@ class MainActivity : Activity() {
         val missing = listOf(android.Manifest.permission.ACCESS_FINE_LOCATION, android.Manifest.permission.POST_NOTIFICATIONS)
             .filter { checkSelfPermission(it) != android.content.pm.PackageManager.PERMISSION_GRANTED }
         if (missing.isNotEmpty()) requestPermissions(missing.toTypedArray(), 1)
+        else requestBackgroundLocation()
+    }
+
+    /** Android requires the background grant to be requested separately, after foreground location. */
+    private fun requestBackgroundLocation() {
+        if (checkSelfPermission(android.Manifest.permission.ACCESS_BACKGROUND_LOCATION) != android.content.pm.PackageManager.PERMISSION_GRANTED) {
+            requestPermissions(arrayOf(android.Manifest.permission.ACCESS_BACKGROUND_LOCATION), 2)
+        }
     }
 
     override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode == 1 && checkSelfPermission(android.Manifest.permission.ACCESS_FINE_LOCATION) == android.content.pm.PackageManager.PERMISSION_GRANTED) requestBackgroundLocation()
         if (WozwayService.running.value) WozwayService.start(this)
         handleUsbAttach(intent)
     }
@@ -114,7 +123,7 @@ class MainActivity : Activity() {
             camera.error?.let { appendLine("Error: $it") }
             appendLine(usbLine)
             appendLine("Expected camera: ${Prefs.expectedCameraSerial(this@MainActivity) ?: "any"}")
-            appendLine("Battery unrestricted: ${pm.isIgnoringBatteryOptimizations(packageName)}")
+            appendLine("Battery unrestricted: ${pm.isIgnoringBatteryOptimizations(packageName)}; background location: ${checkSelfPermission(android.Manifest.permission.ACCESS_BACKGROUND_LOCATION) == android.content.pm.PackageManager.PERMISSION_GRANTED}; device owner: ${DeviceAdmin.isDeviceOwner(this@MainActivity)}")
             append("Server: ${Prefs.serverUrl(this@MainActivity).ifBlank { "(unset)" }} / ${Prefs.streamPath(this@MainActivity)}")
         }
         connect.isEnabled = camera.phase == CameraConnectionOwner.Phase.IDLE || camera.phase == CameraConnectionOwner.Phase.FAILED

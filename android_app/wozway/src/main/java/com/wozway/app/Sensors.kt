@@ -36,6 +36,10 @@ class Sensors(private val context: Context, private val send: (JSONObject) -> Un
     val locationEnabled: Boolean
         get() = context.checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED
 
+    /** "Allow all the time": GPS works regardless of the foreground-service type. */
+    val backgroundLocation: Boolean
+        get() = locationEnabled && context.checkSelfPermission(Manifest.permission.ACCESS_BACKGROUND_LOCATION) == PackageManager.PERMISSION_GRANTED
+
     /** Idempotent; a later call with location=true adds GPS to an already running IMU stream. */
     fun start(location: Boolean) {
         val looper = thread?.looper ?: HandlerThread("wozway-sensors").also { it.start(); thread = it }.looper

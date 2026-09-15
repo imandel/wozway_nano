@@ -15,6 +15,9 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_LOCATION" />
     <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />
     <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />
+    <!-- Sideloaded, unattended rig: "Allow all the time" lets GPS run without the location
+         foreground-service type, which Android 14+ refuses to start from the background. -->
+    <uses-permission android:name="android.permission.ACCESS_BACKGROUND_LOCATION" />
 
     <application
         android:label="WozWay"
@@ -43,6 +46,18 @@
             android:name=".WozwayService"
             android:exported="false"
             android:foregroundServiceType="connectedDevice|location" />
+
+        <!-- Device owner (optional, set once via adb dpm set-device-owner): remote reboot/update,
+             permission grants and background-start exemptions. Declares no policies. -->
+        <receiver
+            android:name=".DeviceAdmin"
+            android:exported="true"
+            android:permission="android.permission.BIND_DEVICE_ADMIN">
+            <meta-data android:name="android.app.device_admin" android:resource="@xml/device_admin" />
+            <intent-filter>
+                <action android:name="android.app.action.DEVICE_ADMIN_ENABLED" />
+            </intent-filter>
+        </receiver>
 
         <receiver
             android:name=".BootReceiver"

@@ -39,7 +39,16 @@ server now sends `ping` itself (a quiet device was dropped after 15 s), and SIGT
 message per sensor event, ~150/s — and GPS at 1 Hz when granted. `Speech` emits `speech_event`
 (`started`/`done`/`error`) and raises media volume to ≥80 % before speaking.
 
-GPS needs the `location` foreground-service type, which Android 14+ only allows from an eligible
-state (visible activity, device owner, …). A background start falls back to `connectedDevice` only
-and reports `GPS: pending`; opening the activity (or device-owner provisioning) upgrades it.
-Verified: IMU 20 Hz + GPS 1 Hz + TTS events over the dashboard path with the camera connected.
+GPS: Android 14+ only allows the `location` foreground-service type from an eligible state
+(visible activity, device owner, …). The app therefore requests **background location ("Allow all
+the time")**, which lets GPS run regardless of the service type; the location type is still used
+when permitted. Without the background grant a true background start reports `GPS: pending`.
+Verified: cold background start with the screen off (process killed, started by ADB broadcast)
+delivered IMU 20 Hz + GPS 1 Hz + camera connected; TTS events verified over the dashboard path.
+
+## Device owner (optional, one-time)
+
+`DeviceAdmin` is declared so the phone can be provisioned with
+`adb shell dpm set-device-owner com.wozway.app/.DeviceAdmin`. No factory reset is needed: remove the
+Google account, run the command, add the account back. It unlocks remote reboot, silent updates and
+permission grants; `clearDeviceOwnerApp()` reverses it.
