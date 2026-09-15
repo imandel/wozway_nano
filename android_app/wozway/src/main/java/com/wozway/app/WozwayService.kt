@@ -15,6 +15,7 @@ import android.os.PowerManager
 import android.util.Log
 import com.wozway.camera.CameraConnectionOwner
 import com.wozway.camera.InstaUsbSession
+import com.wozway.media.LiveKitPublisher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -54,6 +55,8 @@ class WozwayService : Service() {
         val running: StateFlow<Boolean> = mutableRunning.asStateFlow()
         private val mutableControl = MutableStateFlow(ControlClient.State.STOPPED)
         val control: StateFlow<ControlClient.State> = mutableControl.asStateFlow()
+        private val mutableStream = MutableStateFlow(Streaming.State("idle"))
+        val stream: StateFlow<Streaming.State> = mutableStream.asStateFlow()
         private val mutableGps = MutableStateFlow("off")
         /** "off" (no permission), "pending" (needs a foreground/eligible start), or "on". */
         val gps: StateFlow<String> = mutableGps.asStateFlow()
@@ -79,14 +82,19 @@ class WozwayService : Service() {
     private lateinit var owner: CameraConnectionOwner
     private var wakeLock: PowerManager.WakeLock? = null
     private var control: ControlClient? = null
+    private lateinit var streaming: Streaming
     private var sensors: Sensors? = null
     private var speech: Speech? = null
-    private var shuttingDown = false
+    @Volatile private var shuttingDown = false
+    @Volatile private var disconnecting = false
 
     override fun onCreate() {
         super.onCreate()
         owner = CameraConnectionOwner(scope, { InstaUsbSession.create(application) }, Prefs.expectedCameraSerial(this))
+        streaming = Streaming(scope, owner::connectedSession, PublishCredentialsClient(this)::fetch,
+            { LiveKitPublisher(applicationContext, scope) }, ::enterMicrophoneForeground)
         scope.launch { owner.state.collect { mutableCamera.value = it; updateNotification(it); reportState() } }
+        scope.launch { streaming.state.collect { mutableStream.value = it; reportState() } }
         mutableRunning.value = true
         startControl()
         speech = Speech(this, ::sendToControl)
@@ -96,6 +104,24 @@ class WozwayService : Service() {
     private fun sendToControl(message: JSONObject) { control?.send(message) }
 
     private var locationForeground = false
+    private var microphoneForeground = false
+
+    /**
+     * Microphone capture from a foreground service needs the microphone type, which is also
+     * gated by the while-in-use rule; as device owner the app is exempt. Audio is required:
+     * if permission/FGS access is unavailable, reject startup rather than publish silent video.
+     */
+    @Synchronized
+    private fun enterMicrophoneForeground() {
+        check(checkSelfPermission(android.Manifest.permission.RECORD_AUDIO) == android.content.pm.PackageManager.PERMISSION_GRANTED) { "Microphone permission required" }
+        check(!getSystemService(android.media.AudioManager::class.java).isMicrophoneMute) { "Phone microphone is muted" }
+        if (microphoneForeground) return
+        var types = ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE
+        if (Build.VERSION.SDK_INT >= 30) types = types or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+        if (locationForeground) types = types or ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION
+        startForeground(NOTIFICATION_ID, buildNotification(owner.state.value), types)
+        microphoneForeground = true
+    }
 
     /**
      * Android 14+: the location service type may only be started while the app is in an eligible
@@ -103,19 +129,22 @@ class WozwayService : Service() {
      * command) falls back to connectedDevice only and GPS stays pending until an eligible start
      * upgrades the service. IMU does not depend on the service type.
      */
+    @Synchronized
     private fun enterForeground() {
         val notification = buildNotification(owner.state.value)
+        val baseTypes = ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE or
+            (if (microphoneForeground && Build.VERSION.SDK_INT >= 30) ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE else 0)
         val wantLocation = sensors?.locationEnabled == true
         if (wantLocation && !locationForeground) {
             try {
-                startForeground(NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE or ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION)
+                startForeground(NOTIFICATION_ID, notification, baseTypes or ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION)
                 locationForeground = true
             } catch (e: SecurityException) {
                 Log.w(TAG, "location foreground type not permitted from this state; GPS pending")
-                startForeground(NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE)
+                startForeground(NOTIFICATION_ID, notification, baseTypes)
             }
         } else if (!locationForeground) {
-            startForeground(NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE)
+            startForeground(NOTIFICATION_ID, notification, baseTypes)
         }
         val gps = locationForeground || sensors?.backgroundLocation == true
         sensors?.let { it.start(location = gps) }
@@ -124,7 +153,7 @@ class WozwayService : Service() {
 
     private fun startControl() {
         val url = Prefs.controlUrl(this) ?: run { Log.w(TAG, "control URL not configured"); return }
-        val client = ControlClient(scope, url, onCommand = { handle(it, CommandSource.DASHBOARD) }, onConnected = { reportState() })
+        val client = ControlClient(scope, url, onCommand = { handle(it, CommandSource.DASHBOARD) }, onConnected = { reportState() }, sharedSecret = Prefs.sharedSecret(this))
         control = client
         scope.launch { client.state.collect { mutableControl.value = it } }
         client.start()
@@ -146,16 +175,23 @@ class WozwayService : Service() {
     }
 
     /** The only entry point for operations. Safe to call from any thread; never blocks on camera work. */
+    @Synchronized
     fun handle(command: Command, source: CommandSource) {
         Log.i(TAG, "command ${command.action} from $source (camera=${owner.state.value.phase})")
-        if (shuttingDown && command != Command.StopService) { Log.w(TAG, "ignored during shutdown"); return }
+        if (shuttingDown) { Log.w(TAG, "ignored during shutdown"); return }
         when (command) {
-            Command.ConnectCamera -> { if (owner.start()) acquireWakeLock() else Log.w(TAG, "connect not accepted: ${owner.state.value.phase}") }
-            Command.DisconnectCamera -> owner.stop()
-            Command.StartStream, Command.StopStream -> Log.w(TAG, "${command.action}: publishing not implemented in this build")
+            Command.ConnectCamera -> { if (!disconnecting && owner.start()) acquireWakeLock() else Log.w(TAG, "connect not accepted: ${owner.state.value.phase}") }
+            Command.DisconnectCamera -> {
+                if (disconnecting) return
+                disconnecting = true
+                streaming.stop()
+                scope.launch { streaming.stopAndJoin(); owner.stop(); disconnecting = false }
+            }
+            Command.StartStream -> if (!disconnecting) streaming.start()
+            Command.StopStream -> streaming.stop()
             is Command.Speak -> speech?.speak(command.text)
             Command.ShutdownCamera -> Log.w(TAG, "shutdown_camera: not implemented in this build")
-            Command.StopService -> shutdown()
+            Command.StopService -> { streaming.stop(); shutdown() }
         }
     }
 
@@ -169,18 +205,24 @@ class WozwayService : Service() {
             CameraConnectionOwner.Phase.FAILED, CameraConnectionOwner.Phase.RELEASE_FAILED -> "disconnected"
         }
         val battery = getSystemService(BatteryManager::class.java).getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY)
-        val message = JSONObject().put("type", "device_state").put("camera", cameraState).put("stream", "idle")
+        val stream = streaming.state.value
+        val message = JSONObject().put("type", "device_state").put("camera", cameraState).put("stream", stream.stream)
             .put("timestamp", System.currentTimeMillis())
         if (battery in 0..100) message.put("phoneBattery", battery)
-        camera.error?.let { message.put("error", it) }
+        stream.startedAt?.let { message.put("streamStartTime", it) }
+        stream.firstFrameCameraMs?.let { message.put("cameraTimestampMs", it) }
+        stream.micRoute?.let { message.put("micRoute", it) }
+        (stream.error ?: camera.error)?.let { message.put("error", it) }
         client.send(message)
     }
 
     /** Intentional shutdown: stop the camera and the service; nothing may restart it implicitly. */
     private fun shutdown() {
         shuttingDown = true
-        owner.stop()
+        streaming.stop()
         scope.launch {
+            streaming.stopAndJoin()
+            owner.stop()
             owner.state.collect { state ->
                 if (state.phase != CameraConnectionOwner.Phase.STOPPING && state.phase != CameraConnectionOwner.Phase.CONNECTED && state.phase != CameraConnectionOwner.Phase.CONNECTING) {
                     stopSelf()
@@ -196,10 +238,12 @@ class WozwayService : Service() {
         speech?.shutdown(); speech = null
         control?.stop(); control = null
         mutableControl.value = ControlClient.State.STOPPED
-        // Cancelling the scope releases the camera through the owner's NonCancellable cleanup.
+        streaming.stop()
+        // Cancellation runs both owners' NonCancellable cleanup, including media startup failure.
         scope.cancel()
         releaseWakeLock()
         mutableCamera.value = CameraConnectionOwner.State(CameraConnectionOwner.Phase.IDLE)
+        mutableStream.value = Streaming.State("idle")
         super.onDestroy()
     }
 

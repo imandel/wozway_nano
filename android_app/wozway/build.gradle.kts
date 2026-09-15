@@ -37,6 +37,7 @@ android {
 
 dependencies {
     implementation(project(":camera"))
+    implementation(project(":media"))
     implementation("androidx.core:core-ktx:1.13.1")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.10.2")
     implementation("com.squareup.okhttp3:okhttp:4.12.0")

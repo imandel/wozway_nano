@@ -159,7 +159,9 @@ export interface DeviceState {
   type: 'device_state';
   camera: CameraState;
   stream: StreamState;
-  streamStartTime?: number | null;  // Epoch ms when onLivePushStarted fired
+  streamStartTime?: number | null;  // Epoch ms for this publication's first delivered camera frame
+  cameraTimestampMs?: number;       // Camera clock sync anchor
+  micRoute?: 'phone' | 'bluetooth' | 'wired';
   cameraBattery?: number | null;    // 0-100, null if unknown
   phoneBattery?: number | null;            // 0-100
   error?: string;                   // Error message if stream state is 'error'
@@ -186,6 +188,7 @@ export type CommandAction =
   | 'disconnect_camera'
   | 'start_stream'
   | 'stop_stream'
+  | 'stop_service'
   | 'shutdown_camera'
   | 'speak';
 

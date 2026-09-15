@@ -1,0 +1,152 @@
+package com.wozway.app
+
+import com.wozway.camera.CameraSession
+import com.wozway.camera.PreviewFrame
+import com.wozway.camera.PreviewSink
+import com.wozway.camera.PreviewStream
+import com.wozway.media.PublishConfig
+import com.wozway.media.PublishCredentials
+import com.wozway.media.PublishPhase
+import com.wozway.media.Publisher
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
+
+/** One attempt owns startup, publication and cleanup. Stop never races a separate teardown job. */
+class Streaming(
+    private val scope: CoroutineScope,
+    private val connectedSession: () -> CameraSession?,
+    private val credentials: suspend () -> PublishCredentials,
+    private val publisherFactory: () -> Publisher,
+    private val requireMicrophone: () -> Unit,
+    private val startupTimeoutMs: Long = 45_000,
+) {
+    data class State(val stream: String, val error: String? = null, val startedAt: Long? = null, val firstFrameCameraMs: Long? = null, val micRoute: String? = null)
+    private class Attempt {
+        lateinit var job: Job
+        var publisher: Publisher? = null
+        var preview: PreviewStream? = null
+        var stopping = false
+        var failure: Throwable? = null
+        var cleanupFailed = false
+    }
+    private val lock = Any()
+    private var active: Attempt? = null
+    private val mutableState = MutableStateFlow(State("idle"))
+    val state = mutableState.asStateFlow()
+
+    fun start(): Boolean = synchronized(lock) {
+        if (active != null || !scope.isActive) return false
+        val session = connectedSession()
+        if (session == null) { mutableState.value = State("error", "camera not connected"); return false }
+        try { requireMicrophone() } catch (e: Exception) {
+            mutableState.value = State("error", e.message ?: "microphone unavailable")
+            return false
+        }
+        val attempt = Attempt()
+        active = attempt
+        mutableState.value = State("starting")
+        attempt.job = scope.launch(start = CoroutineStart.LAZY) { runAttempt(attempt, session) }
+        attempt.job.invokeOnCompletion {
+            synchronized(lock) {
+                if (active === attempt) {
+                    // Keep failed cleanup owned: another start must not create competing resources.
+                    if (!attempt.cleanupFailed) active = null
+                    mutableState.value = attempt.failure?.let { State("error", it.message ?: it.javaClass.simpleName) } ?: State("idle")
+                }
+            }
+        }
+        attempt.job.start()
+        true
+    }
+
+    /** Returns the cleanup barrier, including when another stop has already begun. */
+    fun stop(): Job? = synchronized(lock) {
+        val attempt = active ?: return null
+        if (!attempt.job.isCompleted) {
+            attempt.stopping = true
+            mutableState.value = mutableState.value.copy(stream = "stopping")
+            attempt.job.cancel()
+        }
+        attempt.job
+    }
+
+    suspend fun stopAndJoin() { stop()?.join() }
+
+    private fun fail(attempt: Attempt, error: Throwable) = synchronized(lock) {
+        if (active === attempt && !attempt.stopping) {
+            attempt.failure = error
+            attempt.stopping = true
+            mutableState.value = mutableState.value.copy(stream = "stopping")
+            attempt.job.cancel()
+        }
+    }
+
+    private suspend fun runAttempt(attempt: Attempt, session: CameraSession) {
+        var observer: Job? = null
+        try {
+            withTimeout(startupTimeoutMs) {
+                val credential = credentials()
+                currentCoroutineContext().ensureActive()
+                val pub = publisherFactory().also { attempt.publisher = it }
+                // Observe in the attempt, not the short-lived startup timeout scope.
+                observer = scope.launch {
+                    pub.state.collect { p ->
+                        if (p.phase == PublishPhase.FAILED) fail(attempt, IllegalStateException(p.error ?: "publisher failed"))
+                        synchronized(lock) {
+                            if (active === attempt && !attempt.stopping) {
+                                when (p.phase) {
+                                    PublishPhase.PUBLISHING -> if (p.firstFrameCameraMs != null) {
+                                        mutableState.value = State("live", startedAt = p.firstFrameWallMs, firstFrameCameraMs = p.firstFrameCameraMs, micRoute = p.micRoute)
+                                    }
+                                    // Retain the session's live anchor through SDK reconnection.
+                                    PublishPhase.RECONNECTING -> mutableState.value = mutableState.value.copy(stream = "starting")
+                                    else -> {}
+                                }
+                            }
+                        }
+                    }
+                }
+                val preview = session.openPreview(object : PreviewSink {
+                    override fun onFrame(frame: PreviewFrame) { pub.onVideoFrame(frame) }
+                    override fun onEnded(error: Throwable?) { fail(attempt, error ?: IllegalStateException("camera preview ended")) }
+                }).also { attempt.preview = it }
+                currentCoroutineContext().ensureActive()
+                pub.start(credential, PublishConfig(), preview::requestKeyframe)
+                // A successful signalling connection is not a working picture.
+                pub.state.first { it.phase == PublishPhase.PUBLISHING && it.firstFrameCameraMs != null }
+            }
+            awaitCancellation()
+        } catch (e: Exception) {
+            synchronized(lock) {
+                if (!attempt.stopping && (e !is CancellationException || scope.isActive)) attempt.failure = e
+            }
+        } finally {
+            synchronized(lock) { attempt.stopping = true }
+            withContext(NonCancellable) {
+                observer?.cancel(); observer?.join()
+                // Always try both releases, even if the first fails.
+                suspend fun release(action: suspend () -> Unit) {
+                    try { action() } catch (e: Exception) {
+                        attempt.cleanupFailed = true
+                        attempt.failure = IllegalStateException("Media cleanup failed; restart service before retrying", e)
+                    }
+                }
+                release { attempt.publisher?.stop(); attempt.publisher = null }
+                release { attempt.preview?.close(); attempt.preview = null }
+            }
+        }
+    }
+}

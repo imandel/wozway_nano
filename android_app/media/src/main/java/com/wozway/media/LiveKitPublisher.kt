@@ -1,0 +1,180 @@
+package com.wozway.media
+
+import android.content.Context
+import android.util.Log
+import com.twilio.audioswitch.AudioDevice
+import com.wozway.camera.PreviewFrame
+import io.livekit.android.AudioOptions
+import io.livekit.android.LiveKit
+import io.livekit.android.LiveKitOverrides
+import io.livekit.android.RoomOptions
+import io.livekit.android.audio.AudioSwitchHandler
+import io.livekit.android.events.RoomEvent
+import io.livekit.android.events.collect
+import io.livekit.android.room.Room
+import io.livekit.android.room.participant.VideoTrackPublishOptions
+import io.livekit.android.room.track.LocalVideoTrack
+import io.livekit.android.room.track.LocalVideoTrackOptions
+import io.livekit.android.room.track.Track
+import io.livekit.android.room.track.VideoCaptureParameter
+import io.livekit.android.room.track.VideoCodec
+import io.livekit.android.room.track.VideoEncoding
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
+import livekit.org.webrtc.audio.JavaAudioDeviceModule
+import livekit.org.webrtc.EglBase
+import livekit.org.webrtc.PinnedBaselineEncoderFactory
+import livekit.org.webrtc.RtpParameters
+
+/**
+ * LiveKit implementation of [Publisher]. Video: [CameraVideoCapturer] -> pinned Baseline H.264
+ * encoder -> one track. Audio: phone microphone, routed by LiveKit's AudioSwitch handler with
+ * Bluetooth hands-free preferred (car kit), wired next, speakerphone otherwise; remote audio
+ * (wizard push-to-talk) plays on the same route. Reconnection is the SDK's.
+ */
+class LiveKitPublisher(private val context: Context, private val scope: CoroutineScope) : Publisher {
+    private val mutableState = MutableStateFlow(PublishState(PublishPhase.IDLE))
+    override val state: StateFlow<PublishState> = mutableState.asStateFlow()
+
+    private var room: Room? = null
+    private var egl: EglBase? = null
+    @Volatile private var capturer: CameraVideoCapturer? = null
+    private var videoTrack: LocalVideoTrack? = null
+    private var audioHandler: AudioSwitchHandler? = null
+    private var events: Job? = null
+
+    override suspend fun start(credentials: PublishCredentials, config: PublishConfig, requestKeyframe: () -> Unit) {
+        check(room == null) { "Publisher already started" }
+        mutableState.value = PublishState(PublishPhase.CONNECTING)
+        try {
+            val eglBase = EglBase.create().also { egl = it }
+            val handler = AudioSwitchHandler(context).apply {
+                loggingEnabled = false
+                preferredDeviceList = listOf(AudioDevice.BluetoothHeadset::class.java, AudioDevice.WiredHeadset::class.java, AudioDevice.Speakerphone::class.java, AudioDevice.Earpiece::class.java)
+                registerAudioDeviceChangeListener { _, selected -> update { copy(micRoute = routeName(selected)) } }
+            }.also { audioHandler = it }
+            val r = LiveKit.create(
+                context,
+                RoomOptions(adaptiveStream = false, dynacast = false),
+                LiveKitOverrides(
+                    videoEncoderFactory = PinnedBaselineEncoderFactory(eglBase.eglBaseContext) { Log.i(TAG, "encoder configured: $it") },
+                    audioOptions = AudioOptions(audioHandler = handler, javaAudioDeviceModuleCustomizer = { builder ->
+                        builder.setAudioRecordStateCallback(object : JavaAudioDeviceModule.AudioRecordStateCallback {
+                            override fun onWebRtcAudioRecordStart() { update { copy(audioCapturing = true) } }
+                            override fun onWebRtcAudioRecordStop() { update { copy(audioCapturing = false) } }
+                        })
+                        builder.setAudioRecordErrorCallback(object : JavaAudioDeviceModule.AudioRecordErrorCallback {
+                            override fun onWebRtcAudioRecordInitError(message: String?) = fail("Microphone initialization failed")
+                            override fun onWebRtcAudioRecordStartError(code: JavaAudioDeviceModule.AudioRecordStartErrorCode?, message: String?) = fail("Microphone start failed")
+                            override fun onWebRtcAudioRecordError(message: String?) = fail("Microphone capture failed")
+                        })
+                    }),
+                    eglBase = eglBase,
+                ),
+            ).also { room = it }
+            events = scope.launch {
+                val remoteAudio = mutableSetOf<Track>()
+                r.events.collect { event ->
+                    when (event) {
+                        is RoomEvent.Reconnecting -> update { if (phase == PublishPhase.PUBLISHING) copy(phase = PublishPhase.RECONNECTING) else this }
+                        is RoomEvent.Reconnected -> update { if (phase == PublishPhase.RECONNECTING) copy(phase = PublishPhase.PUBLISHING) else this }
+                        is RoomEvent.Disconnected -> if (mutableState.value.phase != PublishPhase.STOPPING) update { copy(phase = PublishPhase.FAILED, error = "disconnected: ${event.reason}") }
+                        is RoomEvent.TrackSubscribed -> if (event.track.kind == Track.Kind.AUDIO) {
+                            remoteAudio.add(event.track)
+                            update { copy(remoteAudioSubscribed = true) }
+                        }
+                        is RoomEvent.TrackUnsubscribed -> if (event.track.kind == Track.Kind.AUDIO) {
+                            remoteAudio.remove(event.track)
+                            update { copy(remoteAudioSubscribed = remoteAudio.isNotEmpty()) }
+                        }
+                        else -> {}
+                    }
+                }
+            }
+            r.connect(credentials.url, credentials.token)
+
+            val cap = CameraVideoCapturer(requestKeyframe, { cameraMs, wallMs -> update { copy(firstFrameCameraMs = cameraMs, firstFrameWallMs = wallMs) } }, config.maxWidth, config.maxHeight,
+                onFailure = { fail("Camera decoder failed: ${it.javaClass.simpleName}") })
+            capturer = cap
+            val video = r.localParticipant.createVideoTrack(
+                "camera", cap,
+                LocalVideoTrackOptions(isScreencast = false, captureParams = VideoCaptureParameter(config.maxWidth, config.maxHeight, config.maxFps)),
+            ).also { videoTrack = it }
+            video.start()
+            video.startCapture()
+            check(r.localParticipant.publishVideoTrack(
+                video,
+                VideoTrackPublishOptions(
+                    name = "camera",
+                    videoEncoding = VideoEncoding(config.maxBitrateBps, config.maxFps),
+                    simulcast = false,
+                    videoCodec = VideoCodec.H264.codecName,
+                    source = Track.Source.CAMERA,
+                    degradationPreference = if (config.preferResolution) RtpParameters.DegradationPreference.MAINTAIN_RESOLUTION else RtpParameters.DegradationPreference.BALANCED,
+                ),
+            )) { "Video publication rejected" }
+            // Use the SDK's complete microphone lifecycle (prewarm, start, publish), not only
+            // createAudioTrack + publishAudioTrack. The room owns and cleans up this track.
+            check(r.localParticipant.setMicrophoneEnabled(true)) { "Microphone publication rejected" }
+            withTimeout(10_000) { state.first { it.audioCapturing || it.phase == PublishPhase.FAILED } }
+            check(state.value.phase != PublishPhase.FAILED) { state.value.error ?: "Media failed" }
+            update { if (phase == PublishPhase.FAILED) this else copy(phase = PublishPhase.PUBLISHING) }
+        } catch (error: Exception) {
+            if (error !is CancellationException) fail("Publish startup failed: ${error.javaClass.simpleName}")
+            // The caller's finally block always invokes stop(), including startup cancellation.
+            throw error
+        }
+    }
+
+    override fun onVideoFrame(frame: PreviewFrame) { capturer?.offer(frame) }
+
+    override suspend fun stop() {
+        if (room == null && egl == null) return
+        update { copy(phase = PublishPhase.STOPPING) }
+        withContext(NonCancellable) { teardown() }
+        mutableState.value = PublishState(PublishPhase.IDLE)
+    }
+
+    private fun routeName(device: AudioDevice?): String? = when (device) {
+        is AudioDevice.BluetoothHeadset -> "bluetooth"
+        is AudioDevice.WiredHeadset -> "wired"
+        null -> null
+        else -> "phone"
+    }
+
+    private suspend fun teardown() {
+        events?.cancelAndJoin(); events = null
+        var failure: Throwable? = null
+        fun release(action: () -> Unit) {
+            try { action() } catch (e: Exception) { if (failure == null) failure = e else failure!!.addSuppressed(e) }
+        }
+        // Remove our custom video before room cleanup; it may exist without a publication
+        // if startup was cancelled. LocalVideoTrack.dispose is not safe to call twice.
+        release { videoTrack?.stopCapture() }
+        release { videoTrack?.let { room?.localParticipant?.unpublishTrack(it, stopOnUnpublish = false) } }
+        release { videoTrack?.let { if (!it.rtcTrack.isDisposed) it.dispose() } }
+        release { room?.release() } // Room owns the default mic and subscribed wizard audio.
+        release { egl?.release() }
+        failure?.let { throw it }
+        videoTrack = null; capturer = null; room = null; egl = null; audioHandler = null
+    }
+
+    private fun fail(message: String) {
+        update { if (phase == PublishPhase.STOPPING || phase == PublishPhase.IDLE) this else copy(phase = PublishPhase.FAILED, error = message) }
+    }
+
+    private fun update(change: PublishState.() -> PublishState) { mutableState.update { it.change() } }
+
+    companion object { private const val TAG = "LiveKitPublisher" }
+}

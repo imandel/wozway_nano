@@ -2,7 +2,7 @@
 
 ## Migration and improvements
 
-See the [scoped migration plan](docs/migration/README.md) and [key findings](docs/migration/findings.md). The baseline is one camera, one upload and one viewer; five viewers is a ceiling. SDK migration has started with an isolated camera-owner library; the app/media switch remains pending. Bounded backend and Android networking improvements are implemented locally. Exploratory test harnesses are no longer part of the repository.
+See the [scoped migration plan](docs/migration/README.md) and [key findings](docs/migration/findings.md). The baseline is one camera, one upload and one viewer; five viewers is a ceiling. The SDK 2.1.5 camera owner and thin app shell are implemented; the initial LiveKit publisher passed a one-viewer LAN video smoke, but audio and full acceptance remain pending. Backend changes are local, not deployed. Exploratory test harnesses are no longer part of the repository.
 
 ## Hardware
 - [Pixel 9A](https://store.google.com/product/pixel_9a)

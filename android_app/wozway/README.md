@@ -3,15 +3,23 @@
 Replacement for the vendor-demo-based `:app`. Same application ID (`com.wozway.app`), so
 `adb install -r` replaces the legacy build and keeps app data and preferences.
 
-- `WozwayService`: the one process-wide camera owner (foreground, `connectedDevice`). Local UI and
+- `WozwayService`: the one process-wide camera owner (foreground, `connectedDevice|location`, plus
+  `microphone` while publishing). Local UI and
   remote commands call it; nothing else creates SDK sessions. Intentional stop stays stopped.
 - `MainActivity`: status, manual connect/disconnect/stop, boot auto-start, battery exemption.
   It is also the USB-attach entry point (system-launched with permission; tick "Always open").
 - `BootReceiver`: starts the service at boot when enabled; connecting waits for the USB attach.
 - `Prefs`: reads the legacy preference keys.
 
-Not yet here: control WebSocket client, sensors, TTS, publisher/audio (`:media`), SD capture
-ownership. `:app` stays buildable until this shell passes the one-viewer gates.
+Implemented: control WebSocket, sensors, TTS and the initial [`:media` publisher](../media/README.md).
+`Streaming` owns credential acquisition, preview and publication as one cancellable attempt;
+start/stop/disconnect use that cleanup barrier. Missing microphone permission or microphone FGS
+access is a startup error, never an implicit video-only fallback. `device_state` reports stream
+status, first delivered camera timestamp and selected mic route.
+
+Still pending: SD capture ownership, camera shutdown/reboot/update commands, dashboard LiveKit
+viewer/PTT, recording integration and hardware acceptance. `:app` stays buildable until this
+shell passes the one-viewer gates.
 
 Hardware so far (2026-09-15, Pixel 9a / X5): connect and disconnect through the service work;
 first connect needed the USB permission dialog because the package changed. A slow answer to
@@ -27,7 +35,13 @@ Every operation is a `Command` (`connect_camera`, `disconnect_camera`, `start_st
 - USB attach: `connect_camera` from the system launch.
 - Debug builds only, for ADB and tests:
   `adb shell am broadcast -n com.wozway.app/.DebugCommandReceiver -a com.wozway.app.DEBUG_COMMAND --es action connect_camera`
-  and configuration `--es server_url ws://host:3002 --es stream_path live/stream`.
+  and configuration `--es server_url ws://host:3002 --es stream_path live/stream
+  --es shared_secret <rig-key>` (do not save real keys in shell history or commit them).
+
+Publishing requires the matching Bun `WIZARD_SHARED_SECRET` and `LIVEKIT_*` configuration; see
+[server configuration](../../server/README.md). The phone sends the shared key as a Bearer header
+on credential requests and control upgrades. Restart the service after changing preferences.
+Release builds require HTTPS/WSS; local cleartext testing is enabled only in debug builds.
 
 Verified 2026-09-15 with a local Bun server: dashboard `disconnect_camera` / `connect_camera` / `speak`
 reached the dispatcher and `device_state` transitions came back. Server fix in the same change: the

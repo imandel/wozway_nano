@@ -2,7 +2,23 @@
 
 **SDK migration has started; the app/media switch is still pending. Bounded reliability improvements are implemented locally, not deployed.** This is the reduced implementation plan, not another experiment platform. See [findings](findings.md) for what is established and [Android references](reference/README.md) for the small amount of reusable prototype code.
 
-## Implemented without phone access
+## Current integration status (2026-09-16)
+
+- `:camera` owns SDK 2.1.5 USB and raw preview. `:wozway` is installed over the old app with data
+  preserved: one dispatcher, foreground service, control WS, sensors, TTS, device-owner provisioning.
+- [`:media`](../../android_app/media/README.md) now implements the app-owned `Publisher` seam,
+  hardware decode/scale/Baseline encode and LiveKit Android 2.28.2. One LAN viewer received both
+  fisheyes at 1280×640, ~31 decoded fps with zero reported drops in the sample on 2026-09-15.
+- **Audio has not passed:** Opus packets arrived but measured energy was zero. Revised microphone
+  enable/error handling, mandatory microphone access, startup cancellation and cleanup ownership
+  need a fresh hardware retest. On resuming 2026-09-16, Android reported no attached USB camera.
+- Bun mints short-lived room tokens and gates control/media credentials with one rig shared key.
+  SDK reconnects retain the existing session anchor. No droplet deployment, dashboard LiveKit/PTT,
+  Egress recording, SD capture ownership, cellular or endurance acceptance yet.
+- Local JVM/Bun tests validate code behavior, not audible audio, fresh hardware pictures or SD
+  independence. The implementation notes below retain the earlier checkpoints and pending plan.
+
+## Initial reliability checkpoint (before phone access)
 
 - Ordered, non-truncating backend logs; exact segment/session association through late completion and backend restart; control disconnect no longer ends the logical session.
 - Generated ZIP cleanup on delivery/cancel/error, safe recording-path resolution, and atomic derived-file publication with correct short-clip thumbnail handling.
@@ -10,23 +26,23 @@
 - Android USB initialization no longer requires a camera Wi-Fi network. Network loss clears matching handles only; capability updates track replacements, and repeated listener registration is avoided. A temporary Wi-Fi binding is restored in `finally` without blindly overwriting another binding.
 - Verified locally: **21 Bun regression/integration tests**, TypeScript checking, frontend build, **4 Android JVM tests** and debug APK build passed. See [server checks and behavior](../../server/README.md).
 
-**Not done:** wiring the new SDK owner into the app/UI/Wizard service, SD capture ownership, replacement media transport, deployment or full app/device validation. The `:app` SDK dependency remains 1.9.11; a successful build does not establish USB/cellular behavior. Original recording policy is unchanged.
+**Not done at that checkpoint:** wiring the new SDK owner into the app/UI/Wizard service, SD capture ownership, replacement media transport, deployment or full app/device validation. See current status above for subsequent integration. The `:app` SDK dependency remains 1.9.11; a successful build does not establish USB/cellular behavior. Original recording policy is unchanged.
 
 ## First SDK migration piece
 
-[`android_app/camera/`](../../android_app/camera/README.md) now contains the SDK **2.1.5** USB adapter and a connection owner with cancellation, stale-callback guards and cleanup ownership. It is deliberately not linked into the old app yet: both native SDK generations must not ship in one APK. It has no preview, publishing or SD mutation operations.
+[`android_app/camera/`](../../android_app/camera/README.md) now contains the SDK **2.1.5** USB adapter and a connection owner with cancellation, stale-callback guards and cleanup ownership. It is deliberately not linked into the old app yet: both native SDK generations must not ship in one APK. It now exposes the record-compatible raw preview as well; publishing belongs to `:media`, and SD mutation remains pending.
 
 - **16 module JVM tests passed** (15 owner + one adapter regression), alongside the existing four Android network tests and 21 Bun tests. App and instrumentation APK builds passed.
 - Kotlin/compiler DSL upgraded to **2.3.20**, as required by the new SDK metadata; the existing app still builds. The test APK explicitly targets SDK 35, matching the app.
 - **Both opt-in hardware gates passed** on Pixel 9a / Android 17 with an idle X5: three rapid connection/release cycles; Stop after USB opened while startup was genuinely pending, remaining stopped and then explicitly reconnecting. Final combined run: **2 tests, 4.754 s**. Camera identity, unchanged process binding and actual USB handle closure were checked.
 - Fixed an adapter mistake exposed by hardware: polling the SDK's cached `isConnected()` after `release()` produced a false release failure. Release is now called once without querying the disposed object; rapid reopen and USB handle checks provide the physical evidence. This is not an exhaustive private-worker teardown guarantee.
-- Only the instrumentation APK was installed with `-r`; the main app was not replaced. No preview/recording was started or media deleted. App/UI/Wizard cancellation, USB+cellular, media, SD independence and background/endurance gates remain pending.
+- At this first owner checkpoint, only the instrumentation APK was installed with `-r`; the main app was replaced later by `:wozway` with data preserved. No preview/recording was started or media deleted. App/UI/Wizard cancellation, USB+cellular, media, SD independence and background/endurance gates remain pending.
 
 ## Scope
 
 - One camera, one phone publisher, **one viewer as the normal case**. Five viewers is a ceiling, not a required operating mode or the default test fixture.
 - Keep the high-quality camera SD master independent of preview, viewers and network failures.
-- Transmit both unstitched fisheyes; one packed side-by-side frame is sufficient. Transmit camera audio in realtime with it, and carry the wizard's voice back to the phone.
+- Transmit both unstitched fisheyes; one packed side-by-side frame is sufficient. Transmit phone/BT microphone audio in realtime with it, and carry the wizard's voice back to the phone.
 - The remote wizard controls the phone and camera without anyone touching the phone; screen-off operation must not throttle the pipeline.
 - Use one adaptive phone upload. Additional viewers connect on demand through server-side fan-out, not additional phone encoders/uploads.
 - Preserve useful Bun control, logging, dashboard and WizBot workflows. MediaMTX need not remain the media backend if it prevents reliable delivery.
@@ -36,8 +52,8 @@
 
 ```text
 Camera ── native high-quality recording ── SD card
-   ├── packed preview ── phone hardware decode/encode ─┐
-   └── camera audio ──── phone decode → Opus ───────────┴─ WebRTC ── LiveKit ──► viewer(s)
+   └── packed preview ── phone hardware decode/encode ─┐
+   phone/BT mic ───────── Opus ────────────────────────┴─ WebRTC ── LiveKit ──► viewer(s)
                                                                    ├─► Egress ──► server preview recording
    phone speaker ◄── wizard push-to-talk audio track ◄────────────┘
    phone sensors/TTS/state ◄── control WebSocket ──► Bun logging, dashboard, commands
@@ -55,9 +71,9 @@ Re-integrate SDK 2.1.5 rather than only bumping the 1.9.11 dependency, and **reb
 
 | Module | Contents | Depends on |
 |---|---|---|
-| `:camera` (exists) | `CameraConnectionOwner`, `InstaUsbSession`; grows to SD capture ownership and the raw preview stream (video + audio frames) | SDK 2.1.5 |
-| `:media` (new) | `RtcCameraSource`, pinned Baseline encoder factory, `Publisher` interface, `LiveKitPublisher`, wizard-voice playback | `:camera`, native WebRTC/LiveKit |
-| `:wozway` (new app) | `WozwayService` (foreground, owns everything), control client, sensors, speech, one status/permissions activity, boot and USB-attach entry points | `:camera`, `:media` |
+| `:camera` (exists) | `CameraConnectionOwner`, `InstaUsbSession`, raw preview (no camera audio in recording-compatible mode); grows to SD capture ownership | SDK 2.1.5 |
+| `:media` (implemented; audio gate pending) | `CameraVideoCapturer`, pinned Baseline encoder factory, `Publisher`, `LiveKitPublisher`, phone/BT mic and wizard-voice subscription | `:camera`, prefixed WebRTC/LiveKit |
+| `:wozway` (installed app) | `WozwayService` (foreground, owns everything), control client, sensors, speech, one status/permissions activity, boot and USB-attach entry points | `:camera`, `:media` |
 
 Build the new app module beside `:app`, keep `:app` buildable until the new app passes the one-viewer gates, then delete `:app` and the 1.9.11 dependency. Application ID stays `com.wozway.app` so `adb install -r` replaces the old build and keeps app data; default SharedPreferences are keyed by application ID, so existing server/stream settings survive the package rename to `com.wozway.*`.
 
@@ -78,7 +94,7 @@ What the current `WizardService` does that the owner replaces (audited 2026-09-1
 Goal: the remote wizard has as much control of the phone as Android allows, and nothing is throttled with the screen off.
 
 - **Provision the phone as device owner** (`dpm set-device-owner`, dedicated device, once at setup; no factory reset needed — remove the Google account, provision, re-add it. `DeviceAdmin` receiver is declared in `:wozway`). This is what actually unlocks remote control: silent APK updates through `PackageInstaller`, granting runtime permissions without prompts, `reboot()`, lock-task/kiosk, keyguard and status-bar control, uninstall protection, and exemption from several background-start restrictions. Without it, remote control stops at what a foreground service may do.
-- Foreground service types `connectedDevice|location`. GPS uses background location ("Allow all the time", sideloaded app) so it does not depend on the location type being startable from the background; verified from a cold screen-off start. The camera is a USB device, not an Android camera, and phone-side audio comes from the camera, so the `camera`/`microphone` types and their while-in-use rules are not needed. Verify on Android 17 that `BOOT_COMPLETED` and `USB_DEVICE_ATTACHED` can start this service type set.
+- Foreground service types `connectedDevice|location`, adding `microphone` when publishing. GPS uses background location ("Allow all the time", sideloaded app) so it does not depend on the location type being startable from the background; verified from a cold screen-off start. The camera is a USB device, not an Android camera, so the `camera` FGS type is unnecessary. Phone/BT microphone capture does require permission, the `microphone` FGS type and while-in-use eligibility (device-owner exemption on the rig). Missing access is an error, not silent video-only fallback. Verify on Android 17 that `BOOT_COMPLETED` and `USB_DEVICE_ATTACHED` can start this service type set.
 - Screen off without throttling: unrestricted battery (`REQUEST_IGNORE_BATTERY_OPTIMIZATIONS` is already declared), partial wake lock and low-latency Wi-Fi lock from `StreamProtection`, hardware codecs only. Thermal throttling is independent of the screen; the endurance gate measures it.
 - USB permission: rely on the attach intent filter (default handler, no dialog) and log when a permission dialog would be required. A sleeping screen with a pending USB dialog caused the first hardware-gate timeout.
 - Remote command set: connect/disconnect camera, start/stop SD recording, start/stop publishing, speak (TTS), wizard voice on/off, phone volume, shutdown camera, reboot phone, update app, fetch logs, plus telemetry (phone battery/thermal, camera battery/SD, publish state). All go through the owner; none go through a UI activity.
@@ -93,12 +109,12 @@ Goal: the remote wizard has as much control of the phone as Android allows, and 
 
 - Camera to viewer: **gate result (2026-09-15): the X5 sends no AUDIO frames on the record-compatible preview.** The SDK only requests camera audio in `VIDEO_LIVE` mode, which excludes native SD recording (see [findings](findings.md)). Options: (a) phone microphone, optionally a Bluetooth mic routed through the phone for placement, published as the LiveKit audio track — supported, adds the `microphone` service type and its while-in-use rule; (b) `VIDEO_LIVE` camera audio at the cost of the SD master — rejected by the master requirement; (c) an unsupported protocol override — not pursued. **Decided (2026-09-15): (a).** Phone microphone by default; when a Bluetooth hands-free device is connected (car kit), capture from and play to it. Implementation notes: use LiveKit's audio-switch handling for routing and `AudioManager.setCommunicationDevice` on API 31+, not the deprecated SCO calls; car HFP mics are narrow/wideband (8–16 kHz) so expect speech-grade quality; the wizard's push-to-talk then also plays through the car speakers on the same link. Route selection must be reported in `device_state` so the dashboard shows which mic is live. The `microphone` service type is required.
 - Wizard to phone: the dashboard publishes its microphone as a LiveKit audio track (push-to-talk); the phone subscribes and plays it on the speaker or Bluetooth route. TTS stays local as today (`speak` over the control WS). The phone is therefore publisher and subscriber on one connection.
-- Egress records camera audio with the video; record the wizard voice as a separate track so it is available but not mixed into the participant recording.
-- The participant hears the wizard through the phone speaker and the camera mic picks it up; push-to-talk keeps the wizard from hearing their own delayed voice.
+- Egress will record phone/BT microphone audio with the video; record the wizard voice as a separate track so it is available but not mixed into the participant recording.
+- The participant hears the wizard through the phone speaker and the phone/BT mic can pick it up; push-to-talk keeps the wizard from hearing their own delayed voice.
 
 #### Config, signing and cruft (audit 2026-09-15)
 
-- Replace the single "server address" preference that derives `rtmp://host:3001` and `wss://host` with an explicit base URL; the WS client currently strips any scheme and assumes WSS/443. Publish credentials come from one Bun endpoint. Add a shared secret for the control WS and dashboard; there is no authentication today.
+- Replace the single "server address" preference that derives `rtmp://host:3001` and `wss://host` with an explicit base URL; the WS client currently strips any scheme and assumes WSS/443. Publish credentials come from one Bun endpoint. A shared key now gates configured control WS upgrades and media credentials; dashboard key wiring is still pending. Legacy HTTP recording/status/hook routes still need the private/authenticated deployment boundary.
 - Remove the accessibility-settings preference and demo settings screens; keep battery-optimization status and add device-owner status.
 - Replace bundled `sdk.jks` release signing with external signing; no private SDK credentials in the repository.
 - Dashboard: `ReconnectingWebSocket` gives up after 10 retries, and device state is wiped on socket close instead of showing the last snapshot as stale; `test.html` hardcodes `ws://localhost:3002`; `local-publisher.html` is a MediaMTX WHIP webcam publisher and goes with MediaMTX; the commented-out mic button becomes the push-to-talk control. Keep the phrase list and TTS chat.

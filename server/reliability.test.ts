@@ -197,3 +197,11 @@ test('nonzero zip exit is reported, stderr is drained, and the workspace is remo
     expect(await readdir(f.tempRoot)).toEqual([]);
     expect(await readFile(f.video, 'utf8')).toBe('original video');
 });
+
+test('thin-app media state validates mic route and camera anchor; stop_service is remotely dispatchable', () => {
+    const state = { type: 'device_state', camera: 'connected', stream: 'live', timestamp: 1, cameraTimestampMs: 1234, micRoute: 'phone' };
+    expect(validateDeviceState(state)).toBe(true);
+    expect(validateDeviceState({ ...state, micRoute: 'unknown-device' })).toBe(false);
+    expect(validateDeviceState({ ...state, cameraTimestampMs: -1 })).toBe(false);
+    expect(validateCommand({ type: 'command', action: 'stop_service' })).toBe(true);
+});

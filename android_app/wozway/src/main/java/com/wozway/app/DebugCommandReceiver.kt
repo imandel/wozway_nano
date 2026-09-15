@@ -15,6 +15,7 @@ class DebugCommandReceiver : BroadcastReceiver() {
         var configured = false
         intent.getStringExtra("server_url")?.let { Prefs.setServerUrl(context, it); configured = true }
         intent.getStringExtra("stream_path")?.let { Prefs.setStreamPath(context, it); configured = true }
+        if (intent.hasExtra("shared_secret")) { Prefs.setSharedSecret(context, intent.getStringExtra("shared_secret")); configured = true }
         if (intent.hasExtra("camera_serial")) { Prefs.setExpectedCameraSerial(context, intent.getStringExtra("camera_serial")); configured = true }
         if (configured) WozwayService.send(context, Command.StopService, CommandSource.DEBUG)
         val command = Command.parse(intent.getStringExtra("action"), intent.getStringExtra("text")) ?: return

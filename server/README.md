@@ -6,7 +6,33 @@ bun run build
 bun run index.ts
 ```
 
-`WIZARD_SERVER_PORT` defaults to `3002`, `WIZARD_SERVER_HOST` to `0.0.0.0`, and `RECORDINGS_PATH` to `./recordings`. Bind to loopback or use a private/authenticated deployment boundary; these changes do not introduce an authentication system.
+`WIZARD_SERVER_PORT` defaults to `3002`, `WIZARD_SERVER_HOST` to `0.0.0.0`, and `RECORDINGS_PATH` to `./recordings`. Bind to loopback or use a private/authenticated deployment boundary. The optional rig shared key described below protects control/media credentials, not the legacy recording/status/hook HTTP routes; it is not an accounts system.
+
+## LiveKit credentials (local migration, not deployed)
+
+Set **all** of `LIVEKIT_URL` (client-reachable WSS URL), `LIVEKIT_API_KEY`,
+`LIVEKIT_API_SECRET`, and `WIZARD_SHARED_SECRET` (a strong per-rig key). Keep secrets outside
+source control. This does not launch LiveKit/Egress or replace the MediaMTX dashboard/deployment.
+
+- `GET /api/publish-credentials?stream=live/stream`: room-scoped `phone` token, camera + microphone,
+  subscription allowed for wizard voice.
+- `GET /api/viewer-credentials?stream=live/stream`: unique wizard token, subscription + microphone
+  publication only (for push-to-talk). No data publication.
+- Both require `Authorization: Bearer <rig-key>`, return `Cache-Control: no-store`, and mint
+  15-minute HS256 join tokens. LiveKit handles connected-session token refresh. Missing
+  configuration returns 503; no anonymous token fallback or secret in an HTTP query string.
+- The same key protects device/wizard WebSocket upgrades when configured. Phone/Bun clients use
+  the Authorization header; browser WebSockets may use `?key=...` because the browser API cannot
+  set headers. Use WSS and redact that query in proxy/access logs. The dashboard client still
+  needs this configuration wiring alongside its planned LiveKit/PTT migration.
+- Without LiveKit or a shared key, legacy control behavior is unchanged. Do not expose it
+  publicly. With LiveKit configured but no shared key, control upgrades fail closed.
+- Everyone possessing the rig key is trusted to control and publish for this rig. This is not
+  role separation or multi-tenant authorization. Do not reuse the API secret as the rig key.
+
+An SDK reconnect carrying the original `streamStartTime` retains its session, even while reporting
+`starting`; a new start without an anchor creates a new session as before. Egress/webhook
+recording association is not implemented yet. Nothing here records the new preview by itself.
 
 ## Local checks — no phone required
 

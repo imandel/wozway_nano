@@ -5,6 +5,8 @@ import android.content.Intent
 import android.hardware.usb.UsbDevice
 import android.hardware.usb.UsbManager
 import android.os.Bundle
+import android.os.Build
+import androidx.core.content.IntentCompat
 import android.os.PowerManager
 import android.provider.Settings
 import android.widget.Button
@@ -39,6 +41,8 @@ class MainActivity : Activity() {
         fun command(label: String, command: Command) = Button(this).apply { text = label; setOnClickListener { WozwayService.send(this@MainActivity, command, CommandSource.LOCAL_UI) } }
         connect = command("Connect camera", Command.ConnectCamera)
         val disconnect = command("Disconnect camera", Command.DisconnectCamera)
+        val startStream = command("Start stream", Command.StartStream)
+        val stopStream = command("Stop stream", Command.StopStream)
         val shutdown = command("Stop service", Command.StopService)
         val startService = Button(this).apply { text = "Start service"; setOnClickListener { WozwayService.start(this@MainActivity) } }
         val autoStart = Switch(this).apply {
@@ -52,12 +56,17 @@ class MainActivity : Activity() {
                 startActivity(Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, "package:$packageName".toUri()))
             }
         }
-        listOf(status, startService, connect, disconnect, shutdown, autoStart, battery).forEach { root.addView(it) }
+        listOf(status, startService, connect, disconnect, startStream, stopStream, shutdown, autoStart, battery).forEach { root.addView(it) }
         setContentView(ScrollView(this).apply { addView(root) })
-        val missing = listOf(android.Manifest.permission.ACCESS_FINE_LOCATION, android.Manifest.permission.POST_NOTIFICATIONS)
-            .filter { checkSelfPermission(it) != android.content.pm.PackageManager.PERMISSION_GRANTED }
+        val missing = buildList {
+            add(android.Manifest.permission.ACCESS_FINE_LOCATION)
+            add(android.Manifest.permission.RECORD_AUDIO)
+            if (Build.VERSION.SDK_INT >= 31) add(android.Manifest.permission.BLUETOOTH_CONNECT)
+            if (Build.VERSION.SDK_INT >= 33) add(android.Manifest.permission.POST_NOTIFICATIONS)
+        }.filter { checkSelfPermission(it) != android.content.pm.PackageManager.PERMISSION_GRANTED }
         if (missing.isNotEmpty()) requestPermissions(missing.toTypedArray(), 1)
         else requestBackgroundLocation()
+        handleUsbAttach(intent)
     }
 
     /** Android requires the background grant to be requested separately, after foreground location. */
@@ -81,7 +90,7 @@ class MainActivity : Activity() {
 
     private fun handleUsbAttach(intent: Intent?) {
         if (intent?.action != UsbManager.ACTION_USB_DEVICE_ATTACHED) return
-        val device: UsbDevice = intent.getParcelableExtra(UsbManager.EXTRA_DEVICE, UsbDevice::class.java) ?: return
+        val device = IntentCompat.getParcelableExtra(intent, UsbManager.EXTRA_DEVICE, UsbDevice::class.java) ?: return
         val expected = Prefs.expectedCameraSerial(this)
         val usb = getSystemService(UsbManager::class.java)
         val serial = if (usb.hasPermission(device)) device.serialNumber else null
@@ -98,8 +107,9 @@ class MainActivity : Activity() {
         if (WozwayService.running.value) WozwayService.start(this)
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main).also { ui = it }
         scope.launch {
-            combine(WozwayService.running, WozwayService.camera, WozwayService.control, WozwayService.gps) { running, camera, control, gps -> listOf(running, camera, control, gps) }
-                .collect { (running, camera, control, gps) -> render(running as Boolean, camera as CameraConnectionOwner.State, control as ControlClient.State, gps as String) }
+            combine(WozwayService.running, WozwayService.camera, WozwayService.control, WozwayService.gps, WozwayService.stream) { running, camera, control, gps, _ ->
+                render(running, camera, control, gps)
+            }.collect {}
         }
     }
 
@@ -121,6 +131,7 @@ class MainActivity : Activity() {
             appendLine("Service: ${if (running) "running" else "stopped"}; control: $control; GPS: $gps")
             appendLine("Camera: ${camera.phase}${camera.camera?.let { " ${it.serial} fw ${it.firmware} rec=${it.recording} sdFree=${it.sdFreeBytes}" } ?: ""}")
             camera.error?.let { appendLine("Error: $it") }
+            WozwayService.stream.value.let { appendLine("Stream: ${it.stream}${it.micRoute?.let { r -> " mic=$r" } ?: ""}${it.error?.let { e -> " ($e)" } ?: ""}") }
             appendLine(usbLine)
             appendLine("Expected camera: ${Prefs.expectedCameraSerial(this@MainActivity) ?: "any"}")
             appendLine("Battery unrestricted: ${pm.isIgnoringBatteryOptimizations(packageName)}; background location: ${checkSelfPermission(android.Manifest.permission.ACCESS_BACKGROUND_LOCATION) == android.content.pm.PackageManager.PERMISSION_GRANTED}; device owner: ${DeviceAdmin.isDeviceOwner(this@MainActivity)}")

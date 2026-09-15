@@ -56,6 +56,24 @@ Tested reference versions: camera SDK **2.1.5**; native WebRTC **144.7559.15**; 
 
 MoQ is out of scope by user decision. Its browser codec gate prevented a media comparison; no further integration or testing is needed for this migration.
 
+## Integrated publisher checkpoint (2026-09-15–16)
+
+The thin app's new `:media` module (LiveKit Android **2.28.2**, prefixed WebRTC **144.7559.14**)
+reached a local LiveKit server and one Chromium viewer: both fisheyes visible, **1280×640**,
+~**31 decoded fps**, **0 reported drops** in the sampled interval, negotiated H.264 `42001f`.
+This is an initial LAN video smoke, not a new SPS/hash-integrity or endurance gate.
+
+**Realtime audio remains unaccepted:** an Opus track delivered 1,552 packets / zero loss in the
+sample, but `totalAudioEnergy` was zero. Packet receipt alone is not an audio pass. Follow-up
+changes use LiveKit's full microphone enable lifecycle, observe capture-start/errors, report route
+changes, and refuse startup without microphone access. These are unverified on hardware: when
+work resumed on 2026-09-16, Android reported no USB camera attached. Wizard voice playback,
+Bluetooth, Egress and acoustic/video synchronization still need their explicit gates.
+
+The app now serializes media startup/cleanup, ignores stale callbacks, times out before the first
+delivered frame and keeps failed cleanup owned. Twelve JVM tests cover this lifecycle; nine cover
+media parsing/configuration. They do not qualify native teardown or explain the zero-energy result.
+
 ## Current blockers and limits
 
 - The earlier **45-second cold USB/SDK initialization timeout** remains unresolved; app restart was a workaround, not unattended recovery acceptance. The new owner's connection/cancellation gates now pass, but do not establish cold power-cycle recovery. A separate first instrumentation timeout was traced to USB permission pending behind a sleeping screen; do not assume this explains the earlier failures.

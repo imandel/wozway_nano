@@ -1,3 +1,5 @@
+import { liveKitFromEnv, mintToken } from './livekit';
+import { sharedSecretOk } from './auth';
 import type {
     ConnectionInfo,
     WebSocketData,
@@ -41,6 +43,9 @@ let connectionCounter = 0;
 // Track devices and wizards per stream
 const deviceConnections = new Map<string, any>(); // streamId -> device ws
 const wizardConnections = new Map<string, Set<any>>(); // streamId -> set of wizard ws
+
+const liveKit = liveKitFromEnv(Bun.env);
+const sharedSecret = Bun.env.WIZARD_SHARED_SECRET || null;
 
 // Heartbeat tracking
 const lastHeartbeat = new Map<any, number>(); // ws -> timestamp
@@ -188,7 +193,7 @@ async function handleDeviceMessage(ws: any, connInfo: ConnectionInfo, data: any)
         // Only create a session when the stream starts — JSONL files correspond to video sessions
         let session = streamSessions.get(streamId);
         if (session && isStreamActive && session.streamStartTime !== null &&
-            (data.stream === 'starting' || (data.streamStartTime && data.streamStartTime !== session.streamStartTime))) {
+            ((data.stream === 'starting' && !data.streamStartTime) || (data.streamStartTime && data.streamStartTime !== session.streamStartTime))) {
             sessions.end(session, 'new_stream_start');
             session = undefined;
         }
@@ -603,6 +608,9 @@ const server = Bun.serve<WebSocketData, {}>({
 
         // WebSocket upgrade
         if (req.headers.get("upgrade") === "websocket") {
+            // Legacy deployments remain unchanged until configured. LiveKit deployments must
+            // configure the key for both control and media; tokens cannot bypass this boundary.
+            if ((sharedSecret || liveKit) && !sharedSecretOk(req, sharedSecret, true)) return new Response("Unauthorized", { status: 401 });
             const streamId = url.searchParams.get("stream");
             const type = url.searchParams.get("type") as 'device' | 'wizard' | null;
 
@@ -665,6 +673,25 @@ const server = Bun.serve<WebSocketData, {}>({
         // =====================================================================
         // EXISTING HTTP ENDPOINTS
         // =====================================================================
+
+        // =====================================================================
+        // LIVEKIT CREDENTIALS
+        // =====================================================================
+        // The phone (publisher) and dashboards (viewer + push-to-talk mic) fetch short-lived
+        // room tokens here; the API secret never leaves this server. A shared secret
+        // (WIZARD_SHARED_SECRET) is mandatory for media credentials; it is a minimal
+        // rig boundary, not an accounts/roles system. Control upgrades use the same key.
+        if (url.pathname === "/api/publish-credentials" || url.pathname === "/api/viewer-credentials") {
+            if (req.method !== 'GET') return new Response('Method not allowed', { status: 405, headers: { Allow: 'GET' } });
+            if (!liveKit || !sharedSecret) return Response.json({ error: "LiveKit and shared secret must be configured" }, { status: 503 });
+            if (!sharedSecretOk(req, sharedSecret)) return Response.json({ error: "Unauthorized" }, { status: 401 });
+            const stream = url.searchParams.get("stream");
+            if (!validStreamId(stream)) return Response.json({ error: "Invalid stream" }, { status: 400 });
+            const publisher = url.pathname === "/api/publish-credentials";
+            const identity = publisher ? "phone" : `wizard-${crypto.randomUUID()}`;
+            const token = mintToken(liveKit, { identity, room: stream, publish: publisher ? ["camera", "microphone"] : ["microphone"] });
+            return Response.json({ url: liveKit.url, token, room: stream, identity }, { headers: { 'Cache-Control': 'no-store' } });
+        }
 
         // Health check
         if (url.pathname === "/health") {

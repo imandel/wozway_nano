@@ -6,7 +6,7 @@ const text = (v: any, max = 1024): v is string => typeof v === 'string' && v.len
 export const validStreamId = (v: any): v is string => text(v, 200) && v.split('/').every(p => p !== '.' && p !== '..' && /^[\w.-]+$/.test(p));
 const battery = (v: any) => v == null || (finite(v) && v >= 0 && v <= 100);
 export function validateCommand(v: any): v is Command {
-    if (!object(v) || v.type !== 'command' || !['connect_camera','disconnect_camera','start_stream','stop_stream','shutdown_camera','speak'].includes(v.action)) return false;
+    if (!object(v) || v.type !== 'command' || !['connect_camera','disconnect_camera','start_stream','stop_stream','stop_service','shutdown_camera','speak'].includes(v.action)) return false;
     return v.action === 'speak' ? typeof v.text === 'string' && v.text.trim().length > 0 && v.text.length <= 2000 : v.text === undefined;
 }
 export function validateDeviceState(v: any): v is DeviceState {
@@ -14,6 +14,8 @@ export function validateDeviceState(v: any): v is DeviceState {
         ['disconnected','connecting','connected','waking_up','shutting_down','shutdown'].includes(v.camera) &&
         ['idle','starting','live','stopping','error'].includes(v.stream) && finite(v.timestamp) &&
         (v.streamStartTime == null || (finite(v.streamStartTime) && v.streamStartTime > 0)) &&
+        (v.cameraTimestampMs === undefined || (finite(v.cameraTimestampMs) && v.cameraTimestampMs >= 0)) &&
+        (v.micRoute === undefined || ['phone', 'bluetooth', 'wired'].includes(v.micRoute)) &&
         battery(v.cameraBattery) && battery(v.phoneBattery) && (v.error === undefined || typeof v.error === 'string');
 }
 export function validateSensorData(v: any): v is SensorData {

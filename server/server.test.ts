@@ -12,7 +12,7 @@ async function until<T>(read: () => T | Promise<T>, accept: (v: NoInfer<T>) => b
 beforeAll(async () => {
     root = await mkdtemp(join(tmpdir(), 'wozway-server-'));
     process = Bun.spawn([Bun.argv[0]!, join(import.meta.dir, 'index.ts')], {
-        cwd: root, env: { ...Bun.env, WIZARD_SERVER_PORT: '0', WIZARD_SERVER_HOST: '127.0.0.1', RECORDINGS_PATH: root, WIZARD_HEARTBEAT_INTERVAL_MS: '200', WIZARD_HEARTBEAT_TIMEOUT_MS: '600' },
+        cwd: root, env: { ...Bun.env, WIZARD_SERVER_PORT: '0', WIZARD_SERVER_HOST: '127.0.0.1', RECORDINGS_PATH: root, WIZARD_HEARTBEAT_INTERVAL_MS: '200', WIZARD_HEARTBEAT_TIMEOUT_MS: '600', LIVEKIT_URL: 'ws://127.0.0.1:7880', LIVEKIT_API_KEY: 'devkey', LIVEKIT_API_SECRET: 'secret', WIZARD_SHARED_SECRET: 's3cret' },
         stdout: 'pipe', stderr: 'pipe',
     });
     void (async () => { for await (const chunk of process.stdout as any) output += new TextDecoder().decode(chunk); })();
@@ -26,7 +26,7 @@ afterAll(async () => {
     if (root) await rm(root, { recursive: true, force: true });
 });
 async function client(stream: string, type: 'device' | 'wizard') {
-    const ws = new WebSocket(base.replace('http', 'ws') + '/?stream=' + encodeURIComponent(stream) + '&type=' + type), messages: any[] = [];
+    const ws = new WebSocket(base.replace('http', 'ws') + '/?stream=' + encodeURIComponent(stream) + '&type=' + type + '&key=s3cret'), messages: any[] = [];
     sockets.push(ws); ws.onmessage = e => messages.push(JSON.parse(String(e.data)));
     await until(() => ws.readyState, s => s === WebSocket.OPEN);
     return { ws, messages, send: (v: any) => ws.send(JSON.stringify(v)),
@@ -112,7 +112,7 @@ test('concurrent WebSocket events survive log initialization and invalid message
 test('malformed hooks and unsafe stream IDs are rejected', async () => {
     expect((await hook('segment', { event: 'delete', path: 'live/stream_web', segmentPath: '/etc/passwd' })).status).toBe(400);
     expect((await hook('stream', { event: 'not_ready', path: 'live/stream' })).status).toBe(400);
-    const response = await fetch(base + '/?stream=../escape&type=device', { headers: { Upgrade: 'websocket' } });
+    const response = await fetch(base + '/?stream=../escape&type=device', { headers: { Upgrade: 'websocket', Authorization: 'Bearer s3cret' } });
     expect(response.status).toBe(400);
     expect((await readdir(root)).includes('escape')).toBe(false);
 });
@@ -125,4 +125,39 @@ test('a quiet device that only answers server pings stays connected past the hea
     expect(device.messages.filter(m => m.type === 'ping').length).toBeGreaterThanOrEqual(3);
     const silent = await client('quiet2', 'device');
     await until(() => silent.ws.readyState, s => s === WebSocket.CLOSED, 3000);
+});
+
+test('credential endpoints require the shared secret and validate the stream id', async () => {
+    expect((await fetch(base + '/api/publish-credentials?stream=live/stream')).status).toBe(401);
+    const headers = { authorization: 'Bearer s3cret' };
+    expect((await fetch(base + '/api/publish-credentials?stream=../x', { headers })).status).toBe(400);
+    expect((await fetch(base + '/api/publish-credentials?stream=live/stream&key=s3cret')).status).toBe(401);
+    expect((await fetch(base + '/api/publish-credentials?stream=live/stream', { headers, method: 'POST' })).status).toBe(405);
+    expect((await fetch(base + '/api/publish-credentials?stream=live/stream', { headers })).headers.get('cache-control')).toBe('no-store');
+    const publish: any = await (await fetch(base + '/api/publish-credentials?stream=live/stream', { headers: { authorization: 'Bearer s3cret' } })).json();
+    expect(publish.url).toBe('ws://127.0.0.1:7880');
+    expect(publish.identity).toBe('phone');
+    const viewer: any = await (await fetch(base + '/api/viewer-credentials?stream=live/stream', { headers })).json();
+    expect(viewer.identity).toMatch(/^wizard-/);
+    const claims = JSON.parse(Buffer.from(viewer.token.split('.')[1], 'base64url').toString());
+    expect(claims.video.canPublishSources).toEqual(['microphone']);
+});
+
+test('control WebSockets cannot bypass configured shared-secret authentication', async () => {
+    for (const type of ['wizard', 'device']) {
+        expect((await fetch(base + `/?stream=auth&type=${type}`, { headers: { upgrade: 'websocket' } })).status).toBe(401);
+        expect((await fetch(base + `/?stream=auth&type=${type}&key=wrong`, { headers: { upgrade: 'websocket' } })).status).toBe(401);
+    }
+});
+
+test('media reconnect with the original live anchor does not create a new recording session', async () => {
+    const device = await client('reconnect-anchor', 'device'); device.send(state('live', 6789));
+    const original = await until(() => session('reconnect-anchor'), Boolean);
+    const viewer = await client('reconnect-anchor', 'wizard');
+    device.send(state('starting', 6789));
+    await viewer.wait(m => m.type === 'device_state' && m.stream === 'starting');
+    expect((await session('reconnect-anchor')).sessionId).toBe(original.sessionId);
+    device.send(state('live', 6789));
+    await viewer.wait(m => m.type === 'device_state' && m.stream === 'live');
+    expect((await session('reconnect-anchor')).sessionId).toBe(original.sessionId);
 });

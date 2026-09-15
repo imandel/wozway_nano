@@ -11,6 +11,7 @@ object Prefs {
     private const val SERVER_URL = "pref_wizard_server_url"
     private const val STREAM_PATH = "pref_wizard_stream_path"
     private const val CAMERA_SERIAL = "pref_camera_serial"
+    private const val SHARED_SECRET = "pref_shared_secret"
 
     private fun prefs(context: Context) =
         context.getSharedPreferences("${context.packageName}_preferences", Context.MODE_PRIVATE)
@@ -22,10 +23,21 @@ object Prefs {
     fun streamPath(context: Context): String = prefs(context).getString(STREAM_PATH, "live/stream") ?: "live/stream"
     fun setStreamPath(context: Context, path: String) = prefs(context).edit().putString(STREAM_PATH, path).apply()
 
-    /**
-     * Control WebSocket URL. Legacy preference holds a bare host (WSS/443 assumed); an explicit
-     * ws:// or wss:// value is used verbatim, so a direct Bun port can be configured.
-     */
+    /** HTTP(S) base of the control server, derived from the same preference as [controlUrl]. */
+    fun httpBase(context: Context): String? {
+        val raw = serverUrl(context).trim().ifBlank { return null }.trimEnd('/')
+        return when {
+            raw.startsWith("ws://") -> "http://" + raw.removePrefix("ws://")
+            raw.startsWith("wss://") -> "https://" + raw.removePrefix("wss://")
+            raw.startsWith("http://") || raw.startsWith("https://") -> raw
+            else -> "https://$raw"
+        }
+    }
+
+    fun sharedSecret(context: Context): String? = prefs(context).getString(SHARED_SECRET, null)?.takeIf { it.isNotBlank() }
+    fun setSharedSecret(context: Context, secret: String?) = prefs(context).edit().putString(SHARED_SECRET, secret).apply()
+
+    /** Control WebSocket URL; bare legacy hosts assume WSS, explicit schemes allow a local Bun port. */
     fun controlUrl(context: Context): String? {
         val raw = serverUrl(context).trim().ifBlank { return null }
         val path = java.net.URLEncoder.encode(streamPath(context), "UTF-8")

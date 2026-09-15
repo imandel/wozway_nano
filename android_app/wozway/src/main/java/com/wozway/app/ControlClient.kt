@@ -31,6 +31,7 @@ class ControlClient(
     private val url: String,
     private val onCommand: (Command) -> Unit,
     private val onConnected: () -> Unit,
+    private val sharedSecret: String? = null,
 ) {
     enum class State { STOPPED, CONNECTING, CONNECTED, WAITING }
 
@@ -107,7 +108,10 @@ class ControlClient(
                 scheduleReconnect()
             }
         }
-        val ws = http.newWebSocket(Request.Builder().url(url).build(), listener)
+        val request = Request.Builder().url(url).apply {
+            sharedSecret?.let { header("Authorization", "Bearer $it") }
+        }.build()
+        val ws = http.newWebSocket(request, listener)
         synchronized(lock) {
             if (gen == generation && running) socket = ws else ws.cancel()
         }
