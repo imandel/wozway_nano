@@ -200,7 +200,13 @@ class WozwayService : Service() {
             Command.StartStream -> if (!disconnecting) streaming.start()
             Command.StopStream -> streaming.stop()
             is Command.Speak -> speech?.speak(command.text)
-            Command.ShutdownCamera -> Log.w(TAG, "shutdown_camera: not implemented in this build")
+            Command.ShutdownCamera -> {
+                Prefs.suppressUsbAttach(this, true)
+                if (disconnecting || !owner.shutdown { streaming.stopAndRequireReleased() }) {
+                    Log.w(TAG, "shutdown not accepted: ${owner.state.value.phase}")
+                }
+                reportState()
+            }
             Command.StopService -> { streaming.stop(); shutdown() }
         }
     }
@@ -212,6 +218,8 @@ class WozwayService : Service() {
             CameraConnectionOwner.Phase.CONNECTED -> "connected"
             CameraConnectionOwner.Phase.CONNECTING -> "connecting"
             CameraConnectionOwner.Phase.WAKING -> "waking_up"
+            CameraConnectionOwner.Phase.SHUTTING_DOWN -> "shutting_down"
+            CameraConnectionOwner.Phase.SHUTDOWN -> "shutdown"
             CameraConnectionOwner.Phase.STOPPING, CameraConnectionOwner.Phase.IDLE,
             CameraConnectionOwner.Phase.FAILED, CameraConnectionOwner.Phase.RELEASE_FAILED -> "disconnected"
         }
@@ -223,11 +231,11 @@ class WozwayService : Service() {
         stream.startedAt?.let { message.put("streamStartTime", it) }
         stream.firstFrameCameraMs?.let { message.put("cameraTimestampMs", it) }
         stream.micRoute?.let { message.put("micRoute", it) }
-        (stream.error ?: camera.error)?.let { message.put("error", it) }
+        (camera.error ?: stream.error)?.let { message.put("error", it) }
         client.send(message)
     }
 
-    /** Intentional shutdown: stop the camera and the service; nothing may restart it implicitly. */
+    /** Stop the connection and service (not camera power); nothing may restart it implicitly. */
     private fun shutdown() {
         Prefs.suppressUsbAttach(this, true)
         shuttingDown = true
@@ -236,7 +244,7 @@ class WozwayService : Service() {
             streaming.stopAndJoin()
             owner.stop()
             owner.state.collect { state ->
-                if (state.phase !in setOf(CameraConnectionOwner.Phase.STOPPING, CameraConnectionOwner.Phase.CONNECTED, CameraConnectionOwner.Phase.CONNECTING, CameraConnectionOwner.Phase.WAKING)) {
+                if (state.phase !in setOf(CameraConnectionOwner.Phase.STOPPING, CameraConnectionOwner.Phase.CONNECTED, CameraConnectionOwner.Phase.CONNECTING, CameraConnectionOwner.Phase.WAKING, CameraConnectionOwner.Phase.SHUTTING_DOWN)) {
                     stopSelf()
                     return@collect
                 }
@@ -273,7 +281,7 @@ class WozwayService : Service() {
     }
 
     private fun updateNotification(state: CameraConnectionOwner.State) {
-        if (state.phase == CameraConnectionOwner.Phase.IDLE || state.phase == CameraConnectionOwner.Phase.FAILED) releaseWakeLock()
+        if (state.phase in setOf(CameraConnectionOwner.Phase.IDLE, CameraConnectionOwner.Phase.FAILED, CameraConnectionOwner.Phase.SHUTDOWN)) releaseWakeLock()
         getSystemService(NotificationManager::class.java).notify(NOTIFICATION_ID, buildNotification(state))
     }
 
@@ -287,6 +295,8 @@ class WozwayService : Service() {
             CameraConnectionOwner.Phase.CONNECTED -> "Camera ${state.camera?.serial ?: ""} connected"
             CameraConnectionOwner.Phase.CONNECTING -> "Connecting camera…"
             CameraConnectionOwner.Phase.WAKING -> "Waking camera over Bluetooth…"
+            CameraConnectionOwner.Phase.SHUTTING_DOWN -> "Shutting down camera…"
+            CameraConnectionOwner.Phase.SHUTDOWN -> "Camera shutdown; USB offline"
             CameraConnectionOwner.Phase.STOPPING -> "Stopping camera…"
             CameraConnectionOwner.Phase.FAILED -> "Camera failed: ${state.error}"
             CameraConnectionOwner.Phase.RELEASE_FAILED -> "Camera release failed; restart app"

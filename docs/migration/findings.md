@@ -85,11 +85,31 @@ media parsing/configuration. They do not qualify native teardown or explain the 
 - First integrated command gate passed: absent SDK USB interface → BLE advertisement → USB
   enumeration → verified connected state in **13.6 s**. The advertiser stopped after ~11.4 s;
   the system's duplicate USB-attach command did not create another owner. No preview, capture,
-  power-off or Wi-Fi connection was requested. The camera remains connected afterward.
+  power-off or Wi-Fi connection was requested. The camera was left connected at that checkpoint.
 - Stop cancels the same owner and persists USB-auto-attach suppression, since a physical wake
   already triggered cannot be undone. An explicit Connect re-arms auto-attach. Fifteen new JVM
   tests cover wake sequencing, cancellation, cleanup and identity; physical cancellation and
   repeated cold-power-cycle reliability remain unverified. This does not establish USB-only wake.
+
+## Guarded shutdown (2026-09-16)
+
+- `CameraSystem.shutdown()` is present and X5 config reports `supportShutdown=true`; its
+  `supportLowPowerMode` is false. No separate sleep mode was established.
+- **Do not authorize power-off using `CameraCapture.isWorking()`:** SDK 2.1.5 returns false on
+  mode-query failure and reads cached working state. Its higher-level capture-state conversion
+  also maps unknown status/substatus to idle. The new guard instead checks the SDK's fresh,
+  request-matched raw typed response: only NOT_CAPTURE + idle submode, with no unknown fields.
+  This requires a small pinned internal-core/context bridge; layout/permission/query failure
+  refuses shutdown rather than falling back. No custom wire protocol is introduced.
+- Owner startup, shutdown and release share one coroutine. Media teardown must fully succeed;
+  identity and capture-idle are rechecked afterward, immediately before public SDK shutdown.
+  No SDK atomic idle-and-shutdown operation exists, so external physical-button races remain.
+- Completion requires USB disappearance and release. Submission alone is not completion, and
+  USB offline does not measure power draw. The phone/control service stays available for explicit
+  BLE wake. Recording is never implicitly stopped; auto-attach stays suppressed.
+- **79 Android JVM tests**, **30 Bun tests**, typecheck, APK/instrumentation build and lint passed.
+  Installed with `-r`; dashboard refusal when disconnected passed. Actual shutdown/wake and
+  active-recording refusal on hardware remain pending: phone on AC power, no camera USB interface.
 
 ## Current blockers and limits
 

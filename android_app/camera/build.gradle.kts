@@ -9,6 +9,7 @@ android {
     testOptions { targetSdk = 35 }
     defaultConfig {
         minSdk = 29
+        consumerProguardFiles("consumer-rules.pro")
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         ndk { abiFilters += "arm64-v8a" }
     }

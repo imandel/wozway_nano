@@ -7,6 +7,14 @@ import org.junit.Test
 import java.lang.reflect.Proxy
 
 class InstaUsbSessionTest {
+    @Test fun invalidSdkBatteryScaleIsUnknownNotAFabricatedPercentage() {
+        assertEquals(null, InstaUsbSession.verifiedBatteryPercent(80, 0))
+        assertEquals(null, InstaUsbSession.verifiedBatteryPercent(-1, 100))
+        assertEquals(null, InstaUsbSession.verifiedBatteryPercent(101, 100))
+        assertEquals(40, InstaUsbSession.verifiedBatteryPercent(80, 200))
+        assertEquals(100, InstaUsbSession.verifiedBatteryPercent(Int.MAX_VALUE, Int.MAX_VALUE))
+    }
+
     @Test fun releaseIsIdempotentAndNeverPollsADisposedSdkObject() = runBlocking {
         var releases = 0
         val device = Proxy.newProxyInstance(

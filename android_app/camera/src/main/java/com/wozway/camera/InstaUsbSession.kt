@@ -14,6 +14,9 @@ import com.arashivision.sdk.camera.core.model.option.SensorMode
 import com.arashivision.sdk.camera.core.model.option.StorageData
 import android.os.SystemClock
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
@@ -134,6 +137,37 @@ class InstaUsbSession internal constructor(
         }
     }
 
+    override suspend fun checkCanShutdown(expectedSerial: String): CameraInfo = withTimeout(10_000) {
+        check(!released) { "Session released" }
+        val system = device.system
+        val serial = system.fetchSerialNumber().getOrThrow()
+        check(serial.isNotBlank() && serial == expectedSerial) { "Unexpected camera identity" }
+        val battery = system.fetchBatteryData().getOrThrow()
+        // X5 can report scale=0. Read power state, but do not invent a percentage or block
+        // an idle-camera power-off solely for that SDK limitation (there is no low-battery gate).
+        val storage = system.fetchStorageDataList().getOrThrow().firstOrNull {
+            it.fileLocation == StorageData.FileLocation.SD || it.fileLocation == StorageData.FileLocation.CAMERA
+        }
+        // Last query before returning. Cached isWorking() can silently turn query failure into idle.
+        ShutdownCaptureGuard.requireIdle(device)
+        CameraInfo(serial, system.getFirmwareRevision().getOrNull(), recording = false,
+            sdFreeBytes = storage?.free, batteryPercent = verifiedBatteryPercent(battery.level, battery.scale))
+    }
+
+    override suspend fun shutdown(expectedSerial: String, onIssuing: () -> Unit) {
+        val app = checkNotNull(application) { "Shutdown requires USB enumeration checks" }
+        check(preview.get() == null) { "Close preview before camera shutdown" }
+        check(usbReady(app)) { "Camera USB interface unavailable" }
+        checkCanShutdown(expectedSerial) // Repeat after media teardown, never reuse the earlier idle snapshot.
+        currentCoroutineContext().ensureActive()
+        onIssuing()
+        device.system.shutdown() // Public SDK command. No stop-capture or forced power cut.
+        withTimeout(15_000) {
+            while (usbReady(app)) delay(100)
+        }
+        // USB disappearance is our observable completion, not a measurement of power consumption.
+    }
+
     override suspend fun release() {
         if (released) return
         preview.get()?.let { withContext(NonCancellable) { it.shutdown(notify = true) } }
@@ -148,6 +182,9 @@ class InstaUsbSession internal constructor(
     }
 
     companion object {
+        internal fun verifiedBatteryPercent(level: Int, scale: Int): Int? =
+            if (scale > 0 && level in 0..scale) (level.toLong() * 100 / scale).toInt() else null
+
         /** Rig path: the known X5 may be off; BLE prepares it, then the same owner takes USB. */
         fun createWithWake(application: Application, expectedSerial: String?): CameraSession = WakeThenUsbSession(
             expectedSerial = expectedSerial,

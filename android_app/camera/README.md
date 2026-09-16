@@ -9,7 +9,7 @@ This library compiles against **SDK 2.1.5**. It is deliberately **not yet a depe
 - Startup has a timeout. Errors become failed state rather than connected state.
 - Cleanup runs despite caller cancellation. Another start cannot overlap it; failed release retains the session and blocks restart. There is no automatic reconnect or silent failed-release reset.
 - `InstaUsbSession` uses the public SDK USB API, checks for exactly one supported USB device, supports expected-serial validation through the owner, and does not bind the process to Wi-Fi. An in-process lease prevents two SDK adapter instances from opening USB concurrently.
-- Raw record-compatible preview is exposed through `PreviewSink`/`PreviewStream`; `:media` handles publishing. There are **no recording, stop-capture, formatting, deletion or camera-shutdown calls** here.
+- Raw record-compatible preview is exposed through `PreviewSink`/`PreviewStream`; `:media` handles publishing. There are **no recording, stop-capture, formatting or deletion calls** here. Idle-only camera shutdown is separately guarded below.
 - `:wozway` uses `InstaUsbSession.createWithWake`: when USB is unavailable, its owned preparation phase wakes the configured X5 over BLE before opening USB. Direct `create` remains USB-only for the existing hardware tests.
 
 The SDK's public `release()` includes disconnect, so the adapter calls it once. **Do not poll `isConnected()` after release:** SDK 2.1.5 can retain its cached connected flag after USB has closed and its event collector has been destroyed. That caused a false release failure in the first adapter version and is now covered by a regression test. Hardware tests instead exercise immediate reopen and eventual closure of process USB descriptors. This is **not proof that every private SDK worker has joined**. Failed-release retention is in-process only; persistent recording ownership/recovery is still required before SD control.
@@ -49,6 +49,43 @@ rejected as a duplicate pending connection. No preview, recording or power-off w
 This is one wake/enumeration gate, not repeated cold-power-cycle acceptance; hardware cancellation
 and all camera standby/settings variants still need coverage.
 
+## Guarded camera shutdown
+
+`CameraConnectionOwner.shutdown(stopMedia)` reserves the **already-connected** attempt. It never
+wakes or connects a camera just to switch it off, and rejects duplicate/busy requests.
+
+1. Re-fetch full identity, battery/storage and a request-matched capture-status response.
+   Accept **only** `NOT_CAPTURE` with idle submode and no unknown fields. Recording, pre-record,
+   photo/timelapse, starting, saving, unknown data and query errors refuse shutdown. No force option.
+   Battery `scale=0` remains an unknown percentage, not a reason to prevent safe idle power-off.
+2. Only after that check, stop/join publication and preview. A finished but failed media cleanup
+   is not sufficient. The original owner coroutine performs the operation; no competing SDK job.
+3. Recheck identity and idle state **after** media teardown, then call `CameraSystem.shutdown()`.
+   No stop-capture, filesystem mutation or USB power cut is sent.
+4. Wait up to 15 s for the USB camera interface to disappear, then release. `SHUTDOWN`/`shutdown`
+   is emitted only after both steps; command submission alone is insufficient. It means requested
+   shutdown with USB offline, **not measured power consumption**. The whole operation has a 45 s
+   coroutine deadline. No automatic retries. Unconfirmed outcomes become failures; unresolved
+   release still blocks another owner. Pre-command refusals leave the connection usable.
+
+The app suppresses USB auto-attach persistently on shutdown requests. Stop cancels checks/waits;
+a power command already submitted cannot be recalled. The phone control service remains running
+for explicit `connect_camera`/BLE wake. Disconnect and Stop service still do **not** power off.
+
+**Pinned SDK safety exception:** `CameraCapture.isWorking()` returns false if its mode query fails,
+and SDK capture enum mapping defaults unknown values to idle. Neither authorizes shutdown.
+`SdkCaptureTransport` uses the 2.1.5 internal core getter and one read-only reflected `context`
+field to observe the SDK's unmapped `GetCaptureStatusEvent` response, matched to the SDK request ID.
+No transport, protocol, decoder or listener replacement is implemented. Layout changes fail closed;
+`consumer-rules.pro` protects that field and a JVM test checks the expected layout. Re-audit on SDK
+upgrades. There is no camera-side atomic "shutdown if idle" primitive: external camera-button
+races between the final status response and shutdown remain a limitation.
+
+**2026-09-16:** installed with `adb install -r`; authenticated dashboard command correctly refused
+an absent camera and reported the error. **Physical idle shutdown → BLE wake, active-recording
+refusal and power measurements remain untested:** the phone is charging from AC with no camera
+USB interface attached. Do not count the earlier one-way wake gate as a shutdown-cycle pass.
+
 ## Local checks
 
 From `android_app/`:
@@ -58,7 +95,7 @@ From `android_app/`:
   :app:testDebugUnitTest :app:assembleDebug
 ```
 
-The 15 owner tests cover ordering, pre-dispatch/in-flight cancellation, delayed non-cancellable callbacks, timeout, factory/connect failures, cleanup barriers, failed-release retention, unexpected/stale disconnects, identity rejection and scope shutdown. One adapter regression test checks idempotent release without querying the disposed SDK object. Twelve wake/USB sequencing tests and three SDK wake-cleanup tests bring this module to **31 JVM tests**. The app's four network-handle tests remain separate.
+The 15 owner tests cover ordering, pre-dispatch/in-flight cancellation, delayed non-cancellable callbacks, timeout, factory/connect failures, cleanup barriers, failed-release retention, unexpected/stale disconnects, identity rejection and scope shutdown. One adapter regression test checks idempotent release without querying the disposed SDK object. Twelve wake/USB sequencing tests and three SDK wake-cleanup tests originally brought this module to 31 JVM tests. Thirteen shutdown-owner tests, seven raw-status/SDK-layout tests and a battery-scale regression now bring it to **52 JVM tests**. The app's four network-handle tests remain separate.
 
 ## First physical gates — passed
 

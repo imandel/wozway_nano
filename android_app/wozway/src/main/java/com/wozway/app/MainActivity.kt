@@ -43,6 +43,7 @@ class MainActivity : Activity() {
         val disconnect = command("Disconnect camera", Command.DisconnectCamera)
         val startStream = command("Start stream", Command.StartStream)
         val stopStream = command("Stop stream", Command.StopStream)
+        val shutdownCamera = command("Shut down camera (idle only)", Command.ShutdownCamera)
         val shutdown = command("Stop service", Command.StopService)
         val startService = Button(this).apply { text = "Start service"; setOnClickListener { WozwayService.start(this@MainActivity) } }
         val autoStart = Switch(this).apply {
@@ -56,7 +57,7 @@ class MainActivity : Activity() {
                 startActivity(Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, "package:$packageName".toUri()))
             }
         }
-        listOf(status, startService, connect, disconnect, startStream, stopStream, shutdown, autoStart, battery).forEach { root.addView(it) }
+        listOf(status, startService, connect, disconnect, startStream, stopStream, shutdownCamera, shutdown, autoStart, battery).forEach { root.addView(it) }
         setContentView(ScrollView(this).apply { addView(root) })
         val missing = buildList {
             add(android.Manifest.permission.ACCESS_FINE_LOCATION)
@@ -141,6 +142,6 @@ class MainActivity : Activity() {
             appendLine("Battery unrestricted: ${pm.isIgnoringBatteryOptimizations(packageName)}; background location: ${checkSelfPermission(android.Manifest.permission.ACCESS_BACKGROUND_LOCATION) == android.content.pm.PackageManager.PERMISSION_GRANTED}; device owner: ${DeviceAdmin.isDeviceOwner(this@MainActivity)}")
             append("Server: ${Prefs.serverUrl(this@MainActivity).ifBlank { "(unset)" }} / ${Prefs.streamPath(this@MainActivity)}")
         }
-        connect.isEnabled = camera.phase == CameraConnectionOwner.Phase.IDLE || camera.phase == CameraConnectionOwner.Phase.FAILED
+        connect.isEnabled = camera.phase in setOf(CameraConnectionOwner.Phase.IDLE, CameraConnectionOwner.Phase.FAILED, CameraConnectionOwner.Phase.SHUTDOWN)
     }
 }

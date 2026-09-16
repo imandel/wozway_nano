@@ -136,6 +136,19 @@ class StreamingTest {
         assertEquals(1, camera.closes); s.stop(); runCurrent(); assertEquals(1, pub.stops)
     }
 
+    @Test fun shutdownBarrierRejectsUnresolvedMediaCleanup() = runTest {
+        val camera = Camera(); val pub = Pub(); pub.stopAction = { error("codec stuck") }
+        val s = controller(camera, pub); s.start(); runCurrent()
+        assertTrue(runCatching { s.stopAndRequireReleased() }.isFailure)
+        assertFalse(s.start()); assertEquals(1, camera.closes)
+    }
+
+    @Test fun shutdownBarrierAllowsFullyReleasedMedia() = runTest {
+        val camera = Camera(); val pub = Pub(); val s = controller(camera, pub)
+        s.start(); runCurrent(); s.stopAndRequireReleased()
+        assertEquals("idle", s.state.value.stream); assertEquals(1, camera.closes)
+    }
+
     @Test fun parentCancellationReleasesLiveResources() = runTest {
         val parent = CoroutineScope(SupervisorJob() + StandardTestDispatcher(testScheduler))
         val camera = Camera(); val pub = Pub()

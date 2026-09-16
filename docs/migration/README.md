@@ -16,8 +16,13 @@
 - Remote `connect_camera` now wakes the configured X5 over BLE when needed, waits for USB, stops
   the wake advertiser, and verifies full identity over USB. **First hardware pass: 13.6 s**, no
   duplicate owner or remaining advertiser. Stop cancels preparation and suppresses late USB
-  auto-attach until explicit Connect. No preview/recording/power-off operation was added; see
+  auto-attach until explicit Connect. That wake change added no preview/recording/power-off operation; see
   [wake details](../../android_app/camera/README.md#x5-wake--usb-connection).
+- `shutdown_camera` now reserves the connected owner, verifies fresh identity and strict capture
+  idle, joins media cleanup, rechecks and requests SDK shutdown. Reports `shutdown` only after USB
+  disappears and cleanup succeeds; never stops recording or automatically retries. Installed and
+  disconnected-camera refusal verified remotely. **Physical shutdown/wake cycle pending USB
+  reattachment**, not established by the earlier wake gate. [Safety/SDK caveats](../../android_app/camera/README.md#guarded-camera-shutdown).
 - Bun mints short-lived room tokens and gates control/media credentials with one rig shared key.
   SDK reconnects retain the existing session anchor. No droplet deployment, dashboard LiveKit/PTT,
   Egress recording, SD capture ownership, cellular or endurance acceptance yet.

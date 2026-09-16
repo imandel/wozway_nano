@@ -85,6 +85,12 @@ class Streaming(
 
     suspend fun stopAndJoin() { stop()?.join() }
 
+    /** Power-off must not proceed merely because a failed teardown job finished. */
+    suspend fun stopAndRequireReleased() {
+        stopAndJoin()
+        synchronized(lock) { check(active == null) { "Media cleanup unresolved; camera shutdown refused" } }
+    }
+
     private fun fail(attempt: Attempt, error: Throwable) = synchronized(lock) {
         if (active === attempt && !attempt.stopping) {
             attempt.failure = error

@@ -19,7 +19,7 @@ start/stop/disconnect use that cleanup barrier. Missing microphone permission or
 access is a startup error, never an implicit video-only fallback. `device_state` reports stream
 status, first delivered camera timestamp and selected mic route.
 
-Still pending: SD capture ownership, camera shutdown/reboot/update commands, dashboard LiveKit
+Still pending: SD capture ownership, phone reboot/update commands, dashboard LiveKit
 viewer/PTT, recording integration and hardware acceptance. `:app` stays buildable until this
 shell passes the one-viewer gates.
 
@@ -58,13 +58,33 @@ been saved. This is not a scan-and-connect-to-any-camera feature. Bluetooth must
 Nearby devices grant must include advertising. USB-only connections do not require BLE.
 
 The same owner covers wake, USB startup and cleanup. Disconnect/Stop service cancels the sequence
-and suppresses late USB auto-connect persistently; explicit Connect re-arms it. No camera power-off
-or recording operations are added. [SDK details and hardware evidence](../camera/README.md#x5-wake--usb-connection).
+and suppresses late USB auto-connect persistently; explicit Connect re-arms it. The wake change
+added no recording or power-off operation; idle-only shutdown is now a separate command below. [SDK details and hardware evidence](../camera/README.md#x5-wake--usb-connection).
 
 Verified 2026-09-16 after `adb install -r`: dashboard wake → USB connection in **13.6 s**, full camera
 identity validated, no advertiser remaining, no duplicate USB owner. **56 JVM tests** and
 camera/app lint passed. Hardware Stop-during-wake remains untested; cancellation/late callbacks
 are covered by JVM tests. Preview/audio acceptance remains separate.
+
+## Remote camera shutdown
+
+Send `{"type":"command","action":"shutdown_camera"}` through the authenticated control WS, use
+the local **Shut down camera (idle only)** button, or the debug receiver's same action.
+
+- Requires an existing connection; never wakes the camera simply to shut it down.
+- Checks fresh identity/power/storage and capture-idle state, stops and joins media, checks again,
+  then sends the SDK shutdown command. Recording, saving, unknown status or failed cleanup refuse
+  power-off. No implicit stop-recording and no force flag.
+- Reports `shutting_down → shutdown` only after USB disappearance and successful SDK release.
+  Pre-command refusals report an error while retaining the connection; uncertain post-command
+  outcomes are failures, not success. [Safety details](../camera/README.md#guarded-camera-shutdown).
+- The phone service/control WS remains running. Auto-attach is suppressed until accepted explicit
+  Connect; `connect_camera` uses the existing BLE wake. Disconnect/Stop service only release the
+  connection, not camera power. X5 has no supported dedicated low-power mode in SDK 2.1.5.
+
+Installed with data preserved on 2026-09-16. Dashboard **disconnected-camera refusal** passed.
+**79 Android JVM tests**, **30 Bun tests**, TypeScript checking and camera/media/app lint pass.
+No physical shutdown/wake cycle yet: the phone was charging on AC, with no camera USB interface.
 
 ## Sensors and speech
 

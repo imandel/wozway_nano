@@ -58,6 +58,10 @@ class WakeThenUsbSession(
 
     override suspend fun openPreview(sink: PreviewSink): PreviewStream = checkNotNull(usb).openPreview(sink)
 
+    override suspend fun checkCanShutdown(expectedSerial: String): CameraInfo = checkNotNull(usb).checkCanShutdown(expectedSerial)
+
+    override suspend fun shutdown(expectedSerial: String, onIssuing: () -> Unit) = checkNotNull(usb).shutdown(expectedSerial, onIssuing)
+
     override suspend fun release() {
         if (released) return
         // Failed cleanup leaves the resource attached, so CameraConnectionOwner blocks restart.
