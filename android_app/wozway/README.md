@@ -8,7 +8,9 @@ Replacement for the vendor-demo-based `:app`. Same application ID (`com.wozway.a
   remote commands call it; nothing else creates SDK sessions. Intentional stop stays stopped.
 - `MainActivity`: status, manual connect/disconnect/stop, boot auto-start, battery exemption.
   It is also the USB-attach entry point (system-launched with permission; tick "Always open").
-- `BootReceiver`: starts the service at boot when enabled; connecting waits for the USB attach.
+- `BootReceiver`: starts the service at boot when enabled; connecting waits for an allowed USB
+  attach or explicit Connect. An explicit Disconnect/Stop service suppresses later USB auto-attach
+  until the next accepted dashboard/local/debug Connect.
 - `Prefs`: reads the legacy preference keys.
 
 Implemented: control WebSocket, sensors, TTS and the initial [`:media` publisher](../media/README.md).
@@ -46,6 +48,23 @@ Release builds require HTTPS/WSS; local cleartext testing is enabled only in deb
 Verified 2026-09-15 with a local Bun server: dashboard `disconnect_camera` / `connect_camera` / `speak`
 reached the dispatcher and `device_state` transitions came back. Server fix in the same change: the
 server now sends `ping` itself (a quiet device was dropped after 15 s), and SIGTERM shutdown is bounded.
+
+## Remote camera wake
+
+`connect_camera` now wakes the configured **X5** over Bluetooth if its SDK USB interface is absent,
+waits for enumeration and connects over USB. Configure the full serial once using the debug
+configuration entry (`--es camera_serial <full-serial>`); the rig's previously verified serial has
+been saved. This is not a scan-and-connect-to-any-camera feature. Bluetooth must be on and the
+Nearby devices grant must include advertising. USB-only connections do not require BLE.
+
+The same owner covers wake, USB startup and cleanup. Disconnect/Stop service cancels the sequence
+and suppresses late USB auto-connect persistently; explicit Connect re-arms it. No camera power-off
+or recording operations are added. [SDK details and hardware evidence](../camera/README.md#x5-wake--usb-connection).
+
+Verified 2026-09-16 after `adb install -r`: dashboard wake → USB connection in **13.6 s**, full camera
+identity validated, no advertiser remaining, no duplicate USB owner. **56 JVM tests** and
+camera/app lint passed. Hardware Stop-during-wake remains untested; cancellation/late callbacks
+are covered by JVM tests. Preview/audio acceptance remains separate.
 
 ## Sensors and speech
 

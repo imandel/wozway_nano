@@ -61,7 +61,10 @@ class MainActivity : Activity() {
         val missing = buildList {
             add(android.Manifest.permission.ACCESS_FINE_LOCATION)
             add(android.Manifest.permission.RECORD_AUDIO)
-            if (Build.VERSION.SDK_INT >= 31) add(android.Manifest.permission.BLUETOOTH_CONNECT)
+            if (Build.VERSION.SDK_INT >= 31) {
+                add(android.Manifest.permission.BLUETOOTH_CONNECT)
+                add(android.Manifest.permission.BLUETOOTH_ADVERTISE)
+            }
             if (Build.VERSION.SDK_INT >= 33) add(android.Manifest.permission.POST_NOTIFICATIONS)
         }.filter { checkSelfPermission(it) != android.content.pm.PackageManager.PERMISSION_GRANTED }
         if (missing.isNotEmpty()) requestPermissions(missing.toTypedArray(), 1)
@@ -133,7 +136,8 @@ class MainActivity : Activity() {
             camera.error?.let { appendLine("Error: $it") }
             WozwayService.stream.value.let { appendLine("Stream: ${it.stream}${it.micRoute?.let { r -> " mic=$r" } ?: ""}${it.error?.let { e -> " ($e)" } ?: ""}") }
             appendLine(usbLine)
-            appendLine("Expected camera: ${Prefs.expectedCameraSerial(this@MainActivity) ?: "any"}")
+            appendLine("Expected camera: ${Prefs.expectedCameraSerial(this@MainActivity) ?: "unset (wake disabled)"}")
+            appendLine("USB auto-connect: ${if (Prefs.usbAttachSuppressed(this@MainActivity)) "stopped until explicit Connect" else "enabled"}")
             appendLine("Battery unrestricted: ${pm.isIgnoringBatteryOptimizations(packageName)}; background location: ${checkSelfPermission(android.Manifest.permission.ACCESS_BACKGROUND_LOCATION) == android.content.pm.PackageManager.PERMISSION_GRANTED}; device owner: ${DeviceAdmin.isDeviceOwner(this@MainActivity)}")
             append("Server: ${Prefs.serverUrl(this@MainActivity).ifBlank { "(unset)" }} / ${Prefs.streamPath(this@MainActivity)}")
         }

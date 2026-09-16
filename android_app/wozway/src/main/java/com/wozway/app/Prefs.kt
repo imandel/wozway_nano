@@ -12,6 +12,7 @@ object Prefs {
     private const val STREAM_PATH = "pref_wizard_stream_path"
     private const val CAMERA_SERIAL = "pref_camera_serial"
     private const val SHARED_SECRET = "pref_shared_secret"
+    private const val USB_ATTACH_SUPPRESSED = "pref_usb_attach_suppressed"
 
     private fun prefs(context: Context) =
         context.getSharedPreferences("${context.packageName}_preferences", Context.MODE_PRIVATE)
@@ -49,6 +50,10 @@ object Prefs {
         }
         return "$base/?stream=$path&type=device"
     }
+
+    /** Stop may race the physical boot caused by BLE. Do not let its later attach undo Stop. */
+    fun usbAttachSuppressed(context: Context) = prefs(context).getBoolean(USB_ATTACH_SUPPRESSED, false)
+    fun suppressUsbAttach(context: Context, suppressed: Boolean) = prefs(context).edit().putBoolean(USB_ATTACH_SUPPRESSED, suppressed).commit()
 
     /** Expected camera identity; null accepts any single Insta360 camera. Set once the rig is known. */
     fun expectedCameraSerial(context: Context): String? = prefs(context).getString(CAMERA_SERIAL, null)?.takeIf { it.isNotBlank() }

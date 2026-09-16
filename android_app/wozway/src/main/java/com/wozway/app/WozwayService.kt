@@ -74,6 +74,7 @@ class WozwayService : Service() {
         }
 
         fun usbAttached(context: Context) {
+            if (Prefs.usbAttachSuppressed(context)) return
             context.startForegroundService(Intent(context, WozwayService::class.java).setAction(ACTION_USB_ATTACHED))
         }
     }
@@ -90,7 +91,9 @@ class WozwayService : Service() {
 
     override fun onCreate() {
         super.onCreate()
-        owner = CameraConnectionOwner(scope, { InstaUsbSession.create(application) }, Prefs.expectedCameraSerial(this))
+        val serial = Prefs.expectedCameraSerial(this)
+        owner = CameraConnectionOwner(scope, { InstaUsbSession.createWithWake(application, serial) }, serial,
+            startupTimeoutMs = 75_000) // 30 s wake/enumeration within a bounded total wake + USB startup.
         streaming = Streaming(scope, owner::connectedSession, PublishCredentialsClient(this)::fetch,
             { LiveKitPublisher(applicationContext, scope) }, ::enterMicrophoneForeground)
         scope.launch { owner.state.collect { mutableCamera.value = it; updateNotification(it); reportState() } }
@@ -180,8 +183,15 @@ class WozwayService : Service() {
         Log.i(TAG, "command ${command.action} from $source (camera=${owner.state.value.phase})")
         if (shuttingDown) { Log.w(TAG, "ignored during shutdown"); return }
         when (command) {
-            Command.ConnectCamera -> { if (!disconnecting && owner.start()) acquireWakeLock() else Log.w(TAG, "connect not accepted: ${owner.state.value.phase}") }
+            Command.ConnectCamera -> {
+                if (source == CommandSource.USB_ATTACH && Prefs.usbAttachSuppressed(this)) return
+                if (!disconnecting && owner.start()) {
+                    if (source != CommandSource.USB_ATTACH) Prefs.suppressUsbAttach(this, false)
+                    acquireWakeLock()
+                } else Log.w(TAG, "connect not accepted: ${owner.state.value.phase}")
+            }
             Command.DisconnectCamera -> {
+                Prefs.suppressUsbAttach(this, true)
                 if (disconnecting) return
                 disconnecting = true
                 streaming.stop()
@@ -201,6 +211,7 @@ class WozwayService : Service() {
         val cameraState = when (camera.phase) {
             CameraConnectionOwner.Phase.CONNECTED -> "connected"
             CameraConnectionOwner.Phase.CONNECTING -> "connecting"
+            CameraConnectionOwner.Phase.WAKING -> "waking_up"
             CameraConnectionOwner.Phase.STOPPING, CameraConnectionOwner.Phase.IDLE,
             CameraConnectionOwner.Phase.FAILED, CameraConnectionOwner.Phase.RELEASE_FAILED -> "disconnected"
         }
@@ -218,13 +229,14 @@ class WozwayService : Service() {
 
     /** Intentional shutdown: stop the camera and the service; nothing may restart it implicitly. */
     private fun shutdown() {
+        Prefs.suppressUsbAttach(this, true)
         shuttingDown = true
         streaming.stop()
         scope.launch {
             streaming.stopAndJoin()
             owner.stop()
             owner.state.collect { state ->
-                if (state.phase != CameraConnectionOwner.Phase.STOPPING && state.phase != CameraConnectionOwner.Phase.CONNECTED && state.phase != CameraConnectionOwner.Phase.CONNECTING) {
+                if (state.phase !in setOf(CameraConnectionOwner.Phase.STOPPING, CameraConnectionOwner.Phase.CONNECTED, CameraConnectionOwner.Phase.CONNECTING, CameraConnectionOwner.Phase.WAKING)) {
                     stopSelf()
                     return@collect
                 }
@@ -274,6 +286,7 @@ class WozwayService : Service() {
         val text = when (state.phase) {
             CameraConnectionOwner.Phase.CONNECTED -> "Camera ${state.camera?.serial ?: ""} connected"
             CameraConnectionOwner.Phase.CONNECTING -> "Connecting camera…"
+            CameraConnectionOwner.Phase.WAKING -> "Waking camera over Bluetooth…"
             CameraConnectionOwner.Phase.STOPPING -> "Stopping camera…"
             CameraConnectionOwner.Phase.FAILED -> "Camera failed: ${state.error}"
             CameraConnectionOwner.Phase.RELEASE_FAILED -> "Camera release failed; restart app"

@@ -43,7 +43,8 @@ On resuming 2026-09-16, the phone was reachable but Android reported **no USB ca
 The revised APK was installed with `adb install -r`; authenticated control connection, remote
 `stop_service` and truthful refusal to stream without a camera were verified. The service was
 left running, camera/publication idle. The revised publisher has not passed a new end-to-end
-hardware gate. Wizard voice audibility,
+hardware gate. A later BLE-wake gate on 2026-09-16 restored the USB camera connection; media/audio
+checks are still pending. Wizard voice audibility,
 Bluetooth routing, Egress audio/video recording, Stop/restart on hardware, cellular, SD capture
 independence and screen-off/thermal endurance remain pending. Private samples/logs are outside
 this repository; no SDK projects, credentials or camera recordings belong here.

@@ -2,7 +2,6 @@ package com.wozway.camera
 
 import android.app.Application
 import android.hardware.usb.UsbManager
-import com.arashivision.sdk.camera.InstaCameraSDK
 import com.arashivision.sdk.camera.api.CameraDevice
 import com.arashivision.sdk.camera.api.param.listener.DisconnectListener
 import com.arashivision.sdk.camera.api.preview.CameraStreamListener
@@ -13,7 +12,6 @@ import com.arashivision.sdk.camera.core.model.ConnectType
 import com.arashivision.sdk.camera.core.model.FunctionMode
 import com.arashivision.sdk.camera.core.model.option.SensorMode
 import com.arashivision.sdk.camera.core.model.option.StorageData
-import com.arashivision.sdk.common.log.LogLevel
 import android.os.SystemClock
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.NonCancellable
@@ -27,6 +25,7 @@ import java.util.concurrent.atomic.AtomicReference
 class InstaUsbSession internal constructor(
     private val device: CameraDevice,
     private val application: Application? = null,
+    private val sdkLease: AutoCloseable? = null,
 ) : CameraSession {
     private var disconnectListener: DisconnectListener? = null
     private var released = false
@@ -145,32 +144,34 @@ class InstaUsbSession internal constructor(
         // this API return alone is not proof that every private SDK worker has joined.
         device.release()
         released = true
-        leased.set(false)
+        sdkLease?.close()
     }
 
     companion object {
-        private val leased = AtomicBoolean(false)
-        private var initialized = false
+        /** Rig path: the known X5 may be off; BLE prepares it, then the same owner takes USB. */
+        fun createWithWake(application: Application, expectedSerial: String?): CameraSession = WakeThenUsbSession(
+            expectedSerial = expectedSerial,
+            usbReady = { usbReady(application) },
+            wakeFactory = { InstaBleWake.create(application, it) },
+            usbFactory = { create(application) },
+        )
 
-        @Synchronized
-        fun create(application: Application): InstaUsbSession {
-            val usb = application.getSystemService(UsbManager::class.java)
-            check(usb.deviceList.values.count { it.vendorId == 0x2e1a || it.vendorId == 0x4255 } == 1) {
-                "Exactly one Insta360 USB camera must be attached"
+        /** Charging/bootstrap enumeration is not an SDK camera; reject multiple ready cameras. */
+        fun usbReady(application: Application): Boolean {
+            val count = application.getSystemService(UsbManager::class.java).deviceList.values.count {
+                it.vendorId == 0x2e1a || it.vendorId == 0x4255
             }
-            check(leased.compareAndSet(false, true)) { "Another SDK USB session still owns the connection" }
+            check(count <= 1) { "Multiple Insta360 USB cameras attached" }
+            return count == 1
+        }
+
+        fun create(application: Application): InstaUsbSession {
+            check(usbReady(application)) { "Exactly one Insta360 USB camera must be attached" }
+            val lease = InstaSdkLease.acquire(application)
             try {
-                if (!initialized) {
-                    InstaCameraSDK.init(application) {
-                        cacheDir = application.cacheDir.absolutePath
-                        // SDK info/debug option dumps include camera Wi-Fi credentials.
-                        logLevel = LogLevel.WARN
-                    }
-                    initialized = true
-                }
-                return InstaUsbSession(CameraDevice.get(ConnectType.USB), application)
+                return InstaUsbSession(CameraDevice.get(ConnectType.USB), application, lease)
             } catch (error: Throwable) {
-                leased.set(false)
+                lease.close()
                 throw error
             }
         }

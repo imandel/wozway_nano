@@ -25,6 +25,8 @@ data class CameraInfo(
 /** A connection plus the record-compatible preview stream. No SD mutation, formatting or network-binding operations. */
 interface CameraSession {
     fun onDisconnected(listener: ((Throwable?) -> Unit)?)
+    /** Optional, cancellable preparation (e.g. BLE wake). Resources remain owned until release. */
+    suspend fun prepare(onWaking: () -> Unit) {}
     suspend fun connect(): CameraInfo
     /**
      * Opens the raw preview. At most one stream per session; [release] closes it.
@@ -45,7 +47,7 @@ class CameraConnectionOwner(
     private val expectedSerial: String? = null,
     private val startupTimeoutMs: Long = 45_000,
 ) {
-    enum class Phase { IDLE, CONNECTING, CONNECTED, STOPPING, FAILED, RELEASE_FAILED }
+    enum class Phase { IDLE, WAKING, CONNECTING, CONNECTED, STOPPING, FAILED, RELEASE_FAILED }
     data class State(val phase: Phase, val camera: CameraInfo? = null, val error: String? = null)
 
     private class Attempt {
@@ -125,7 +127,18 @@ class CameraConnectionOwner(
                     }
                 }
             }
-            val info = withTimeout(startupTimeoutMs) { session.connect() }
+            val info = withTimeout(startupTimeoutMs) {
+                session.prepare {
+                    synchronized(lock) {
+                        if (active === attempt && !attempt.stopping) mutableState.value = State(Phase.WAKING)
+                    }
+                }
+                currentCoroutineContext().ensureActive()
+                synchronized(lock) {
+                    if (active === attempt && !attempt.stopping) mutableState.value = State(Phase.CONNECTING)
+                }
+                session.connect()
+            }
             currentCoroutineContext().ensureActive()
             check(info.serial.isNotBlank()) { "Camera identity missing" }
             check(expectedSerial == null || info.serial == expectedSerial) { "Unexpected camera identity" }

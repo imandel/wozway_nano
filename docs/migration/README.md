@@ -11,7 +11,13 @@
   fisheyes at 1280×640, ~31 decoded fps with zero reported drops in the sample on 2026-09-15.
 - **Audio has not passed:** Opus packets arrived but measured energy was zero. Revised microphone
   enable/error handling, mandatory microphone access, startup cancellation and cleanup ownership
-  need a fresh hardware retest. On resuming 2026-09-16, Android reported no attached USB camera.
+  need a fresh hardware retest. The missing SDK USB interface on resuming 2026-09-16 was subsequently
+  recovered by the new remote wake sequence (below).
+- Remote `connect_camera` now wakes the configured X5 over BLE when needed, waits for USB, stops
+  the wake advertiser, and verifies full identity over USB. **First hardware pass: 13.6 s**, no
+  duplicate owner or remaining advertiser. Stop cancels preparation and suppresses late USB
+  auto-attach until explicit Connect. No preview/recording/power-off operation was added; see
+  [wake details](../../android_app/camera/README.md#x5-wake--usb-connection).
 - Bun mints short-lived room tokens and gates control/media credentials with one rig shared key.
   SDK reconnects retain the existing session anchor. No droplet deployment, dashboard LiveKit/PTT,
   Egress recording, SD capture ownership, cellular or endurance acceptance yet.
@@ -96,7 +102,7 @@ Goal: the remote wizard has as much control of the phone as Android allows, and 
 - **Provision the phone as device owner** (`dpm set-device-owner`, dedicated device, once at setup; no factory reset needed — remove the Google account, provision, re-add it. `DeviceAdmin` receiver is declared in `:wozway`). This is what actually unlocks remote control: silent APK updates through `PackageInstaller`, granting runtime permissions without prompts, `reboot()`, lock-task/kiosk, keyguard and status-bar control, uninstall protection, and exemption from several background-start restrictions. Without it, remote control stops at what a foreground service may do.
 - Foreground service types `connectedDevice|location`, adding `microphone` when publishing. GPS uses background location ("Allow all the time", sideloaded app) so it does not depend on the location type being startable from the background; verified from a cold screen-off start. The camera is a USB device, not an Android camera, so the `camera` FGS type is unnecessary. Phone/BT microphone capture does require permission, the `microphone` FGS type and while-in-use eligibility (device-owner exemption on the rig). Missing access is an error, not silent video-only fallback. Verify on Android 17 that `BOOT_COMPLETED` and `USB_DEVICE_ATTACHED` can start this service type set.
 - Screen off without throttling: unrestricted battery (`REQUEST_IGNORE_BATTERY_OPTIMIZATIONS` is already declared), partial wake lock and low-latency Wi-Fi lock from `StreamProtection`, hardware codecs only. Thermal throttling is independent of the screen; the endurance gate measures it.
-- USB permission: rely on the attach intent filter (default handler, no dialog) and log when a permission dialog would be required. A sleeping screen with a pending USB dialog caused the first hardware-gate timeout.
+- USB permission: rely on the attach intent filter (default handler, no dialog) and log when a permission dialog would be required. Explicit Connect can now perform BLE wake → USB enumeration; after intentional Stop, automatic USB attach remains suppressed until another explicit Connect. A sleeping screen with a pending USB dialog caused the first hardware-gate timeout.
 - Remote command set: connect/disconnect camera, start/stop SD recording, start/stop publishing, speak (TTS), wizard voice on/off, phone volume, shutdown camera, reboot phone, update app, fetch logs, plus telemetry (phone battery/thermal, camera battery/SD, publish state). All go through the owner; none go through a UI activity.
 
 #### Session and time model without RTMP
