@@ -14,6 +14,9 @@ class SessionWorkflow(
     private val stopMedia: suspend () -> Unit,
     private val finishMaster: suspend () -> Unit,
     private val mediaBusy: () -> Boolean,
+    /** Publication failed and is fully released, so a retry cannot overlap a live attempt. */
+    private val mediaFailed: () -> Boolean = { false },
+    private val delayFor: suspend (Long) -> Unit = { delay(it) },
 ) {
     data class State(val phase: String = "idle", val error: String? = null)
     private val mutable = MutableStateFlow(State())
@@ -31,6 +34,7 @@ class SessionWorkflow(
                 currentCoroutineContext().ensureActive()
                 check(startMedia()) { "Publishing could not start; SD retained until End session" }
                 synchronized(this@SessionWorkflow) { if (!ending) mutable.value = State("active") }
+                republish()
             } catch (e: Exception) {
                 // Never stop the SD master as cleanup for failed signalling, audio or preview.
                 synchronized(this@SessionWorkflow) { if (!ending) mutable.value = State("error", e.message) }
@@ -57,6 +61,33 @@ class SessionWorkflow(
             } finally { synchronized(this@SessionWorkflow) { ending = false } }
         }.also { it.start() }
         return true
+    }
+
+    /**
+     * A network handover drops the publication but never the SD master. Retry the rig's own
+     * publication a bounded number of times inside the same active session; the master is
+     * untouched, each attempt re-checks confirmed SD recording, and End cancels this job.
+     */
+    private suspend fun republish() {
+        for (backoff in listOf(5_000L, 15_000L, 30_000L)) {
+            while (!mediaFailed()) {
+                currentCoroutineContext().ensureActive()
+                if (synchronized(this@SessionWorkflow) { ending } || mutable.value.phase != "active") return
+                delayFor(1_000)
+            }
+            delayFor(backoff)
+            currentCoroutineContext().ensureActive()
+            // Decide and publish under the workflow lock: End must never race a retry into a
+            // publication that outlives the master it was checked against.
+            synchronized(this@SessionWorkflow) {
+                if (ending || mutable.value.phase != "active") return
+                if (!mediaFailed() || mediaBusy()) null else startMedia()
+            } ?: continue
+        }
+        synchronized(this@SessionWorkflow) {
+            if (!ending && mutable.value.phase == "active")
+                mutable.value = State("active", "Publishing could not be restored; SD recording continues until End session")
+        }
     }
 
     /** Emergency disconnect/service stop releases resources, never guesses at capture ownership. */

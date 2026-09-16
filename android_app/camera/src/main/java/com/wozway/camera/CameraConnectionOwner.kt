@@ -253,6 +253,10 @@ class CameraConnectionOwner(
             synchronized(lock) {
                 if (!attempt.stopping && active === attempt) mutableState.value = State(Phase.CONNECTED, info)
             }
+            // Best effort: a wake leaves the camera's Wi-Fi searching for a phone that never comes.
+            // Losing this radio never affects USB control or SD capture, so failure is not fatal.
+            // A camera that refuses (or a session without controls) simply keeps its radio on.
+            runCatching { withContext(NonCancellable) { session.controls.disableCameraWifi() } }
             while (true) {
                 val request = attempt.shutdownRequests.receive()
                 request.operation?.let { runOperation(attempt, session, it) }

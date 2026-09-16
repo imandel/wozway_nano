@@ -6,12 +6,10 @@
     "test": "bun test",
     "typecheck": "tsc --noEmit",
     "dev": "bun run dev:backend & bun run dev:vite",
-    "dev:all": "bun run dev:mediamtx & bun run dev:backend & bun run dev:vite",
     "dev:backend": "bun run --watch index.ts",
     "dev:vite": "bunx --bun vite",
-    "dev:mediamtx": "mediamtx mediamtx.yml",
     "build": "bun --bun vite build",
-    "start:all": "mediamtx mediamtx.yml & bun run index.ts"
+    "start": "bun run index.ts"
   },
   "private": true,
   "devDependencies": {
@@ -24,7 +22,6 @@
   "dependencies": {
     "@observablehq/plot": "^0.6.17",
     "@turf/distance": "^7.3.3",
-    "jszip": "^3.10.1",
     "livekit-client": "2.22.3",
     "livekit-server-sdk": "2.19.0",
     "maplibre-gl": "^5.17.0",

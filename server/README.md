@@ -6,13 +6,13 @@ bun run build
 bun run index.ts
 ```
 
-`WIZARD_SERVER_PORT` defaults to `3002`, `WIZARD_SERVER_HOST` to `0.0.0.0`, and `RECORDINGS_PATH` to `./recordings`. Set the strong per-rig `WIZARD_SHARED_SECRET` and bind to loopback behind TLS. All control upgrades, credential/archive/status/session APIs and legacy hooks now require it; only `/health` is anonymous. Missing secret fails closed. This is one trusted rig, not an accounts system.
+`WIZARD_SERVER_PORT` defaults to `3002`, `WIZARD_SERVER_HOST` to `0.0.0.0`, and `RECORDINGS_PATH` to `./recordings`. Set the strong per-rig `WIZARD_SHARED_SECRET` and bind to loopback behind TLS. All control upgrades and credential/archive/status APIs require it; only `/health` is anonymous. Missing secret fails closed. This is one trusted rig, not an accounts system.
 
 ## LiveKit credentials (local migration, not deployed)
 
 Set **all** of `LIVEKIT_URL` (client-reachable WSS URL), `LIVEKIT_API_KEY`,
 `LIVEKIT_API_SECRET`, and `WIZARD_SHARED_SECRET` (a strong per-rig key). Keep secrets outside
-source control. This does not launch LiveKit/Egress; see the opt-in configuration below. The dashboard now uses LiveKit. Do not run the old `setup.sh` installer.
+source control. This does not launch LiveKit/Egress; see the opt-in configuration below. The dashboard uses LiveKit. MediaMTX, its hooks, the segment pipeline, the legacy player and the old installer have been removed.
 
 - `GET /api/publish-credentials?stream=live/stream`: room-scoped `phone` token, camera + microphone,
   subscription allowed for wizard voice.
@@ -39,20 +39,17 @@ requires the separate official service. Backend code alone does not record media
 bun test
 bun run typecheck
 bun run build
-bash -n scripts/process-segment.sh
 ```
 
-Tests use temporary synthetic recordings, fake Egress services/official SDK RPC requests, and a loopback backend on an ephemeral port. They do not connect to a camera or deployed backend. `zip`, `ffmpeg` and `ffprobe` must be on PATH; segment metadata uses Bun, not Python. Install dependencies explicitly; do not run the old `setup.sh`.
+Tests use temporary synthetic recordings, fake Egress services/official SDK RPC requests, and a loopback backend on an ephemeral port. They do not connect to a camera or deployed backend. `ffmpeg` and `ffprobe` must be on PATH for compatibility-copy tests. Install dependencies explicitly.
 
 ## Recording and session behavior
 
 - Log initialization and appends are serialized per session. Each new log is created exclusively, with one header; an existing log is never truncated. Errors are reported rather than silently treated as successful hook writes.
 - Explicit device session `idle` or a new publishing attempt finalizes the logical log session. Publishing `error`, control disconnect and SDK reconnect do **not** stop the SD master or finalize preview ownership. A reconnect reporting the same stream start time continues that session. Multiple publishing/log sessions can reference one SD master.
-- Segment creation records its exact media path/file ownership in JSONL. Completion uses that association, including after a backend restart, instead of falling back to the current session. Caches are bounded; existing logs are the fallback for segment ownership.
-- Delayed creation can use the configured `%s_%f` filename timestamp to select a retained session. Missing/ambiguous ownership returns **409**, not guessed attribution. A lost creation hook may leave a recording unassociated; the original media file is retained.
-- Stream hooks carry `sourceId` so a late `not_ready` belongs to the original publisher. Deploy the updated `mediamtx.yml` hook payload alongside the backend. Legacy hooks without this identity are rejected.
-- Repeated segment hooks remain in the audit log, but playback/export deduplicates their media entries. Session lookups use exact IDs.
-- Raw and processed recording policy is unchanged. No original recordings are deleted by these fixes.
+- A late Egress completion appends to its exact durable log, recovered by session id after a backend restart, never to the currently active session.
+- Media capture belongs to the SD master and LiveKit Egress. The backend writes session logs only; it does not segment, remux or export media.
+- No original recordings are deleted by the backend.
 
 ## Dashboard and input handling
 
@@ -61,10 +58,6 @@ Wizard connections receive a `state_snapshot` containing control connectivity, t
 Existing event messages remain supported. Android's `shutdown`, `waking_up` and `shutting_down` states are accepted. Commands, state/sensor payloads, hook events/paths and stream IDs are validated; malformed messages receive errors rather than being forwarded. Commands have bounded text and messages have a 64-KiB limit. This validation is not authorization.
 
 ## Generated files
-
-Session bundles stage into a unique temporary workspace, verify recording paths (including symlink resolution), check ZIP exit status and drain stderr. The generated workspace/ZIP is removed after delivery, cancellation, request abort or failure. Originals are only read. A process/host crash can still leave an orphaned temporary workspace; no broad deletion sweep is run against recordings.
-
-`process-segment.sh` writes into a unique temporary directory beside the source, then renames each completed derivative into place. Failed remux/probe steps leave previous outputs intact. Short clips fall back to a first-frame thumbnail, and metadata reports whether a thumbnail was actually produced. Original segments are never overwritten. Each output is atomic; the set of MP4/thumbnail/metadata files is not a multi-file transaction.
 
 The SDK/media-backend migration remains separate: see [migration scope and status](../docs/migration/README.md).
 
@@ -169,10 +162,7 @@ from the unchanged supported Egress MP4. See [original Egress evidence](deploy/l
 Native SD masters are original downloads, **never browser-playable**, even with an MP4 suffix (the
 native two-lens HEVC format is not a browser preview). Metadata/sensor JSONL files remain downloads.
 `sessions:[{sessionId,streamStartTime,logUrl}]` links the original backend logs; `previews` groups
-publication attempts under one master. Every item has standalone metadata export; no new aggregate
-ZIP endpoint is provided. The retained `/api/sessions/:id/bundle` ZIP is Bearer-only and remains the
-legacy-segment exporter, not a promise to include new preview/master files. The legacy player now
-also has narrowly read-only cookie/Bearer aliases under `/api/library/legacy/sessions` (below).
+publication attempts under one master. Every item has standalone metadata export; no aggregate ZIP endpoint exists.
 
 Library retains access to completed preview journal entries even if Egress is later disabled.
 Session discovery uses the existing one-level log layout, scans at most 4096 entries per directory,
@@ -244,20 +234,3 @@ and unsafe paths. These do not claim the parent's actual short-clip browser acce
 audible playback or public deployment. The frontend checks browser codec support and offers an
 explicit prepare/retry action with bounded status polling; MP4-capable browsers need no copy.
 
-## Retained legacy online playback and offline ZIP
-
-Legacy player JSON/video/bundles are available via **read-only** scoped-cookie or Bearer aliases:
-
-- `GET /api/library/legacy/sessions`: existing list.
-- `GET /api/library/legacy/sessions/:id`: existing detail (GPS/TTS/lifecycle unchanged), plus
-  `videoTimespans:[{startServerTs,endServerTs,durationSec,timingSource,url}]` and `bundleUrl`.
-- `GET/HEAD /api/library/legacy/sessions/:id/files/<opaque-segment-id>`: safe MP4 byte ranges.
-- `GET /api/library/legacy/sessions/:id/bundle`: the existing validated ZIP exporter and cleanup.
-
-Follow returned URLs; do not construct disk paths or `/recordings/...` links. Completed log-owned
-segments prefer safe faststart derivatives and fall back to originals. Missing filename timestamps
-produce null times / `timingSource:'unknown'`, never invented clocks. No cookie-authorized mutations
-or public static recording path are introduced. Old `/api/sessions` Bearer APIs remain unchanged.
-Offline ZIP import stays local in the retained player. Legacy MP4 codec support still depends on the
-browser; the compatibility worker intentionally accepts only Egress journal-owned previews, not
-arbitrary legacy segments or SD masters.

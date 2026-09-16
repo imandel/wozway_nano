@@ -42,8 +42,6 @@ function eventLabel(row) {
         case 'session_end': return `Session ended · ${short(row.reason)}`;
         case 'preview_capture': return `Preview ${short(row.status)}`;
         case 'device_management': return row.data?.type === 'management_result' ? `Phone ${short(row.data.action)} · ${short(row.data.status)} · ${short(row.data.code)}` : 'Phone diagnostics';
-        case 'video_segment': return `Legacy segment ${short(row.event)}`;
-        case 'mediamtx_hook': return `Legacy media ${short(row.event)}`;
         default: return null;
     }
 }

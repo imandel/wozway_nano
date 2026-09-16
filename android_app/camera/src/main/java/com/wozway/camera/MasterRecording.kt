@@ -19,6 +19,8 @@ interface RecordingStore {
     fun all(): List<MasterRecording>
     /** Atomic, durable, throwing on failure. No SDK mutation is allowed before this succeeds. */
     fun save(record: MasterRecording)
+    /** Drops app-private metadata only, after the camera confirmed the media itself is gone. */
+    fun delete(id: String)
 }
 class MasterRecordingController(private val store: RecordingStore, private val expectedSerial: String?) {
     data class State(val health: CameraHealth? = null, val ownedId: String? = null,
@@ -165,6 +167,43 @@ class MasterRecordingController(private val store: RecordingStore, private val e
         }
     }
 
+    /**
+     * Deletes the named finalized masters and their proxy files from the card. Ownership rules are
+     * unchanged: a live lease, an unverified identity or any non-idle capture refuses the whole
+     * request, and journal entries are dropped only after the camera stops listing the media.
+     */
+    suspend fun deleteRecordings(camera: CameraControls, ids: List<String>): Int {
+        check(lease == null) { "End the session before deleting recordings" }
+        require(ids.isNotEmpty() && ids.size <= 128) { "Select between 1 and 128 recordings to delete" }
+        val targets = ids.distinct().map(::finalized)
+        val before = camera.health()
+        idle(before); publish(before)
+        val inventory = camera.files()
+        val paths = targets.flatMap { it.files }.toSet()
+        check(paths.isNotEmpty()) { "Recording has no confirmed files; refusing deletion" }
+        val missing = paths - inventory.toSet()
+        check(missing.isEmpty()) { "Camera no longer lists ${missing.size} recorded file(s); nothing deleted" }
+        val doomed = paths + proxyPaths(paths, inventory)
+        check(before.captureGeneration == camera.captureGeneration) { "Capture changed during deletion preparation" }
+        camera.deleteFiles(doomed)
+        for (record in targets) { store.delete(record.id); records.remove(record.id) }
+        publish(camera.health())
+        return doomed.size
+    }
+
+    /** Erases the whole card. Everything on it is lost, including media this app never recorded. */
+    suspend fun formatStorage(camera: CameraControls): Int {
+        check(lease == null) { "End the session before formatting the card" }
+        val before = camera.health()
+        idle(before); publish(before)
+        check(before.captureGeneration == camera.captureGeneration) { "Capture changed during format preparation" }
+        camera.formatStorage()
+        val dropped = records.keys.toList()
+        for (id in dropped) { store.delete(id); records.remove(id) }
+        publish(camera.health())
+        return dropped.size
+    }
+
     fun finalized(id: String): MasterRecording = checkNotNull(records[id]) { "Recording not found" }.also {
         check(it.phase == "finalized" && it.files.isNotEmpty()) { "Only confirmed finalized, app-owned masters can be ingested" }
         check(it.serial == expectedSerial) { "Recording belongs to a different camera" }
@@ -172,5 +211,18 @@ class MasterRecordingController(private val store: RecordingStore, private val e
     companion object {
         fun isMasterFile(path: String) = !path.substringAfterLast('/').startsWith("LRV", true) &&
             (path.endsWith(".insv", true) || path.endsWith(".mp4", true))
+
+        private val NAME = Regex("^(?:VID|LRV)_(\\d{8}_\\d{6})_\\d{2}_(\\d{3,6})\\.[A-Za-z0-9]{2,5}$")
+        private fun clip(path: String): String? = NAME.find(path.substringAfterLast('/'))
+            ?.let { "${path.substringBeforeLast('/')}|${it.groupValues[1]}|${it.groupValues[2]}" }
+
+        /**
+         * Low-resolution proxies the camera writes beside a master, matched by directory, capture
+         * timestamp and sequence. Unrecognized names match nothing, so no unrelated file is deleted.
+         */
+        fun proxyPaths(masters: Set<String>, inventory: List<String>): Set<String> {
+            val clips = masters.mapNotNull(::clip).toSet()
+            return inventory.filter { !isMasterFile(it) && clip(it) in clips }.toSet()
+        }
     }
 }

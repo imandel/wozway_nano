@@ -9,20 +9,12 @@ export default defineConfig({
   // Root directory for source files
   root: 'frontend',
   envDir: resolve(__dirname),
-  // Public directory for static assets (publisher.js, reader.js)
-  publicDir: resolve(__dirname, 'public'),
-  
   // Build output directory
   build: {
     outDir: resolve(__dirname, 'dist'),
     emptyOutDir: true,
     rollupOptions: {
-      input: {
-        main: resolve(__dirname, 'frontend/index.html'),
-        playback: resolve(__dirname, 'frontend/playback.html'),
-        publisher: resolve(__dirname, 'frontend/local-publisher.html'),
-        test: resolve(__dirname, 'frontend/test.html'),
-      }
+      input: { main: resolve(__dirname, 'frontend/index.html') }
     }
   },
   
@@ -30,13 +22,7 @@ export default defineConfig({
   server: {
     port: 5173,
     open: false,
-    proxy: {
-      '/api': 'http://localhost:3002',
-      '/playback/': {
-        target: 'http://localhost:9996',
-        rewrite: (path: string) => path.replace(/^\/playback/, ''),
-      },
-    },
+    proxy: { '/api': 'http://localhost:3002' },
   },
   
   // Environment variable prefix

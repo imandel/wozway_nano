@@ -7,24 +7,73 @@ export function cameraFlags(status, device, receivedAt, now = Date.now()) {
         stop: fresh && status.health.capture === 'RECORDING' && !!status.ownedId && !busy,
         mediaIdle: ['idle', 'error'].includes(device.stream) };
 }
-export function createCameraPanel(root, device) {
+export function sessionHint(device, flags, status) {
+    if (!device.connected) return 'Phone offline';
+    if (!device.stateKnown) return 'State pending';
+    if (device.session === 'unknown') return 'Legacy app · SD session unavailable';
+    if (device.session === 'ending') return 'SD finalization';
+    if (device.session === 'starting') return 'Starting SD → live';
+    if (status?.ownedId) return flags.fresh ? 'Owned' : 'SD unverified';
+    if (flags.fresh && status.health.capture === 'RECORDING') return 'External recording · read-only';
+    if (['disconnected', 'shutdown'].includes(device.camera)) return `Camera ${device.camera}`;
+    if (device.camera !== 'connected') return `Camera ${device.camera}`;
+    return flags.idle ? 'Ready' : 'Health pending';
+}
+// Storage mutations need a connected phone, a released session and a camera this rig actually owns.
+export function storageActions(status, device, flags) {
+    const total = status?.recordTotal ?? 0, pending = status?.pendingSync ?? 0;
+    const settled = device.connected && flags.idle && !status?.ownedId && flags.mediaIdle && device.session === 'idle';
+    return { total, pending, archived: Math.max(0, total - pending),
+        summary: status ? `${total} on card · ${Math.max(0, total - pending)} archived · ${pending} unarchived` : '—',
+        canSync: settled && pending > 0, canDelete: settled && total - pending > 0, canFormat: settled,
+        serial: flags.fresh ? status.health.serial : null };
+}
+export function createCameraPanel(root, device, controlHint = () => null, send = null) {
     const el = id => root.querySelector(`#${id}`);
+    const announce = (id, text) => { const node = el(id); if (node.textContent !== text) node.textContent = text; };
     let status = null, receivedAt = 0;
     function render() {
         const d = device(), f = cameraFlags(status, d, receivedAt), h = f.fresh ? status.health : null;
-        el('sd-state').textContent = h ? `${h.capture.toLowerCase()}${h.capture === 'RECORDING' ? (status.ownedId ? ' · owned' : ' · unowned') : ''}` : 'unknown / stale';
+        el('sd-state').textContent = h ? h.capture === 'RECORDING' ? (status.ownedId ? 'SD recording' : 'SD recording · external') : h.capture === 'IDLE' ? 'SD idle' : `SD ${h.capture.toLowerCase()}` : 'SD unknown';
+        const hint = el('session-hint');
+        if (hint) hint.textContent = controlHint() || sessionHint(d, f, status);
         el('sd-state').dataset.recording = String(h?.capture === 'RECORDING');
+        if (el('sd-free')) el('sd-free').textContent = h?.freeBytes == null ? '—' : `${(h.freeBytes / 1024 ** 3).toFixed(1)} GiB free`;
+        if (el('sd-profile')) el('sd-profile').textContent = h?.profile?.toUpperCase() || '—';
         el('camera-health').textContent = h ? `SD ${h.freeBytes == null ? 'unknown' : `${(h.freeBytes / 1024 ** 3).toFixed(2)} GiB free`}\nBattery ${h.batteryPercent == null ? 'unknown' : `${h.batteryPercent}%`}${h.charging ? ' + charging' : ''}\nCurrent SD profile: ${h.profile ?? 'unknown'}` : 'Camera health unknown.';
-        el('camera-operation').textContent = d.connected && d.session === 'unknown' ? 'Update Android before starting an SD-backed session.' : status?.operation ? `${status.operation.replaceAll('_', ' ')}…` : '';
-        el('camera-ops-error').textContent = d.error || status?.error || '';
+        announce('camera-operation', d.connected && d.session === 'unknown' ? 'Update Android before starting an SD-backed session.' : status?.operation ? `${status.operation.replaceAll('_', ' ')}…` : '');
+        announce('camera-ops-error', d.error || status?.error || '');
         const starting = ['starting','ending'].includes(d.session);
         el('btn-start-stream').disabled = !d.connected || d.session === 'unknown' || d.camera !== 'connected' || !f.mediaIdle || starting || status?.operation === 'sync_recordings';
         el('btn-start-stream').textContent = status?.ownedId ? 'Resume live' : 'Start session';
-        el('btn-stop-stream').textContent = d.session === 'unknown' ? 'Stop live (legacy app)' : 'End session';
+        el('btn-stop-stream').textContent = d.connected && d.session === 'unknown' ? 'Stop live (legacy app)' : 'End session';
         el('btn-stop-stream').disabled = !d.connected || d.session === 'ending' ||
             !(status?.ownedId || ['starting','active','error'].includes(d.session) || ['live','starting','stopping'].includes(d.stream));
         const battery = root.querySelector('#summary-camera-battery .battery-value');
         if (battery) battery.textContent = h?.batteryPercent == null ? '--' : `${h.batteryPercent}%`;
+        const storage = storageActions(status, d, f);
+        if (el('sd-records')) {
+            el('sd-records').textContent = storage.summary;
+            el('btn-sync-recordings').disabled = !storage.canSync;
+            el('btn-delete-archived').disabled = !storage.canDelete;
+            el('btn-delete-archived').textContent = storage.archived ? `Delete ${storage.archived} archived` : 'Delete archived';
+            el('btn-format-storage').disabled = !storage.canFormat;
+        }
+    }
+    if (send && el('btn-sync-recordings')) {
+        el('btn-sync-recordings').onclick = () => send('sync_recordings');
+        el('btn-delete-archived').onclick = () => {
+            const { archived } = storageActions(status, device(), cameraFlags(status, device(), receivedAt));
+            if (confirm(`Delete ${archived} archived recording(s) from the card? Verified copies in this archive are kept.`)) send('delete_archived_recordings');
+        };
+        el('btn-format-storage').onclick = () => {
+            const confirmSerial = el('format-confirm').value.trim();
+            if (!confirmSerial) { el('camera-ops-error').textContent = 'Type the camera serial to format.'; return; }
+            if (confirm('Erase the entire card, including anything not archived? This cannot be undone.')) {
+                send('format_storage', { confirm: confirmSerial });
+                el('format-confirm').value = '';
+            }
+        };
     }
     const timer = setInterval(render, 1000);
     return { render, dispose() { clearInterval(timer); }, receive(value, age = 0) { status = value; receivedAt = Date.now() - Math.max(0, age ?? 0); render(); } };

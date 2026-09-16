@@ -34,6 +34,27 @@ class CameraConnectionOwnerTest {
         override suspend fun release() { releases++; releaseAction() }
     }
 
+    /** A wake leaves the camera hunting for Wi-Fi; connecting turns that radio off, best effort. */
+    @Test fun connectionTurnsTheCamerasWifiOffWithoutMakingItAConnectionRequirement() = runTest {
+        var disabled = 0
+        val controls = object : CameraControls by FakeControls() { override suspend fun disableCameraWifi() { disabled++ } }
+        val refusing = object : CameraControls by FakeControls() { override suspend fun disableCameraWifi() = error("camera refused") }
+        for (c in listOf(controls, refusing)) {
+            val owner = CameraConnectionOwner(backgroundScope, {
+                object : CameraSession {
+                    override fun onDisconnected(listener: ((Throwable?) -> Unit)?) {}
+                    override suspend fun connect() = CameraInfo("test-camera")
+                    override suspend fun release() {}
+                    override val controls: CameraControls get() = c
+                }
+            }, "test-camera")
+            assertTrue(owner.start()); runCurrent()
+            assertEquals(CameraConnectionOwner.Phase.CONNECTED, owner.state.value.phase)
+            owner.stop(); runCurrent()
+        }
+        assertEquals(1, disabled)
+    }
+
     @Test fun connectStopAndReopen() = runTest {
         val sessions = mutableListOf<Fake>()
         val owner = CameraConnectionOwner(backgroundScope, { Fake().also(sessions::add) }, "test-camera")

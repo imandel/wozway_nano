@@ -14,9 +14,10 @@ class SessionWorkflowTest {
         var prepare: suspend () -> Unit = { if (!sd) { starts++; sd = true }; events += "sd-confirmed" }
         var publish = true
         var cleanup: suspend () -> Unit = { media = false; events += "media-released" }
+        var failed = false   // publication released after a failure, ready for a bounded retry
         fun workflow(scope: CoroutineScope) = SessionWorkflow(scope, { preflight(); events += "preflight" }, { prepare() },
-            { check(sd); events += "publish"; media = publish; publish }, { events += "stop-media" },
-            { cleanup() }, { check(!media); events += "finalize-sd"; sd = false }, { media })
+            { check(sd); events += "publish"; media = publish; failed = !publish; publish }, { events += "stop-media" },
+            { cleanup() }, { check(!media); events += "finalize-sd"; sd = false }, { media }, { failed })
     }
     @Test fun sdStartsBeforeMediaAndExplicitEndFinalizesAfterMediaRelease() = runTest {
         val r = Rig(); val s = r.workflow(backgroundScope)
@@ -69,5 +70,56 @@ class SessionWorkflowTest {
     @Test fun emergencyCancellationDoesNotFinalizeCapture() = runTest {
         val r = Rig(); val s = r.workflow(backgroundScope); s.start(); runCurrent(); s.cancelAndJoin()
         assertTrue(r.sd); assertFalse(r.events.contains("finalize-sd"))
+    }
+
+    /** A Wi-Fi/cellular handover drops publication; the rig retries its own, never the master. */
+    @Test fun handoverFailureIsRepublishedWithinTheSameOwnedSession() = runTest {
+        val r = Rig(); val s = r.workflow(backgroundScope)
+        s.start(); runCurrent()
+        assertEquals("active", s.state.value.phase); assertEquals(1, r.starts)
+        r.media = false; r.failed = true                       // the SDK dropped the publication
+        advanceTimeBy(7_000); runCurrent()
+        assertTrue(r.media); assertEquals(1, r.starts)          // republished, SD never restarted
+        assertEquals("active", s.state.value.phase)
+        assertTrue(r.sd); assertFalse(r.events.contains("finalize-sd"))
+        s.end(); runCurrent(); assertEquals("idle", s.state.value.phase)
+    }
+    @Test fun republishingIsBoundedAndEndAlwaysWins() = runTest {
+        val r = Rig(); val s = r.workflow(backgroundScope)
+        s.start(); runCurrent()
+        r.publish = false; r.media = false; r.failed = true
+        advanceTimeBy(120_000); runCurrent()
+        val attempts = r.events.count { it == "publish" }
+        assertTrue("bounded retries, got $attempts", attempts in 2..4)
+        assertEquals("active", s.state.value.phase)
+        assertNotNull(s.state.value.error)
+        assertTrue(r.sd)                                        // the master is still owned and untouched
+        s.end(); runCurrent()
+        assertEquals("idle", s.state.value.phase); assertFalse(r.sd)
+    }
+    /** End must win the race: no publication may be created after the master is being finalized. */
+    @Test fun aRetryCannotStartPublishingOnceEndingHasBegun() = runTest {
+        val r = Rig(); val s = r.workflow(backgroundScope)
+        s.start(); runCurrent()
+        r.media = false; r.failed = true
+        // End takes the workflow lock first; the pending retry must observe it and give up.
+        s.end()
+        advanceTimeBy(60_000); runCurrent()
+        assertEquals(1, r.events.count { it == "publish" })
+        assertFalse(r.media)
+        assertEquals("idle", s.state.value.phase)
+        assertFalse(r.sd)
+        assertEquals(listOf("stop-media", "media-released", "finalize-sd"), r.events.takeLast(3))
+    }
+    @Test fun endDuringRepublishStopsRetryingImmediately() = runTest {
+        val r = Rig(); val s = r.workflow(backgroundScope)
+        s.start(); runCurrent()
+        r.publish = false; r.media = false; r.failed = true
+        advanceTimeBy(3_000)
+        s.end(); runCurrent()
+        val after = r.events.count { it == "publish" }
+        advanceTimeBy(120_000); runCurrent()
+        assertEquals(after, r.events.count { it == "publish" })
+        assertEquals("idle", s.state.value.phase)
     }
 }

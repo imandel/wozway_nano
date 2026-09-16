@@ -180,3 +180,14 @@ test('session controls handle SD-only recovery, startup cancellation and legacy 
         d.connected = false; d.session = 'active'; panel.render(); expect(start().disabled).toBe(true); expect(end().disabled).toBe(true);
     } finally { panel.dispose(); }
 });
+
+test('card maintenance commands validate confirmation and stay out of other actions', () => {
+    expect(validateCommand({ type: 'command', action: 'delete_archived_recordings' })).toBe(true);
+    expect(validateCommand({ type: 'command', action: 'format_storage', confirm: 'TESTCAM0000001' })).toBe(true);
+    for (const bad of [{}, { confirm: '' }, { confirm: 'short' }, { confirm: 'has space' }, { confirm: 'bad/slash' }, { confirm: 123 }])
+        expect(validateCommand({ type: 'command', action: 'format_storage', ...bad })).toBe(false);
+    // A confirmation token must never ride along with an unrelated action.
+    expect(validateCommand({ type: 'command', action: 'delete_archived_recordings', confirm: 'TESTCAM0000001' })).toBe(false);
+    expect(validateCommand({ type: 'command', action: 'stop_stream', confirm: 'TESTCAM0000001' })).toBe(false);
+    expect(validateCommand({ type: 'command', action: 'format_storage', confirm: 'TESTCAM0000001', recordingId: 'x' })).toBe(false);
+});

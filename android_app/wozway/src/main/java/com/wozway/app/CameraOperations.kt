@@ -120,6 +120,26 @@ class CameraOperations(private val context: Context, private val scope: Coroutin
                         .put("paths", JSONArray(paths.drop(command.offset).take(50)))
                     publish()
                 }
+                Command.DeleteArchivedRecordings -> {
+                    idleMedia()
+                    b.refresh(camera)
+                    check(b.state.value.ownedId == null) { "End the session before deleting recordings" }
+                    val base = Prefs.httpBase(context) ?: error("Archive server not configured")
+                    val archived = b.state.value.recordings.filter {
+                        it.phase == "finalized" && it.serial == Prefs.expectedCameraSerial(context) &&
+                            Prefs.masterSynced(context, base, it.id)
+                    }
+                    check(archived.isNotEmpty()) { "No verified archived recordings to delete; sync them first" }
+                    b.deleteRecordings(camera, archived.map { it.id })
+                }
+                is Command.FormatStorage -> {
+                    idleMedia()
+                    b.refresh(camera)
+                    check(b.state.value.ownedId == null) { "End the session before formatting the card" }
+                    val serial = Prefs.expectedCameraSerial(context) ?: error("Configure the camera serial before formatting")
+                    check(command.confirm == serial) { "Type the exact camera serial to confirm formatting" }
+                    b.formatStorage(camera)
+                }
                 Command.SyncRecordings -> {
                     idleMedia()
                     b.refresh(camera)

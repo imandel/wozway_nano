@@ -230,5 +230,9 @@ export function createLibraryPanel(root, getKey) {
         } catch (e) { if (current === epoch && !disposed) status.textContent = e.message || 'Library unavailable.'; }
     }
     root.querySelector('#library-refresh').addEventListener('click', () => void refresh(), { signal: events.signal });
-    return { reset, dispose() { disposed = true; reset(); events.abort(); } };
+    return { reset, pause() {
+        // Closing the drawer stops local playback/polling, not other tabs' read sessions.
+        ++epoch; request?.abort(); compatibilityPanel?.dispose(); compatibilityPanel = null;
+        cleanupPlayer(); detail.replaceChildren(); status.textContent = 'Select a recording to open playback.';
+    }, dispose() { disposed = true; reset(); events.abort(); } };
 }

@@ -12,7 +12,7 @@ rig.{$WOZ_DOMAIN} {
 	handle @backend {
 		reverse_proxy 127.0.0.1:3003
 	}
-	@private path /recordings /recordings/* /playback /playback/* /hooks/* /live/* /*/whep /*/whip
+	@private path /recordings /recordings/* /hooks/* /live/* /*/whep /*/whip
 	handle @private {
 		respond "Not Found" 404
 	}
@@ -21,7 +21,7 @@ rig.{$WOZ_DOMAIN} {
 		try_files {path} /index.html
 		file_server
 	}
-	# No access logging: browser WS upgrade still uses the legacy key query. If enabling
+	# No access logging: the browser WS upgrade carries the rig key in its query. If enabling
 	# logs later, strip all query strings and Authorization/Cookie fields first.
 }
 media.{$WOZ_DOMAIN} {

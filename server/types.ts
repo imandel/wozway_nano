@@ -43,9 +43,7 @@ export type LogEntryType =
   | 'sensor'
   | 'stream_lifecycle'
   | 'speech_event'
-  | 'video_segment'
   | 'device_event'
-  | 'mediamtx_hook'
   | 'preview_capture'
   | 'device_management';
 
@@ -92,26 +90,10 @@ export interface SpeechEventEntry extends LogEntryBase, DeviceOriginFields {
   text: string;
 }
 
-export interface VideoSegmentEntry extends LogEntryBase {
-  type: 'video_segment';
-  event: 'create' | 'complete';
-  segment_path: string;
-  mtx_path: string;
-  duration?: string;          // Only on 'complete', from $MTX_SEGMENT_DURATION
-}
-
 export interface DeviceEventEntry extends LogEntryBase {
   type: 'device_event';
   event: 'connected' | 'disconnected';
   connection_id?: number;
-}
-
-export interface MediaMTXHookEntry extends LogEntryBase {
-  type: 'mediamtx_hook';
-  event: 'stream_ready' | 'stream_not_ready';
-  mtx_path: string;
-  source_type?: string;
-  source_id?: string;
 }
 
 export interface SessionEndEntry extends LogEntryBase {
@@ -126,12 +108,7 @@ export type LogEntry =
   | SensorLogEntry
   | StreamLifecycleEntry
   | SpeechEventEntry
-  | VideoSegmentEntry
-  | DeviceEventEntry
-  | MediaMTXHookEntry;
-
-// Keep the old type as an alias for backward compat in case anything references it
-export type LoggedSensorData = SensorLogEntry;
+  | DeviceEventEntry;
 
 // =============================================================================
 // CONNECTION TYPES
@@ -203,6 +180,8 @@ export type CommandAction =
   | 'list_recordings'
   | 'set_recording_profile'
   | 'sync_recordings'
+  | 'delete_archived_recordings'
+  | 'format_storage'
   | 'cancel_ingest'
   | 'reboot_phone'
   | 'collect_diagnostics'
@@ -218,24 +197,8 @@ export interface Command {
   offset?: number;
   percent?: number;
   releaseId?: string;
-}
-
-// =============================================================================
-// MEDIAMTX HOOK PAYLOADS (from curl in mediamtx.yml)
-// =============================================================================
-
-export interface SegmentHookPayload {
-  event: 'create' | 'complete';
-  path: string;                   // $MTX_PATH
-  segmentPath: string;            // $MTX_SEGMENT_PATH
-  duration?: string;              // $MTX_SEGMENT_DURATION (only on complete)
-}
-
-export interface StreamHookPayload {
-  event: 'ready' | 'not_ready';
-  path: string;                   // $MTX_PATH
-  sourceType?: string;            // $MTX_SOURCE_TYPE
-  sourceId?: string;              // $MTX_SOURCE_ID
+  /** Camera serial retyped by the operator; only for format_storage. */
+  confirm?: string;
 }
 
 // =============================================================================

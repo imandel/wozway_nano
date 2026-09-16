@@ -90,6 +90,8 @@ class LiveKitPublisher(private val context: Context, private val scope: Coroutin
                         builder.setAudioRecordStateCallback(object : JavaAudioDeviceModule.AudioRecordStateCallback {
                             override fun onWebRtcAudioRecordStart() { update { copy(audioCapturing = true) } }
                             override fun onWebRtcAudioRecordStop() {
+                                // Do not let the SDK rebuild the audio device under a live publication:
+                                // that path crashed natively. Fail here; SessionWorkflow republishes.
                                 update { copy(audioCapturing = false) }
                                 if (state.value.phase in listOf(PublishPhase.PUBLISHING, PublishPhase.RECONNECTING)) fail("Microphone capture stopped")
                             }
@@ -196,5 +198,7 @@ class LiveKitPublisher(private val context: Context, private val scope: Coroutin
 
     private fun update(change: PublishState.() -> PublishState) { mutableState.update { it.change() } }
 
-    companion object { private const val TAG = "LiveKitPublisher" }
+    companion object {
+        private const val TAG = "LiveKitPublisher"
+    }
 }

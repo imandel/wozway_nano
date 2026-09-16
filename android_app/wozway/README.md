@@ -43,7 +43,16 @@ that dialog produced a truthful `FAILED: Timed out waiting for 45000 ms`, not a 
 - Later, bring phone and camera to **unmetered Wi-Fi**, keep USB connected and tap **Sync recordings**
   in Android. All finalized, not-yet-acknowledged masters for this camera are copied sequentially.
   Pause/network loss retains archive progress; tap Sync again to resume. Receipts are archive-address-
-  specific. No automatic uploads, cellular fallback, VPN bypass or SD deletion.
+  specific. No automatic uploads, cellular fallback or VPN bypass.
+- Card maintenance is explicit and remote: `delete_archived_recordings` removes only masters this
+  rig archived and verified (with their LRV proxies), and `format_storage` erases the card but
+  requires the exact camera serial as confirmation. Both refuse unless the camera is connected,
+  identity-verified and strictly idle with no owned capture, and the media session is released.
+  The camera confirms the files are gone before any journal entry is dropped.
+- Connecting turns the camera's own Wi-Fi radio off (`closeCameraWiFi`). A Bluetooth wake boots the
+  camera into its normal phone-pairing flow, which raises Wi-Fi and then reports a failed connection
+  on the camera screen; this rig uses USB, so the radio is only heat and battery. Failure to turn it
+  off is logged as best effort and never blocks the connection.
 - Dashboard controls are Start/Resume live, End session and **read-only SD health**, not independent
   SD/quality/ingest controls. The shared dispatcher/API remains available.
 

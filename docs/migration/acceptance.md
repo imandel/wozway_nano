@@ -25,7 +25,7 @@ upload and one wizard; five viewers is a ceiling.
 - Masked Android setup, next-publication audio-route preference, guarded device-owner reboot and
   same-signer increasing-version APK updates, bounded redacted diagnostics and explicit volume.
   Private release signing is opt-in; no production signing key has been supplied.
-- Protected legacy HTTP paths and reviewed opt-in LiveKit/Redis/Egress/TLS/TURN templates.
+- Reviewed opt-in LiveKit/Redis/Egress/TLS/TURN templates.
   **No existing droplet cutover or public production deployment has occurred.**
 
 ## Hardware evidence
@@ -58,7 +58,7 @@ masters remain original downloads for native tooling, not browser-playable video
 - 128 Bun tests across 17 files, typecheck and frontend production build passed. The existing
   large-chunk warning remains; no unsupported browser codec is implied by a successful build.
 - 19 WizBot offline tests passed. Synthetic browser tests separately cover timeline gaps, PTT
-  cancellation, compatibility UI, authenticated legacy routes and offline ZIP import.
+  cancellation and compatibility UI.
 - Build/debug artifacts are not a signed production release or hardware acceptance.
 
 ## Remaining acceptance and external prerequisites
@@ -103,3 +103,70 @@ is not hardware-qualified by JVM tests.
   [opt-in deployment templates](../../server/deploy/livekit/README.md),
   [viewer behavior](../../server/frontend/VIEWER.md) and
   [Android management](../../android_app/wozway/README.md).
+
+## Removed surfaces (2026-09-17)
+
+The MediaMTX pipeline and every legacy playback surface were deleted rather than maintained:
+`playback.html` and its player/sync/import modules, `style.css`, `local-publisher.html`,
+`test.html`, `public/reader.js`, `public/publisher.js`, `mediamtx.yml`, `mediamtx.service`,
+`scripts/process-segment.sh`, `setup.sh`, `bundle.ts`, `legacy-library.ts`, the
+`/hooks/segment`, `/hooks/stream`, `/api/sessions*` and `/api/library/legacy/*` routes, their
+segment/source ownership code in `sessions.ts`, the segment/stream hook validators and log types,
+and the `?mode=legacy` dashboard branch. Session logs, the LiveKit path, masters, previews,
+compatibility copies and the authenticated library are unchanged. Previously exported legacy ZIP
+bundles and old segment recordings on disk are no longer served or converted by this server.
+
+## Remote card maintenance (2026-09-17)
+
+Verified on hardware: `format_storage` with the serial confirmation erased the X5 card, taking free
+space from 19,360,776,192 to 63,830,097,920 bytes and the recording journal from six finalized
+entries to zero. `delete_archived_recordings` (archived-only deletion) is implemented and unit
+tested but has not yet been exercised against real archived media. Connecting now also turns the
+camera's Wi-Fi radio off, which addresses the post-wake "failed to connect" state on the camera
+screen; its effect on the camera's idle power-off behaviour is unmeasured.
+
+## Hardware session results (2026-09-17)
+
+Runs on the rig after the card wipe, with the rebuilt console. Evidence is private; this section
+records what passed, what failed and what is still unmeasured.
+
+**Passed**
+
+- Wi-Fi sessions: live 1280x640 video (926 frames), received audio track, TTS, push-to-talk under
+  keyboard and pointer holds, explicit End finalizing each owned master. LiveKit Egress produced a
+  17,487,591-byte preview (ffprobe 33.32 s, H264 1280x640 + AAC 48 kHz) linked to its session log.
+- Microphone lock: stayed live across button blur and a hidden tab, left incoming phone audio
+  unmuted, and stopped on unlock. Audibility in either direction is still unverified by ear.
+- Archive round trip: five masters synced over unmetered LAN Wi-Fi with the VPN down, 10 files and
+  4.04 GiB verified by recomputing every stored SHA-256, then `delete_archived_recordings` cleared
+  the card (0 files, 0 journal records, 59.45 GiB free) while every Mac copy remained.
+- Remote format: 19,360,776,192 -> 63,830,097,920 bytes free, journal six entries to zero.
+- **Cellular media**: an entire session on LTE with Wi-Fi off, 895 frames at 1280x640, audio track,
+  push-to-talk and TTS, SD owned throughout.
+- **Handover**: Wi-Fi -> cellular -> Wi-Fi inside one session. Frames 65 -> 999 -> 2,177, the same
+  master `cc36dbed` held across both transitions and never restarted. Video stalled up to ~12 s
+  around each switch, then resumed without operator action.
+- Remote guarded shutdown: USB disappeared 4 s after the command, with the camera verified idle.
+
+**Failed or unresolved**
+
+- A native `SIGSEGV` in the WebRTC `AudioRecordJava` thread killed the app 13 s into a session.
+  It appeared after a change that let the SDK rebuild the audio device under a live publication;
+  that change is reverted to fail-fast, and handover recovery now relies on bounded republication.
+  No tombstone was retained, so the native stack is unknown and the root cause is unproven.
+- That crash orphaned an SD master. The restarted app saw `RECORDING` with no lease, marked the
+  journal entry `uncertain` and refused to adopt or stop it, as designed; a human stopped it at the
+  camera after ~25 GiB. Remote recovery from an orphaned capture is deliberately not possible.
+- **Remote wake is unreliable.** After a successful remote shutdown, Bluetooth wake failed
+  repeatedly with `lateinit property mInstaCameraStrategy has not been initialized` and no BLE
+  advertising in logs. The camera battery was also low, so battery and SDK state are confounded.
+  Remote power-off is proven; remote power-on is not.
+- The local LiveKit SFU wedged twice, keeping HTTP 200 while accepting no media. It produced a false
+  "cellular failed" reading and a false "no frames" endurance start. A deployment needs a media-path
+  health check, not a port ping; `restart: unless-stopped` would not have caught this.
+- Endurance (screen-off), long-session and near-full-card transfer are **not run**: the phone was
+  discharging under load even while connected, reaching 16%, and the camera then went flat.
+
+**Power finding**: with the camera drawing power over OTG, the phone discharged during sessions and
+lost its charger mid-testing. A deployed rig needs external power to the phone, not phone-to-camera
+power alone. Battery, not software, ended this session.

@@ -88,9 +88,11 @@ describe("hold-to-talk explicit microphone lifecycle", () => {
   });
   test("lost pointer capture, blur, hide, pagehide and disposal all release", () => {
     const button = Object.assign(new EventTarget, { disabled: !1, focus() {}, setPointerCapture() {} }), scope = new EventTarget, doc = Object.assign(new EventTarget, { hidden: !1 });
-    let releases = 0;
+    let releases = 0, halts = 0;
     const dispose = bindHoldToTalk(button, { press() {}, release() {
       releases++;
+    }, halt() {
+      halts++;
     } }, scope, doc);
     for (const event of ["lostpointercapture", "pointercancel", "pointerup", "blur"])
       button.dispatchEvent(new Event(event));
@@ -99,9 +101,11 @@ describe("hold-to-talk explicit microphone lifecycle", () => {
     doc.hidden = !0;
     doc.dispatchEvent(new Event("visibilitychange"));
     dispose();
-    expect(releases).toBe(8);
+    // Leaving the page and disposal stop capture outright; the rest are ordinary releases.
+    expect(releases).toBe(6);
+    expect(halts).toBe(2);
     scope.dispatchEvent(new Event("blur"));
-    expect(releases).toBe(8);
+    expect(releases).toBe(6);
   });
   test("keyboard repeat does not start multiple transmissions", () => {
     const button = Object.assign(new EventTarget, { disabled: !1 }), scope = new EventTarget, doc = Object.assign(new EventTarget, { hidden: !1 });
@@ -110,7 +114,7 @@ describe("hold-to-talk explicit microphone lifecycle", () => {
       presses++;
     }, release() {
       releases++;
-    } }, scope, doc);
+    }, halt() {} }, scope, doc);
     button.dispatchEvent(Object.assign(new Event("keydown"), { key: " ", repeat: !1 }));
     button.dispatchEvent(Object.assign(new Event("keydown"), { key: " ", repeat: !0 }));
     button.dispatchEvent(Object.assign(new Event("keyup"), { key: " " }));
@@ -119,3 +123,71 @@ describe("hold-to-talk explicit microphone lifecycle", () => {
     dispose();
   });
 });
+
+  test("a locked microphone outlives key release, blur and a hidden tab until it is unlocked", async () => {
+    const f = fixture();
+    f.talk.lock(!0);
+    f.permission.resolve(f.track);
+    await Promise.resolve();
+    f.publishing.resolve();
+    await Promise.resolve();
+    expect(f.talk.locked).toBe(!0);
+    expect(f.published).toHaveLength(1);
+    f.talk.release();
+    expect(f.track.mediaStreamTrack.enabled).toBe(!0);
+    expect(f.stops).toBe(0);
+    f.talk.lock(!1);
+    expect(f.talk.locked).toBe(!1);
+    expect(f.track.mediaStreamTrack.enabled).toBe(!1);
+    expect(f.stops).toBe(1);
+    expect(f.unpublished).toHaveLength(1);
+  });
+  test("binding keeps a locked microphone through blur and hiding, and its button toggles the lock", () => {
+    const button = Object.assign(new EventTarget, { disabled: !1, focus() {}, setPointerCapture() {} });
+    const lockButton = new EventTarget, scope = new EventTarget, doc = Object.assign(new EventTarget, { hidden: !1 });
+    let releases = 0, halts = 0, locked = !1;
+    const talk = { press() {}, release() {
+      releases++;
+    }, halt() {
+      halts++;
+      locked = !1;
+    }, lock(on) {
+      locked = on;
+    }, get locked() {
+      return locked;
+    } };
+    const dispose = bindHoldToTalk(button, talk, scope, doc, lockButton);
+    lockButton.dispatchEvent(new Event("click"));
+    expect(talk.locked).toBe(!0);
+    button.dispatchEvent(new Event("blur"));
+    scope.dispatchEvent(new Event("blur"));
+    doc.hidden = !0;
+    doc.dispatchEvent(new Event("visibilitychange"));
+    expect(talk.locked).toBe(!0);
+    expect(halts).toBe(0);
+    expect(releases).toBe(3);
+    lockButton.dispatchEvent(new Event("click"));
+    expect(talk.locked).toBe(!1);
+    scope.dispatchEvent(new Event("pagehide"));
+    expect(halts).toBe(1);
+    dispose();
+  });
+  test("locking upgrades a hold in flight, and refusal or a closed room never leaves it locked", async () => {
+    const f = fixture();
+    const start = f.talk.press();
+    f.talk.lock(!0);
+    f.permission.resolve(f.track);
+    f.publishing.resolve();
+    await start;
+    f.talk.release();
+    expect(f.published).toHaveLength(1);
+    expect(f.track.mediaStreamTrack.enabled).toBe(!0);
+    f.talk.halt();
+    expect(f.talk.locked).toBe(!1);
+    expect(f.stops).toBe(1);
+    const closed = fixture();
+    closed.disallow();
+    closed.talk.lock(!0);
+    expect(closed.talk.locked).toBe(!1);
+    expect(closed.published).toHaveLength(0);
+  });

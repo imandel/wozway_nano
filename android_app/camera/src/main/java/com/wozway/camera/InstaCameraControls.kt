@@ -90,22 +90,53 @@ internal class InstaCameraControls(private val device: CameraDevice, private val
         val cameraMediaTime = device.system.fetchMediaTime().getOrThrow()
         return ClockAnchor(before, System.currentTimeMillis(), cameraMediaTime)
     }
-    override suspend fun files(): List<String> = withTimeout(20_000) {
+    /** Camera path -> the exact SDK entry it came from; deletion only ever sends SDK entries back. */
+    private suspend fun entries(): Map<String, String> {
         check(!released())
-        val all = mutableSetOf<String>(); var offset = 0; var expectedTotal: Int? = null
+        val all = linkedMapOf<String, String>(); var offset = 0; var expectedTotal: Int? = null
         while (true) {
             val (page, total) = device.file.listMediaFiles(MediaFileType.VIDEO, offset, 200, false).getOrThrow()
             check(total in 0..10_000 && page.size <= 200) { "Camera inventory exceeds bounds; refusing a truncated baseline" }
             check(expectedTotal == null || expectedTotal == total) { "Camera inventory changed during pagination; retry" }
             expectedTotal = total
             check(page.none { it.isBlank() }) { "Invalid camera file entry" }
-            all.addAll(page.map { sourcePath(it) })
+            page.forEach { all[sourcePath(it)] = it }
             offset += page.size
             check(all.size == offset && offset <= total) { "Duplicate/inconsistent camera inventory" }
             if (offset == total) break
             check(page.isNotEmpty()) { "Incomplete camera inventory" }
         }
-        all.sorted()
+        return all
+    }
+    override suspend fun files(): List<String> = withTimeout(20_000) { entries().keys.sorted() }
+    override suspend fun deleteFiles(paths: Set<String>) {
+        check(!released())
+        require(paths.isNotEmpty() && paths.size <= 256) { "Refusing an empty or oversized delete request" }
+        val requested = paths.map(::sourcePath).toSet()
+        withTimeout(120_000) {
+            ShutdownCaptureGuard.requireIdle(raw())
+            val listed = entries()
+            val missing = requested - listed.keys
+            check(missing.isEmpty()) { "Camera no longer lists ${missing.size} requested file(s); nothing deleted" }
+            ShutdownCaptureGuard.requireIdle(raw())
+            // The SDK deletes by its own listed URI, never by a path we assembled.
+            device.file.deleteMediaFiles(*requested.map { listed.getValue(it) }.toTypedArray()).getOrThrow()
+            val remaining = requested intersect entries().keys
+            check(remaining.isEmpty()) { "Camera still lists ${remaining.size} file(s) after deletion" }
+        }
+    }
+    override suspend fun formatStorage() {
+        check(!released())
+        check(!previewOpen()) { "Close preview before formatting the card" }
+        withTimeout(180_000) {
+            ShutdownCaptureGuard.requireIdle(raw())
+            device.system.formatSdCard().getOrThrow()
+            // The card can report briefly stale contents; require an actually empty listing.
+            var remaining = entries().keys
+            repeat(10) { if (remaining.isNotEmpty()) { delay(1_000); remaining = entries().keys } }
+            check(remaining.isEmpty()) { "Camera still lists ${remaining.size} file(s) after formatting" }
+            ShutdownCaptureGuard.requireIdle(raw())
+        }
     }
     override suspend fun profiles(): List<RecordingProfile> {
         ShutdownCaptureGuard.requireIdle(raw())
@@ -159,6 +190,10 @@ internal class InstaCameraControls(private val device: CameraDevice, private val
                 while (true) { if (runCatching { ShutdownCaptureGuard.requireIdle(raw()) }.isSuccess) break; delay(250) }
             }
         } finally { finished = null }
+    }
+    override suspend fun disableCameraWifi() {
+        check(!released())
+        withTimeout(15_000) { device.system.closeCameraWiFi().getOrThrow() }
     }
     override fun fileUrl(path: String): String {
         check(!released())

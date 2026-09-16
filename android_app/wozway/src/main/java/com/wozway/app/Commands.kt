@@ -22,6 +22,10 @@ sealed class Command(val action: String) {
     data class SetRecordingProfile(val profile: RecordingProfile) : Command("set_recording_profile")
     object SyncRecordings : Command("sync_recordings")
     object CancelIngest : Command("cancel_ingest")
+    /** Deletes only masters this rig archived and verified; never unsynced or foreign media. */
+    object DeleteArchivedRecordings : Command("delete_archived_recordings")
+    /** Erases the entire card. [confirm] must be the configured camera serial. */
+    data class FormatStorage(val confirm: String) : Command("format_storage")
     object RebootPhone : Command("reboot_phone")
     object CollectDiagnostics : Command("collect_diagnostics")
     data class UpdateApp(val releaseId: String) : Command("update_app")
@@ -29,7 +33,8 @@ sealed class Command(val action: String) {
 
     companion object {
         /** Parses a dashboard `command` message or a debug broadcast; null for unknown/invalid input. */
-        fun parse(action: String?, text: String? = null, profile: String? = null, offset: Int = 0, releaseId: String? = null, percent: Int? = null): Command? = when (action) {
+        fun parse(action: String?, text: String? = null, profile: String? = null, offset: Int = 0, releaseId: String? = null,
+            percent: Int? = null, confirm: String? = null): Command? = when (action) {
             "reboot_phone" -> RebootPhone
             "collect_diagnostics" -> CollectDiagnostics
             "update_app" -> releaseId?.takeIf(ManagementPolicy::validReleaseId)?.let(::UpdateApp)
@@ -47,6 +52,8 @@ sealed class Command(val action: String) {
             "set_recording_profile" -> RecordingProfile.parse(profile)?.let { SetRecordingProfile(it) }
             "sync_recordings" -> SyncRecordings
             "cancel_ingest" -> CancelIngest
+            "delete_archived_recordings" -> DeleteArchivedRecordings
+            "format_storage" -> confirm?.takeIf { it.matches(Regex("[A-Za-z0-9]{7,64}")) }?.let(::FormatStorage)
             "speak" -> text?.takeIf { it.isNotBlank() && it.length <= 2000 }?.let { Speak(it) }
             else -> null
         }
@@ -56,6 +63,7 @@ sealed class Command(val action: String) {
             val action = json.getString("action")
             val parameter = when (action) {
                 "update_app" -> "releaseId"
+                "format_storage" -> "confirm"
                 "set_volume" -> "percent"
                 "speak" -> "text"
                 "set_recording_profile" -> "profile"
@@ -73,9 +81,10 @@ sealed class Command(val action: String) {
                 "update_app" -> (json.opt("releaseId") as? String)?.takeIf(ManagementPolicy::validReleaseId)?.let(::UpdateApp)
                 "set_volume" -> integer("percent")?.takeIf { it in 0..100 }?.let(::SetVolume)
                 else -> {
-                    if (parameter in listOf("text", "profile") && json.opt(parameter!!) !is String) return null
+                    if (parameter in listOf("text", "profile", "confirm") && json.opt(parameter!!) !is String) return null
                     val offset = if (json.has("offset")) integer("offset") ?: return null else 0
-                    parse(action, json.opt("text") as? String, json.opt("profile") as? String, offset)
+                    parse(action, json.opt("text") as? String, json.opt("profile") as? String, offset,
+                        confirm = json.opt("confirm") as? String)
                 }
             }
         }

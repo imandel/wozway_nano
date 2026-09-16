@@ -4,17 +4,19 @@ import { createLiveViewer } from '../frontend/live-viewer.js';
 const tick=async()=>{for(let i=0;i<20;i++)await Promise.resolve();};
 class Element extends EventTarget {
     textContent='';innerHTML='';dataset={};disabled=false;srcObject=null;videoWidth=0;videoHeight=0;
-    querySelectorAll(){return [];}setAttribute(){}removeAttribute(){}pause(){}load(){}append(){}play(){return Promise.resolve();}
+    querySelectorAll(){return [];}setAttribute(){}removeAttribute(){}pause(){}load(){}append(){}remove(){}play(){return Promise.resolve();}
 }
 let cleanup=()=>{};afterEach(()=>cleanup());
-async function fixture({phone=true,pendingPermission=false}={}) {
+async function fixture({phone=true,pendingPermission=false,blocked=false,pendingUnlock=false}={}) {
     const original={window:globalThis.window,document:globalThis.document,fetch:globalThis.fetch};
-    Object.assign(globalThis,{window:new EventTarget(),document:Object.assign(new EventTarget(),{hidden:false})});
+    Object.assign(globalThis,{window:new EventTarget(),document:Object.assign(new EventTarget(),{hidden:false,createElement:()=>new Element()})});
     const nodes=new Map(),video=new Element(),participant={identity:'phone'};
     const root={querySelector:id=>{if(!nodes.has(id))nodes.set(id,new Element());return nodes.get(id);}};
-    let room,acquires=0,publishes=0,stops=0,resolvePermission;
+    let room,acquires=0,publishes=0,stops=0,resolvePermission,resolveAudio;
     const media=Object.assign(new EventTarget(),{enabled:true}),track={mediaStreamTrack:media,stop(){stops++;}};
     class FakeRoom {
+        canPlaybackAudio=!blocked;
+        startAudio(){if(pendingUnlock)return new Promise(resolve=>{resolveAudio=()=>{this.canPlaybackAudio=true;resolve();};});this.canPlaybackAudio=true;return Promise.resolve();}
         state='connecting';name='live/stream';remoteParticipants=new Map(phone?[['phone',participant]]:[]);listeners=new Map();
         localParticipant={identity:'viewer',publishTrack(){publishes++;return Promise.resolve();},unpublishTrack(){return Promise.resolve();}};
         constructor(){room=this;}
@@ -30,7 +32,12 @@ async function fixture({phone=true,pendingPermission=false}={}) {
     const button=nodes.get('#talk');
     const press=()=>button.dispatchEvent(Object.assign(new Event('keydown'),{key:' ',repeat:false}));
     const release=()=>button.dispatchEvent(Object.assign(new Event('keyup'),{key:' '}));
-    return {viewer,video,nodes,room,button,track,participant,press,release,get acquires(){return acquires;},get publishes(){return publishes;},get stops(){return stops;},resolvePermission(){resolvePermission(track);}};
+    function subscribeAudio() {
+        let audio;const remote={kind:'audio',attach(node){audio=node;},detach(){},getRTCStatsReport:async()=>new Map()};
+        room.emit(RoomEvent.TrackSubscribed,remote,null,participant);
+        return {track:remote,get audio(){return audio;}};
+    }
+    return {viewer,video,nodes,get room(){return room;},button,track,participant,press,release,subscribeAudio,resolveAudio:()=>resolveAudio(),get acquires(){return acquires;},get publishes(){return publishes;},get stops(){return stops;},resolvePermission(){resolvePermission(track);}};
 }
 test('empty media room cannot start microphone; phone arrival enables and departure disables future holds',async()=>{
     const f=await fixture({phone:false});expect(f.button.disabled).toBe(true);f.press();await tick();expect(f.acquires).toBe(0);
@@ -63,4 +70,76 @@ test('track change refreshes gate from authoritative participant map; visibility
     f.room.remoteParticipants.set('phone',f.participant);f.room.emit(RoomEvent.ParticipantConnected,f.participant);expect(f.button.disabled).toBe(false);
     document.hidden=true;document.dispatchEvent(new Event('visibilitychange'));expect(f.button.disabled).toBe(true);
     document.hidden=false;document.dispatchEvent(new Event('visibilitychange'));expect(f.button.disabled).toBe(false);
+});
+test('user mute survives PTT release, reconnect and newly subscribed phone audio',async()=>{
+    const f=await fixture(),first=f.subscribeAudio(),sound=f.nodes.get('#listen');
+    expect(sound.textContent).toBe('Mute');expect(first.audio.muted).toBe(false);
+    sound.dispatchEvent(new Event('click'));expect(first.audio.muted).toBe(true);expect(sound.textContent).toBe('Unmute');
+    f.press();await tick();f.release();expect(first.audio.muted).toBe(true);
+    f.room.emit(RoomEvent.Reconnecting);f.room.emit(RoomEvent.Reconnected);
+    const next=f.subscribeAudio();expect(next.audio.muted).toBe(true);
+    sound.dispatchEvent(new Event('click'));await tick();expect(sound.textContent).toBe('Mute');expect(first.audio.muted).toBe(false);expect(next.audio.muted).toBe(false);
+});
+test('PTT temporary ducking does not discard a mute selected while held',async()=>{
+    const f=await fixture(),remote=f.subscribeAudio(),sound=f.nodes.get('#listen');
+    f.press();await tick();expect(remote.audio.muted).toBe(true);f.release();expect(remote.audio.muted).toBe(false);
+    f.press();await tick();sound.dispatchEvent(new Event('click'));f.release();expect(remote.audio.muted).toBe(true);expect(sound.textContent).toBe('Unmute');
+});
+test('autoplay unlock only appears when blocked and stale completion cannot change a replacement room',async()=>{
+    const f=await fixture({blocked:true,pendingUnlock:true}),sound=f.nodes.get('#listen');
+    expect(sound.textContent).toBe('Enable sound');sound.dispatchEvent(new Event('click'));expect(sound.disabled).toBe(true);
+    await f.viewer.setKey('replacement');expect(sound.textContent).toBe('Enable sound');expect(sound.disabled).toBe(false);
+    f.resolveAudio();await tick();expect(sound.textContent).toBe('Enable sound');
+    f.room.canPlaybackAudio=true;f.room.emit(RoomEvent.AudioPlaybackStatusChanged);expect(sound.textContent).toBe('Mute');
+});
+test('video autoplay refusal stays unlockable even when SDK audio is already allowed',async()=>{
+    const f=await fixture(),sound=f.nodes.get('#listen');f.video.play=()=>Promise.reject(new Error('NotAllowed'));
+    const videoTrack={kind:'video',attach(video){video.srcObject={};},detach(){}};
+    f.room.emit(RoomEvent.TrackSubscribed,videoTrack,null,f.participant);await tick();
+    f.room.emit(RoomEvent.AudioPlaybackStatusChanged);expect(sound.textContent).toBe('Enable sound');
+    f.video.play=()=>Promise.resolve();sound.dispatchEvent(new Event('click'));await tick();expect(sound.textContent).toBe('Mute');
+});
+test('single viewer toggle leaves without issuing any camera command and keeps mute preference on rejoin',async()=>{
+    const f=await fixture(),toggle=f.nodes.get('#viewer-toggle'),sound=f.nodes.get('#listen');
+    sound.dispatchEvent(new Event('click'));expect(toggle.textContent).toBe('Leave view');
+    toggle.dispatchEvent(new Event('click'));await tick();expect(toggle.textContent).toBe('Join view');expect(f.button.disabled).toBe(true);
+    toggle.dispatchEvent(new Event('click'));await tick();expect(toggle.textContent).toBe('Leave view');expect(f.subscribeAudio().audio.muted).toBe(true);
+});
+test('a locked microphone keeps the phone audible, unlike a momentary hold',async()=>{
+    const f=await fixture(),remote=f.subscribeAudio(),lock=f.nodes.get('#talk-lock');
+    f.press();await tick();expect(remote.audio.muted).toBe(true);   // hold still ducks to avoid feedback
+    f.release();expect(remote.audio.muted).toBe(false);
+    lock.dispatchEvent(new Event('click'));await tick();
+    expect(f.button.dataset.locked).toBe('true');expect(f.button.textContent).toBe('Mic on');
+    expect(lock.textContent).toBe('Unlock mic');expect(remote.audio.muted).toBe(false);
+    expect(f.subscribeAudio().audio.muted).toBe(false);
+    lock.dispatchEvent(new Event('click'));expect(f.button.dataset.locked).toBe('false');expect(f.stops).toBeGreaterThan(0);
+});
+test('phone departure, reconnect and leaving the viewer all end a locked microphone',async()=>{
+    for (const stop of [
+        f=>f.room.emit(RoomEvent.ParticipantDisconnected,f.participant),
+        f=>f.room.emit(RoomEvent.Reconnecting),
+        f=>f.video.dispatchEvent(new Event('error')),
+        f=>f.nodes.get('#viewer-toggle').dispatchEvent(new Event('click')),
+    ]) {
+        const f=await fixture();
+        f.nodes.get('#talk-lock').dispatchEvent(new Event('click'));await tick();
+        expect(f.track.mediaStreamTrack.enabled).toBe(true);
+        stop(f);await tick();
+        expect(f.track.mediaStreamTrack.enabled).toBe(false);
+        expect(f.button.dataset.locked).toBe('false');
+        cleanup();
+    }
+});
+test('a hidden tab keeps a locked conversation but still blocks new holds',async()=>{
+    const f=await fixture();
+    f.nodes.get('#talk-lock').dispatchEvent(new Event('click'));await tick();
+    document.hidden=true;document.dispatchEvent(new Event('visibilitychange'));
+    expect(f.track.mediaStreamTrack.enabled).toBe(true);expect(f.button.dataset.locked).toBe('true');
+    document.hidden=false;document.dispatchEvent(new Event('visibilitychange'));
+    expect(f.track.mediaStreamTrack.enabled).toBe(true);
+    f.nodes.get('#talk-lock').dispatchEvent(new Event('click'));
+    document.hidden=true;document.dispatchEvent(new Event('visibilitychange'));
+    expect(f.button.disabled).toBe(true);f.press();await tick();expect(f.acquires).toBe(1);
+    document.hidden=false;
 });

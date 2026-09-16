@@ -26,6 +26,19 @@ interface CameraControls {
     /** Return only after SDK working acknowledgement and fresh native state agree. */
     suspend fun startRecording(): CameraHealth
     suspend fun stopRecording(generation: Long)
+    /**
+     * Deletes exactly the SDK-listed files whose camera paths match, after proving strict idle.
+     * Never accepts wildcards, directories or caller-supplied URLs, and verifies they are gone.
+     */
+    suspend fun deleteFiles(paths: Set<String>)
+    /** Erases the whole card, including files this app never created. Requires strict idle. */
+    suspend fun formatStorage()
+    /**
+     * Turns the camera's own Wi-Fi radio off. A Bluetooth wake boots the camera into its normal
+     * phone-pairing flow, which brings Wi-Fi up and then reports a failed connection; this rig
+     * talks over USB, so the radio is only heat, battery and an alarming camera screen.
+     */
+    suspend fun disableCameraWifi()
     /** Local USB proxy URL for an SDK-listed path; never a network-supplied URL. */
     fun fileUrl(path: String): String
 }

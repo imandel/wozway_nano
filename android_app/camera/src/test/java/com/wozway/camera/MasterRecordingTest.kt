@@ -15,6 +15,7 @@ internal class MemoryRecords : RecordingStore {
         check(record.phase != failPhase) { "Disk failure" }
         records[record.id] = record
     }
+    override fun delete(id: String) { events += "delete"; records.remove(id) }
 }
 internal class FakeControls : CameraControls {
     override val captureGeneration: Long get() = h.captureGeneration
@@ -40,6 +41,15 @@ internal class FakeControls : CameraControls {
         h = h.copy(capture = CaptureState.IDLE, captureGeneration = h.captureGeneration + 1)
         paths += listOf("/DCIM/new_00.insv", "/DCIM/new_10.insv", "/DCIM/LRV_new.mp4")
     }
+    var deleted = mutableListOf<Set<String>>(); var formats = 0
+    var deleteAction: suspend () -> Unit = {}
+    override suspend fun deleteFiles(paths: Set<String>) {
+        deleteAction(); deleted += paths; paths_(paths)
+    }
+    private fun paths_(removed: Set<String>) { paths = paths.filterNot(removed::contains) }
+    override suspend fun formatStorage() { formats++; paths = emptyList() }
+    var wifiDisabled = 0
+    override suspend fun disableCameraWifi() { wifiDisabled++ }
     override fun fileUrl(path: String) = "http://127.0.0.1:9099$path"
 }
 @OptIn(ExperimentalCoroutinesApi::class)

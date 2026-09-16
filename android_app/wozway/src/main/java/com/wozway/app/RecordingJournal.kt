@@ -20,6 +20,11 @@ class RecordingJournal(private val directory: File) : RecordingStore {
             RecordingJson.decode(it.readBytes().toString(Charsets.UTF_8))
         } }
     }
+    override fun delete(id: String) {
+        require(id.matches(Regex("[a-f0-9-]{36}")))
+        AtomicFile(File(directory, "$id.json")).delete()
+        check(!File(directory, "$id.json").exists()) { "Recording metadata could not be removed" }
+    }
     override fun save(record: MasterRecording) {
         require(record.id.matches(Regex("[a-f0-9-]{36}")))
         val file = AtomicFile(File(directory, "${record.id}.json"))

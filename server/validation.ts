@@ -1,5 +1,5 @@
 import { resolve, relative, isAbsolute } from 'node:path';
-import type { Command, DeviceState, SensorData, SpeechEvent, SegmentHookPayload, StreamHookPayload } from './types';
+import type { Command, DeviceState, SensorData, SpeechEvent } from './types';
 const object = (v: any): v is Record<string, any> => v !== null && typeof v === 'object' && !Array.isArray(v);
 const finite = (v: any): v is number => typeof v === 'number' && Number.isFinite(v);
 const text = (v: any, max = 1024): v is string => typeof v === 'string' && v.length > 0 && v.length <= max && !/[\u0000-\u001f]/.test(v);
@@ -8,7 +8,10 @@ const battery = (v: any) => v == null || (finite(v) && v >= 0 && v <= 100);
 export function validateCommand(v: any): v is Command {
     if (!object(v) || v.type !== 'command' || !['connect_camera','disconnect_camera','start_stream','stop_stream','stop_service','shutdown_camera','speak',
         'refresh_camera','read_camera_clock','list_camera_files','list_recordings','set_recording_profile','sync_recordings','cancel_ingest',
+        'delete_archived_recordings','format_storage',
         'reboot_phone','collect_diagnostics','update_app','set_volume'].includes(v.action)) return false;
+    // Formatting destroys the whole card, so the operator must retype the camera serial.
+    if (v.action === 'format_storage' ? !(typeof v.confirm === 'string' && /^[A-Za-z0-9]{7,64}$/.test(v.confirm)) : v.confirm !== undefined) return false;
     if (v.action === 'set_volume' ? !Number.isInteger(v.percent) || v.percent < 0 || v.percent > 100 : v.percent !== undefined) return false;
     if (v.action === 'update_app' ? typeof v.releaseId !== 'string' || !/^[A-Za-z0-9_-]{1,80}$/.test(v.releaseId) : v.releaseId !== undefined) return false;
     if (v.action === 'speak' ? !(typeof v.text === 'string' && v.text.trim().length > 0 && v.text.length <= 2000) : v.text !== undefined) return false;
@@ -39,17 +42,4 @@ export function validateSensorData(v: any): v is SensorData {
 }
 export function validateSpeechEvent(v: any): v is SpeechEvent {
     return object(v) && v.type === 'speech_event' && ['started','done','error'].includes(v.event) && typeof v.text === 'string' && finite(v.timestamp);
-}
-export function withinDirectory(root: string, file: string): boolean {
-    const rel = relative(resolve(root), resolve(file));
-    return rel !== '' && rel !== '..' && !rel.startsWith('../') && !isAbsolute(rel);
-}
-export function validateSegmentHook(v: any, root: string): v is SegmentHookPayload {
-    return object(v) && ['create','complete'].includes(v.event) && validStreamId(v.path) && text(v.segmentPath, 4096) &&
-        v.segmentPath.endsWith('.mp4') && withinDirectory(root, v.segmentPath) &&
-        (v.duration === undefined || (typeof v.duration === 'string' && v.duration.trim() !== '' && Number.isFinite(Number(v.duration)) && Number(v.duration) >= 0));
-}
-export function validateStreamHook(v: any): v is StreamHookPayload {
-    return object(v) && ['ready','not_ready'].includes(v.event) && validStreamId(v.path) && text(v.sourceId, 200) &&
-        (v.sourceType === undefined || text(v.sourceType, 100));
 }

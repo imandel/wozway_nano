@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, expect, test } from 'bun:test';
-import { mkdtemp, mkdir, readdir, rm } from 'node:fs/promises';
+import { mkdtemp, mkdir, readFile, readdir, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 let root: string, base: string, process: ReturnType<typeof Bun.spawn>, output = '';
@@ -39,8 +39,12 @@ async function session(stream: string): Promise<any> {
     const status: any = await (await fetch(base + '/status', { headers: { authorization:'Bearer s3cret' } })).json();
     return status.sessions.find((s: any) => s.streamId === stream);
 }
-async function data(id: string): Promise<any> { return (await fetch(base + '/api/sessions/' + id, { headers: { authorization:'Bearer s3cret' } })).json(); }
-async function hook(path: string, body: any) { return fetch(base + '/hooks/' + path, { method: 'POST', headers: { authorization:'Bearer s3cret' }, body: JSON.stringify(body) }); }
+// Session logs are read from disk: the console has no session-download API.
+async function logRows(streamId: string, sessionId: string): Promise<any[]> {
+    const file = join(root, streamId.replaceAll('/', '_'), sessionId + '_events.jsonl');
+    try { return (await readFile(file, 'utf8')).trim().split('\n').filter(Boolean).map((line: string) => JSON.parse(line)); }
+    catch { return []; }
+}
 
 test('wizard reconnect receives current state, batteries and sync point without waiting for another device update', async () => {
     const device = await client('snapshot', 'device'); device.send(state('live', 1234));
@@ -75,30 +79,12 @@ test('control disconnect preserves session; replacement sends unknown state unti
     expect(next.streamStartTime).toBeNull();
 });
 
-test('HTTP segment completion after stop/restart remains in the old session and preserves video_ms', async () => {
-    const device = await client('live/stream', 'device'); device.send(state('live', 3000));
-    const old = await until(() => session('live/stream'), Boolean);
-    const dir = join(root, 'live/stream_web'); await mkdir(dir, { recursive: true });
-    const now = Date.now(), segmentPath = join(dir, `test_${Math.floor(now / 1000)}_${String(now % 1000 * 1000).padStart(6, '0')}.mp4`);
-    expect((await hook('segment', { event: 'create', path: 'live/stream_web', segmentPath })).status).toBe(200);
-    device.send({ ...state('idle'), timestamp: 4000 }); await until(() => session('live/stream'), v => !v);
-    device.send(state('live', 5000)); const next = await until(() => session('live/stream'), Boolean);
-    expect(next.sessionId).not.toBe(old.sessionId);
-    expect((await hook('segment', { event: 'complete', path: 'live/stream_web', segmentPath, duration: '1' })).status).toBe(200);
-    expect((await hook('segment', { event: 'complete', path: 'live/stream_web', segmentPath, duration: '1' })).status).toBe(200);
-    const oldData = await data(old.sessionId);
-    expect(oldData.videoSegments.map((s: any) => s.event)).toEqual(['create', 'complete']);
-    expect(oldData.lifecycleEvents.find((s: any) => s.event === 'idle').videoMs).toBe(1000);
-    expect((await data(next.sessionId)).videoSegments).toEqual([]);
-    expect((await hook('segment', { event: 'complete', path: 'live/stream_web', segmentPath: join(dir, 'unowned.mp4') })).status).toBe(409);
-});
-
 test('concurrent WebSocket events survive log initialization and invalid messages do not reach the device', async () => {
     const device = await client('messages', 'device'), viewer = await client('messages', 'wizard');
     device.send(state('live', 100));
     for (let i = 0; i < 50; i++) device.send({ type: 'sensor_update', data: { timestamp: 100 + i, imu: { accel: [1, 2, 3], gyro: [4, 5, 6] } } });
     const current = await until(() => session('messages'), Boolean);
-    await until(() => data(current.sessionId), d => d.imuSamples?.length === 50);
+    await until(() => logRows('messages', current.sessionId), rows => rows.filter((r: any) => r.type === 'sensor').length === 50);
     viewer.send({ type: 'command', action: 'speak', text: 123 });
     await viewer.wait(m => m.type === 'error' && m.message === 'Invalid command');
     expect(device.messages.some(m => m.type === 'command')).toBe(false);
@@ -109,9 +95,7 @@ test('concurrent WebSocket events survive log initialization and invalid message
     await viewer.wait(m => m.type === 'device_state' && m.camera === 'shutdown');
 });
 
-test('malformed hooks and unsafe stream IDs are rejected', async () => {
-    expect((await hook('segment', { event: 'delete', path: 'live/stream_web', segmentPath: '/etc/passwd' })).status).toBe(400);
-    expect((await hook('stream', { event: 'not_ready', path: 'live/stream' })).status).toBe(400);
+test('unsafe stream IDs are rejected', async () => {
     const response = await fetch(base + '/?stream=../escape&type=device', { headers: { Upgrade: 'websocket', Authorization: 'Bearer s3cret' } });
     expect(response.status).toBe(400);
     expect((await readdir(root)).includes('escape')).toBe(false);
@@ -162,9 +146,9 @@ test('media reconnect with the original live anchor does not create a new record
     expect((await session('reconnect-anchor')).sessionId).toBe(original.sessionId);
 });
 
-test('legacy HTTP and archive mutations require Bearer; read cookie is scoped and cannot administer',async()=>{
-    for(const path of ['/status','/api/sessions','/hooks/segment','/hooks/stream','/api/masters/anything']) {
-        expect((await fetch(base+path,{method:path.startsWith('/hooks')?'POST':'GET'})).status).toBe(401);
+test('private routes require Bearer; the read cookie is scoped and cannot administer',async()=>{
+    for(const path of ['/status','/api/masters/anything']) {
+        expect((await fetch(base+path)).status).toBe(401);
         expect((await fetch(base+path+'?key=s3cret')).status).toBe(401);
     }
     expect((await fetch(base+'/status',{headers:{authorization:'s3cret'}})).status).toBe(401);
@@ -175,7 +159,10 @@ test('legacy HTTP and archive mutations require Bearer; read cookie is scoped an
     expect((await fetch(base+'/api/masters/anything',{method:'POST',headers:{cookie}})).status).toBe(401);
     expect((await fetch(base+'/api/viewer-credentials?stream=live/stream',{headers:{cookie}})).status).toBe(401);
     expect((await fetch(base+'/status',{headers:{authorization:'Bearer s3cret'}})).headers.get('cache-control')).toBe('no-store');
-    for(const path of ['/recordings/foo.mp4','/playback/foo'])expect((await fetch(base+path)).status).toBe(404);
+    expect((await fetch(base+'/recordings/foo.mp4')).status).toBe(404);
+    // Removed legacy surfaces stay gone even for an authorized operator.
+    for(const path of ['/api/sessions','/api/library/legacy/sessions','/hooks/segment','/hooks/stream','/playback.html'])
+        expect((await fetch(base+path,{headers:{authorization:'Bearer s3cret'}})).status).toBe(404);
 });
 
 test('management commands preserve validated payloads and device events are allowlisted',async()=>{
@@ -198,15 +185,17 @@ test('publishing failure does not finalize the logical SD-associated session',as
     device.send({...state('idle',null),session:'idle'});await until(()=>session('publish-failure'),s=>!s);
 });
 
-test('scoped legacy aliases preserve sessions and bundle delivery without public recordings',async()=>{
-    const exchange=await fetch(base+'/api/library/playback-session',{method:'POST',headers:{authorization:'Bearer s3cret',origin:base}});
-    const cookie=exchange.headers.get('set-cookie')!;
-    const list=await fetch(base+'/api/library/legacy/sessions',{headers:{cookie}});expect(list.status).toBe(200);
-    const entries:any[]=await list.json() as any[];const id=entries[0].id;
-    const detail:any=await (await fetch(base+'/api/library/legacy/sessions/'+id,{headers:{cookie}})).json();
-    expect(detail.header.sessionId).toBe(id);expect(Array.isArray(detail.videoTimespans)).toBe(true);
-    expect(detail.bundleUrl).toBe('/api/library/legacy/sessions/'+id+'/bundle');
-    const bundle=await fetch(base+detail.bundleUrl,{headers:{cookie}});expect(bundle.status).toBe(200);expect(bundle.headers.get('cache-control')).toBe('no-store');expect((await bundle.arrayBuffer()).byteLength).toBeGreaterThan(0);
-    expect((await fetch(base+'/api/library/legacy/sessions',{method:'POST',headers:{cookie}})).status).toBe(401);
-    expect((await fetch(base+'/api/library/preview-00000000-0000-0000-0000-000000000001/compatibility',{method:'POST',headers:{cookie,origin:base}})).status).toBe(401);
+
+test('relayed commands carry their own parameters and nothing else',async()=>{
+    const device=await client('relay','device'),viewer=await client('relay','wizard');
+    viewer.send({type:'command',action:'format_storage',confirm:'TESTCAM0000001'});
+    const format=await device.wait(m=>m.action==='format_storage');
+    expect(format.confirm).toBe('TESTCAM0000001');expect(Object.keys(format).sort()).toEqual(['action','confirm','type']);
+    viewer.send({type:'command',action:'delete_archived_recordings'});
+    const remove=await device.wait(m=>m.action==='delete_archived_recordings');
+    expect(Object.keys(remove).sort()).toEqual(['action','type']);
+    // A confirmation must never be forged onto a different action by the relay.
+    viewer.send({type:'command',action:'stop_stream',confirm:'TESTCAM0000001'});
+    await viewer.wait(m=>m.type==='error'&&m.message==='Invalid command');
+    expect(device.messages.some(m=>m.action==='stop_stream')).toBe(false);
 });

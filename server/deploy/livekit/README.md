@@ -1,8 +1,10 @@
 # Opt-in LiveKit preview deployment — NOT applied
 
-These are reviewable templates, **not a replacement for production**. Do not run `server/setup.sh`:
-it is the old destructive MediaMTX installer. No template enables itself, provisions a host, changes
-DNS/firewalls, erases recordings, or updates the phone. Existing SD ownership/ingest stays unchanged.
+Step-by-step droplet instructions live in [docs/deploy/droplet.md](../../../docs/deploy/droplet.md).
+This file holds the pins, limits, acceptance gates and rollback policy behind those steps.
+
+These are reviewable templates, **not a replacement for production**. No template enables itself,
+provisions a host, changes DNS/firewalls, erases recordings, or updates the phone. Existing SD ownership/ingest stays unchanged.
 
 ## Pins and resources
 
@@ -55,8 +57,8 @@ DNS/firewalls, erases recordings, or updates the phone. Existing SD ownership/in
    Do not run this command against an existing production project by accident. Host networking
    is Linux-specific; macOS Podman requires explicit VM networking, mounts and advertised IPs.
 6. Validate the reviewed Caddy candidate before an explicitly approved reload. Integrate its
-   virtual hosts, not an automatic whole-file overwrite. Public `/recordings`, `/playback`, legacy
-   WHIP/WHEP/HLS and legacy hooks are denied. Playback goes only through authenticated Bun routes.
+   virtual hosts, not an automatic whole-file overwrite. Public `/recordings`, WHIP/WHEP/HLS and
+   removed hook paths are denied. Playback goes only through authenticated Bun routes.
 
 ## TLS, TURN, firewall
 
@@ -105,8 +107,8 @@ ICE candidates and cellular relay connectivity; do not advertise private/VM IPs 
   bounded policy is not a retention scheduler and does not delete any SD/server originals.
 - Stop the opt-in stack only after recording finalization (an Egress crash can leave partial MP4).
   Restore the retained approved proxy/backend configuration if needed. Do not point a second Bun
-  writer at the same preview journal. Do not use `compose down -v`, prune volumes, clear Redis or
-  run the legacy setup script as rollback. Preserve masters and preview artifacts for inspection.
+  writer at the same preview journal. Do not use `compose down -v`, prune volumes or clear Redis as
+  rollback. Preserve masters and preview artifacts for inspection.
 
 **Availability (2026-09-16):** local code/SDK request shape/durable lifecycle/auth/range tests pass.
 The parent also reports a real isolated **19-second SD-backed phone session**: dashboard received

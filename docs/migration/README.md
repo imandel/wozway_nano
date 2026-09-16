@@ -220,7 +220,7 @@ Decision (clarified 2026-09-16): retain both transmitted preview and mandatory S
 - **Metadata/alignment implementation:**
   1. Journal/manifest metadata retains camera identity/firmware, finalized master paths and source sizes established during sync, native camera-clock query brackets and publication anchors. Recovered metadata never grants stop authority.
   2. Durable Egress records bind preview attempts to logical sessions and master IDs. The authenticated library exposes associations, original downloads and exact session-log links. Preview playback uses Egress start plus server-receive timestamps and a manual offset; native master clocks/frame-exact alignment remain uncalibrated.
-  3. Preview and master roots are independently configurable, not a fixed per-session directory layout or assumed droplet root disk. The legacy ZIP exporter remains for legacy sessions; no claim is made that it bundles the entire new master/preview library.
+  3. Preview and master roots are independently configurable, not a fixed per-session directory layout or assumed droplet root disk. The legacy ZIP exporter has since been removed with the rest of the MediaMTX surfaces.
 
 ## Decisions still needed
 

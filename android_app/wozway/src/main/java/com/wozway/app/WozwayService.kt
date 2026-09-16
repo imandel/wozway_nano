@@ -158,7 +158,8 @@ class WozwayService : Service() {
         workflow = SessionWorkflow(scope,
             { streaming.requireReleased(); enterMicrophoneForeground() }, operations::prepareSession, streaming::start,
             { streaming.stop() }, streaming::stopAndRequireReleased, operations::endSession,
-            { streaming.state.value.stream in listOf("starting", "live", "stopping") })
+            { streaming.state.value.stream in listOf("starting", "live", "stopping") },
+            { streaming.state.value.stream == "error" && runCatching { streaming.requireReleased(); true }.getOrDefault(false) })
         scope.launch { workflow.state.collect { mutableSession.value = it; reportState() } }
         operations.start()
         scope.launch { operations.state.collect { mutableOperations.value = it } }

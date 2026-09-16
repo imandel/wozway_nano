@@ -3,7 +3,6 @@ import { WebhookReceiver } from 'livekit-server-sdk';
 import { PreviewCapture, sdkEgress } from './egress';
 import { RecordingLibrary } from './library';
 import { CompatibilityCopies } from './compatibility';
-import { LegacyLibrary } from './legacy-library';
 import { deviceRelease } from './device-releases';
 import { MasterArchive, MASTER_CHUNK, boundedBody, validRecording, HttpError } from './masters';
 import { validCameraStatus } from './camera-status';
@@ -22,8 +21,7 @@ import type {
 } from './types';
 import { mkdir, exists, readdir, readFile } from 'fs/promises';
 import { Sessions, appendSessionLog } from './sessions';
-import { validateCommand, validateDeviceState, validateSensorData, validateSpeechEvent, validateSegmentHook, validateStreamHook, validStreamId } from './validation';
-import { createBundleResponse } from './bundle';
+import { validateCommand, validateDeviceState, validateSensorData, validateSpeechEvent, validStreamId } from './validation';
 import { join, resolve } from 'path';
 
 // =============================================================================
@@ -67,7 +65,6 @@ const capture = liveKit && sharedSecret && Bun.env.LIVEKIT_EGRESS_ENABLED === '1
 const webhookReceiver = liveKit ? new WebhookReceiver(liveKit.apiKey, liveKit.apiSecret) : null;
 const compatibility = new CompatibilityCopies(previewRoot,{ffmpeg:Bun.env.FFMPEG_PATH,ffprobe:Bun.env.FFPROBE_PATH});
 const library = new RecordingLibrary(config.recordingsPath, Bun.env.MASTER_RECORDINGS_PATH ?? join(config.recordingsPath, 'masters'), previewRoot, capture, sharedSecret, Bun.env.WIZARD_PUBLIC_ORIGIN, compatibility);
-const legacyLibrary = new LegacyLibrary(config.recordingsPath,library.auth,listSessions,getSessionData,findSessionFiles);
 function previewFailure(error: unknown) { console.error('Preview capture unavailable (SD untouched):', error); }
 
 // Heartbeat tracking
@@ -298,7 +295,7 @@ async function handleDeviceMessage(ws: any, connInfo: ConnectionInfo, data: any)
                 ...(session.streamStartTime ? { streamStartTime: session.streamStartTime } : {}) }).catch(previewFailure);
 
             // Publishing errors/control loss do not stop SD or finalize preview ownership.
-            // Android session=idle is explicit owned finalization; legacy idle retains its semantics.
+            // Android session=idle is explicit owned finalization.
             if (data.stream === 'idle' && (data.session === undefined || data.session === 'idle')) {
                 if (capture) await capture.stop(streamId).catch(previewFailure);
                 sessions.end(session, 'device_idle');
@@ -407,7 +404,8 @@ function handleWizardMessage(ws: any, connInfo: ConnectionInfo, data: any): void
             ...(data.action === 'set_recording_profile' ? { profile: data.profile } : {}),
             ...(['list_camera_files','list_recordings'].includes(data.action) ? { offset: data.offset ?? 0 } : {}),
             ...(data.action === 'set_volume' ? { percent: data.percent } : {}),
-            ...(data.action === 'update_app' ? { releaseId: data.releaseId } : {}) }; 
+            ...(data.action === 'update_app' ? { releaseId: data.releaseId } : {}),
+            ...(data.action === 'format_storage' ? { confirm: data.confirm } : {}) }; 
         const sent = sendToDevice(streamId, command);
         if (sent && ['stop_stream','stop_service'].includes(data.action) && capture) void capture.stop(streamId).catch(previewFailure);
         if (!sent) {
@@ -421,244 +419,6 @@ function handleWizardMessage(ws: any, connInfo: ConnectionInfo, data: any): void
     }
 
     sendMessage(ws, { type: 'error', message: 'Invalid command', timestamp: Date.now() });
-}
-
-// =============================================================================
-// PLAYBACK API HELPERS
-// =============================================================================
-
-const GRAVITY = 9.81;
-
-async function findSessionFiles(): Promise<{ dir: string; file: string; path: string }[]> {
-    const results: { dir: string; file: string; path: string }[] = [];
-
-    async function scanDir(dirPath: string) {
-        try {
-            if (!await exists(dirPath)) return;
-            const entries = await readdir(dirPath, { withFileTypes: true });
-            for (const entry of entries) {
-                const fullPath = join(dirPath, entry.name);
-                if (entry.isDirectory()) {
-                    await scanDir(fullPath);
-                } else if (entry.isFile() && !entry.isSymbolicLink() && entry.name.endsWith('_events.jsonl')) {
-                    results.push({ dir: dirPath, file: entry.name, path: fullPath });
-                }
-            }
-        } catch (error) {
-            console.error(`Error scanning ${dirPath}:`, error);
-        }
-    }
-
-    await scanDir(config.recordingsPath);
-    return results;
-}
-
-async function listSessions(): Promise<any[]> {
-    const files = await findSessionFiles();
-    const sessions: any[] = [];
-
-    for (const { path: filePath } of files) {
-        try {
-            const content = await readFile(filePath, 'utf-8');
-            const lines = content.trim().split('\n').filter(l => l.length > 0);
-            if (lines.length === 0) continue;
-
-            const header = JSON.parse(lines[0]!);
-            if (header.type !== 'session_header') continue;
-
-            // Quick stats pass
-            let hasGPS = false;
-            let hasSpeech = false;
-            let hasVideo = false;
-            let sensorCount = 0;
-            let speechCount = 0;
-            let videoSegmentCount = 0;
-            let lastTs = header.server_timestamp;
-
-            for (let i = 1; i < lines.length; i++) {
-                try {
-                    const entry = JSON.parse(lines[i]!);
-                    if (entry.server_timestamp > lastTs) lastTs = entry.server_timestamp;
-
-                    switch (entry.type) {
-                        case 'sensor':
-                            sensorCount++;
-                            if (entry.data?.location) hasGPS = true;
-                            break;
-                        case 'speech_event':
-                            if (entry.event === 'started') speechCount++;
-                            hasSpeech = hasSpeech || entry.event === 'started';
-                            break;
-                        case 'video_segment':
-                            videoSegmentCount++;
-                            hasVideo = true;
-                            break;
-                    }
-                } catch { /* skip malformed lines */ }
-            }
-
-            sessions.push({
-                id: header.session_id,
-                streamId: header.stream_id,
-                createdAt: header.created_at,
-                startTimestamp: header.server_timestamp,
-                endTimestamp: lastTs,
-                durationMs: lastTs - header.server_timestamp,
-                hasVideo,
-                hasGPS,
-                hasSpeech,
-                sensorCount,
-                speechCount,
-                videoSegmentCount,
-                entryCount: lines.length,
-            });
-        } catch (error) {
-            console.error(`Error parsing ${filePath}:`, error);
-        }
-    }
-
-    // Sort newest first
-    sessions.sort((a, b) => b.startTimestamp - a.startTimestamp);
-    return sessions;
-}
-
-async function getSessionData(sessionId: string): Promise<any | null> {
-    const files = await findSessionFiles();
-    const match = files.find(f => f.file === `${sessionId}_events.jsonl`);
-    if (!match) return null;
-
-    const content = await readFile(match.path, 'utf-8');
-    const lines = content.trim().split('\n').filter(l => l.length > 0);
-    if (lines.length === 0) return null;
-
-    const header = JSON.parse(lines[0]!);
-
-    const gpsTrail: any[] = [];
-    const imuSamples: any[] = [];
-    const speechEvents: any[] = [];
-    const deviceEvents: any[] = [];
-    const lifecycleEvents: any[] = [];
-    const videoSegments: any[] = [];
-    const seenVideoEvents = new Set<string>();
-
-    let lastTs = header.server_timestamp;
-
-    for (let i = 1; i < lines.length; i++) {
-        try {
-            const entry = JSON.parse(lines[i]!);
-            if (entry.server_timestamp > lastTs) lastTs = entry.server_timestamp;
-
-            switch (entry.type) {
-                case 'sensor':
-                    if (entry.data?.location) {
-                        gpsTrail.push({
-                            ts: entry.server_timestamp,
-                            lat: entry.data.location.lat,
-                            lng: entry.data.location.lng,
-                            speed: entry.data.location.speed ?? null,
-                            bearing: entry.data.location.bearing ?? null,
-                            accuracy: entry.data.location.accuracy ?? null,
-                            altitude: entry.data.location.altitude ?? null,
-                        });
-                    }
-                    if (entry.data?.imu) {
-                        const [x, y, z] = entry.data.imu.accel;
-                        imuSamples.push({
-                            ts: entry.server_timestamp,
-                            accelMag: Math.sqrt(x * x + y * y + z * z) - GRAVITY,
-                        });
-                    }
-                    break;
-
-                case 'speech_event':
-                    speechEvents.push({
-                        ts: entry.server_timestamp,
-                        videoMs: entry.video_ms ?? null,
-                        event: entry.event,
-                        text: entry.text,
-                    });
-                    break;
-
-                case 'device_event':
-                    deviceEvents.push({
-                        ts: entry.server_timestamp,
-                        event: entry.event,
-                        connectionId: entry.connection_id ?? null,
-                    });
-                    break;
-
-                case 'session_end':
-                    lifecycleEvents.push({ ts: entry.server_timestamp, event: 'session_end', reason: entry.reason });
-                    break;
-
-                case 'stream_lifecycle':
-                    lifecycleEvents.push({
-                        ts: entry.server_timestamp,
-                        event: entry.event,
-                        cameraState: entry.camera_state ?? null,
-                        streamStartTime: entry.stream_start_time ?? null,
-                        videoMs: entry.video_ms ?? null,
-                    });
-                    break;
-
-                case 'video_segment': {
-                    // Hooks can be delivered more than once; keep the audit entries,
-                    // but do not present/export the same clip twice.
-                    const key = JSON.stringify([entry.event, entry.mtx_path, resolve(entry.segment_path)]);
-                    if (seenVideoEvents.has(key)) break;
-                    seenVideoEvents.add(key);
-                    videoSegments.push({
-                        ts: entry.server_timestamp,
-                        event: entry.event,
-                        segmentPath: entry.segment_path,
-                        mtxPath: entry.mtx_path,
-                        duration: entry.duration ? parseFloat(entry.duration) : null,
-                    });
-                    break;
-                }
-            }
-        } catch { /* skip malformed lines */ }
-    }
-
-    // Compute stream segments (live periods)
-    const streamSegments: any[] = [];
-    let currentSegment: any = null;
-
-    for (const evt of lifecycleEvents) {
-        if (evt.event === 'live' && !currentSegment) {
-            currentSegment = {
-                streamStartTime: evt.streamStartTime,
-                startServerTs: evt.ts,
-                endServerTs: null,
-            };
-        } else if (['idle', 'stopping', 'error', 'session_end'].includes(evt.event) && currentSegment && !currentSegment.endServerTs) {
-            currentSegment.endServerTs = evt.ts;
-            streamSegments.push(currentSegment);
-            currentSegment = null;
-        }
-    }
-    // Handle segment still live at session end
-    if (currentSegment) {
-        currentSegment.endServerTs = lastTs;
-        streamSegments.push(currentSegment);
-    }
-
-    return {
-        header: {
-            sessionId: header.session_id,
-            streamId: header.stream_id,
-            createdAt: header.created_at,
-        },
-        startTimestamp: header.server_timestamp,
-        endTimestamp: lastTs,
-        streamSegments,
-        lifecycleEvents,
-        videoSegments,
-        gpsTrail,
-        imuSamples,
-        speechEvents,
-        deviceEvents,
-    };
 }
 
 // =============================================================================
@@ -716,7 +476,6 @@ const server = Bun.serve<WebSocketData, {}>({
             try { await capture.webhook(req,webhookReceiver); return new Response('OK',{headers:{'Cache-Control':'no-store'}}); }
             catch(e:any) { previewFailure(e); return Response.json({error:e instanceof HttpError ? e.message : 'Preview reconciliation failed'}, {status:e instanceof HttpError ? e.status : 503,headers:{'Cache-Control':'no-store'}}); }
         }
-        if (url.pathname === '/api/library/legacy/sessions' || url.pathname.startsWith('/api/library/legacy/sessions/')) return legacyLibrary.handle(req);
         if (url.pathname === '/api/library' || url.pathname.startsWith('/api/library/')) return library.handle(req);
         if (url.pathname.startsWith('/api/device/releases/')) return deviceRelease(req,Bun.env.DEVICE_RELEASES_PATH,sharedSecret);
 
@@ -730,40 +489,6 @@ const server = Bun.serve<WebSocketData, {}>({
             // Authentication/body limits are enforced by the archive; clients bound this to 30 min.
             if (req.method === 'POST' && url.pathname.endsWith('/complete')) server.timeout(req, 0);
             return masterArchive.handle(req, sharedSecret);
-        }
-
-        // =====================================================================
-        // HTTP HOOK ENDPOINTS (called by MediaMTX via curl)
-        // =====================================================================
-
-        // Segment hook: POST /hooks/segment
-        if (url.pathname === "/hooks/segment" && req.method === "POST") {
-            try {
-                const payload = JSON.parse(new TextDecoder().decode(await boundedBody(req, 64 * 1024)));
-                if (!validateSegmentHook(payload, config.recordingsPath)) {
-                    return new Response("Missing required fields", { status: 400 });
-                }
-                const handled = await sessions.segment(payload);
-                return new Response(handled ? "OK" : "No segment owner", { status: handled ? 200 : 409 });
-            } catch (error) {
-                console.error("Invalid segment hook payload:", error);
-                return new Response("Segment hook failed", { status: error instanceof HttpError ? error.status : error instanceof SyntaxError ? 400 : 500 });
-            }
-        }
-
-        // Stream hook: POST /hooks/stream
-        if (url.pathname === "/hooks/stream" && req.method === "POST") {
-            try {
-                const payload = JSON.parse(new TextDecoder().decode(await boundedBody(req, 64 * 1024)));
-                if (!validateStreamHook(payload)) {
-                    return new Response("Missing required fields", { status: 400 });
-                }
-                const handled = await sessions.media(payload);
-                return new Response(handled ? "OK" : "No publisher owner", { status: handled ? 200 : 409 });
-            } catch (error) {
-                console.error("Invalid stream hook payload:", error);
-                return new Response("Stream hook failed", { status: error instanceof HttpError ? error.status : error instanceof SyntaxError ? 400 : 500 });
-            }
         }
 
         // =====================================================================
@@ -823,94 +548,6 @@ const server = Bun.serve<WebSocketData, {}>({
             });
 
             return Response.json(status);
-        }
-
-        // =====================================================================
-        // PLAYBACK API
-        // =====================================================================
-
-        // List all sessions
-        if (url.pathname === "/api/sessions" && req.method === "GET") {
-            try {
-                const sessions = await listSessions();
-                return Response.json(sessions);
-            } catch (error) {
-                console.error("Failed to list sessions:", error);
-                return Response.json({ error: "Failed to list sessions" }, { status: 500 });
-            }
-        }
-
-        // Download session bundle (zip)
-        if (url.pathname.match(/^\/api\/sessions\/[^/]+\/bundle$/) && req.method === "GET") {
-            const id = url.pathname.replace("/api/sessions/", "").replace("/bundle", "");
-            try {
-                const sessionData = await getSessionData(id);
-                if (!sessionData) {
-                    return new Response("Session not found", { status: 404 });
-                }
-
-                // Find the JSONL file
-                const files = await findSessionFiles();
-                const jsonlMatch = files.find(f => f.file === `${id}_events.jsonl`);
-
-                // Resolve video files: prefer faststart, fall back to original
-                const videoFiles: { arcName: string; diskPath: string; startMs: number; durationSec: number }[] = [];
-                let videoIdx = 0;
-                for (const seg of sessionData.videoSegments) {
-                    if (seg.event !== 'complete' || !seg.segmentPath || !seg.duration) continue;
-                    const origPath = seg.segmentPath.replace(/^\.\//, '');
-                    const base = origPath.replace(/\.mp4$/, '');
-                    const faststartPath = `${base}_faststart.mp4`;
-
-                    let diskPath: string;
-                    if (await exists(faststartPath)) {
-                        diskPath = faststartPath;
-                    } else if (await exists(origPath)) {
-                        diskPath = origPath;
-                    } else {
-                        continue;
-                    }
-
-                    // Parse start timestamp from filename
-                    const filename = origPath.split('/').pop()!;
-                    const match = filename.match(/(\d{10})_(\d+)\.mp4$/);
-                    const startMs = match
-                        ? parseInt(match[1]!, 10) * 1000 + Math.floor(parseInt(match[2]!, 10) / 1000)
-                        : 0;
-
-                    videoFiles.push({
-                        arcName: `video_${String(videoIdx++).padStart(3, '0')}.mp4`,
-                        diskPath,
-                        startMs,
-                        durationSec: seg.duration,
-                    });
-                }
-
-                return await createBundleResponse({ sessionData, jsonlPath: jsonlMatch?.path,
-                    videos: videoFiles, recordingsPath: config.recordingsPath, signal: req.signal });
-
-            } catch (error) {
-                console.error("Failed to create bundle:", error);
-                return Response.json({ error: "Failed to create bundle" }, { status: 500 });
-            }
-        }
-
-        // Get full session data
-        if (url.pathname.startsWith("/api/sessions/") && req.method === "GET") {
-            const id = url.pathname.replace("/api/sessions/", "");
-            if (!id || id.includes("/")) {
-                return new Response("Invalid session ID", { status: 400 });
-            }
-            try {
-                const session = await getSessionData(id);
-                if (!session) {
-                    return new Response("Session not found", { status: 404 });
-                }
-                return Response.json(session);
-            } catch (error) {
-                console.error("Failed to get session:", error);
-                return Response.json({ error: "Failed to get session" }, { status: 500 });
-            }
         }
 
         return new Response("Not Found", { status: 404 });
@@ -1111,10 +748,6 @@ console.log(`
   WebSocket: ws://localhost:${server.port}/?stream=STREAM_ID&type=TYPE
   Health:    http://localhost:${server.port}/health
   Status:    http://localhost:${server.port}/status
-  
-  Hooks:
-    POST http://localhost:${server.port}/hooks/segment
-    POST http://localhost:${server.port}/hooks/stream
   
   Types: device | wizard
 ════════════════════════════════════════

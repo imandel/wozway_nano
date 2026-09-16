@@ -6,29 +6,24 @@ import 'maplibre-gl/dist/maplibre-gl.css';
 import ReconnectingWebSocket from 'reconnecting-websocket';
 import { emptyDeviceState, reduceDeviceState } from './device-state.js';
 import { createCameraPanel } from './camera-panel.js';
+import { createSpeechPanel } from './speech-panel.js';
 import { distance } from "@turf/distance";
 import { point } from "@turf/helpers";
-import { initSensorPanel, pushSpeed, pushAcceleration } from './sensors.js';
+import { initSensorPanel, destroySensorPanel, pushSpeed, pushAcceleration } from './sensors.js';
 
 // =============================================================================
 // CONFIGURATION
 // =============================================================================
 
-const streamDomain = import.meta.env.VITE_MEDIAMTX_DOMAIN;
 const sensorServerUrl = import.meta.env.VITE_SENSOR_SERVER_URL || window.location.origin.replace(/^http/, 'ws');
 const params = new URLSearchParams(window.location.search);
-const videoStreamPath = params.get('stream') || 'live/stream_web';
 const wsStreamPath = params.get('wsStream') || 'live/stream';
-const incomingStreamPath = `/${videoStreamPath}/`;
-const legacyMode = params.get('mode') === 'legacy';
 const GPS_DISTANCE_THRESHOLD_METERS = 5;
 const GPS_MIN_POINTS_BEFORE_FILTERING = 3;
 const GPS_MAX_JUMP_METERS = 50;
 
 console.log('Configuration:', {
-    streamDomain,
     sensorServerUrl,
-    videoStreamPath,
     wsStreamPath,
     mode: import.meta.env.MODE
 });
@@ -39,34 +34,22 @@ console.log('Configuration:', {
 
 const video = document.getElementById('video');
 video.controls = false;
-video.muted = !legacyMode;
+video.muted = true;
 video.autoplay = true;
 video.playsInline = true;
 
 // Projection consumes this one decoder; do not create a second video/PiP playback path.
-video.disablePictureInPicture = !legacyMode;
-
-const message = document.getElementById('message');
+video.disablePictureInPicture = true;
 
 // =============================================================================
 // STATE
 // =============================================================================
 
-let defaultControls = false;
 let deviceState = emptyDeviceState();
 
 // =============================================================================
 // HELPERS
 // =============================================================================
-
-const setMessage = (str) => {
-    if (str !== '') {
-        video.controls = false;
-    } else {
-        video.controls = defaultControls;
-    }
-    message.innerText = str;
-};
 
 // =============================================================================
 // WEBSOCKET - WIZARD CONNECTION
@@ -109,18 +92,30 @@ function sendCommand(action, options = {}) {
     return true;
 }
 
-const liveViewer = legacyMode ? null : createLiveViewer({ root: document.getElementById('live-panel'), video, stream: wsStreamPath });
+const liveViewer = createLiveViewer({ root: document.getElementById('live-panel'), auxiliaryRoot: document, video, stream: wsStreamPath });
 const libraryPanel = createLibraryPanel(document.getElementById('recordings-panel'), () => rigKey);
-void liveViewer?.setKey(rigKey);
-const cameraPanel = createCameraPanel(document.getElementById('device-panel'), () => deviceState);
+void liveViewer.setKey(rigKey);
+const cameraPanel = createCameraPanel(document.getElementById('device-panel'), () => deviceState, () =>
+    !rigKey ? 'Key required' : sensorWs.readyState !== WebSocket.OPEN ? 'Control offline · SD unverified' : null,
+    sendCommand);
 const managementPanel = createManagementPanel(document.getElementById('phone-management'), sendCommand, () => deviceState);
+const speechPanel = createSpeechPanel(document.getElementById('workspace'), sendCommand, () => deviceState.connected && sensorWs.readyState === WebSocket.OPEN, document.getElementById('device-details'));
+const setup = document.getElementById('device-details');
+const setupButton = document.getElementById('show-setup');
+setupButton.onclick = () => { setup.open = !setup.open; if (setup.open) document.getElementById('rig-key').focus(); };
+setup.addEventListener('toggle', () => setupButton.setAttribute('aria-expanded', String(setup.open)));
+const archive = document.getElementById('recordings-panel');
+archive.addEventListener('toggle', () => { if (archive.open) liveViewer.pauseTalk(); else libraryPanel.pause(); });
 const rigKeyInput = document.getElementById('rig-key');
 rigKeyInput.value = rigKey;
-document.getElementById('rig-key-connect').onclick = () => {
+document.getElementById('rig-key-form').onsubmit = event => {
+    event.preventDefault();
     rigKey = rigKeyInput.value.trim();
     try { sessionStorage.setItem('wozway-rig-key', rigKey); } catch { /* Memory-only. */ }
     deviceState = emptyDeviceState(); cameraPanel.receive(null); updateDeviceStatusUI(); sensorWs.reconnect();
-    void liveViewer?.setKey(rigKey); libraryPanel.reset();
+    void liveViewer.setKey(rigKey); libraryPanel.reset();
+    setup.open = !rigKey;
+    if (rigKey) setupButton.focus();
 };
 
 // Exported command functions
@@ -159,7 +154,7 @@ sensorWs.onmessage = (event) => {
 };
 
 function handleServerMessage(msg) {
-    liveViewer?.updateDevice(msg);
+    liveViewer.updateDevice(msg);
     managementPanel.receive(msg);
     switch (msg.type) {
         case 'management_result':
@@ -210,17 +205,14 @@ function handleServerMessage(msg) {
 // =============================================================================
 
 function updateDeviceStatusUI() {
-    const deviceDot = document.getElementById('device-status-dot');
+    document.getElementById('control-status').textContent = !rigKey ? 'Rig key needed' : sensorWs.readyState !== WebSocket.OPEN ? 'Control disconnected' : deviceState.connected ? 'Phone connected' : 'Phone offline';
+    speechPanel.render();
     const cameraStatus = document.getElementById('camera-status');
     const streamStatus = document.getElementById('stream-status');
     const summaryCameraBattery = document.getElementById('summary-camera-battery');
     const summaryPhoneBattery = document.getElementById('summary-phone-battery');
     const shutdownBtn = document.getElementById('btn-shutdown-camera');
 
-    // Device connection indicator
-    if (deviceDot) {
-        deviceDot.className = `status-dot ${deviceState.connected ? 'connected' : 'disconnected'}`;
-    }
 
     // Camera status
     if (cameraStatus) {
@@ -260,6 +252,7 @@ function updateDeviceStatusUI() {
     const stopStreamBtn = document.getElementById('btn-stop-stream');
 
     if (connectBtn) {
+        connectBtn.hidden = !deviceState.connected || !deviceState.stateKnown || !['disconnected', 'shutdown'].includes(deviceState.camera);
         connectBtn.disabled = !deviceState.connected || !deviceState.stateKnown || !['disconnected', 'shutdown'].includes(deviceState.camera);
     }
     if (disconnectBtn) {
@@ -308,9 +301,9 @@ initSensorPanel();
 const map = new maplibregl.Map({
     container: 'map',
     style: 'https://tiles.openfreemap.org/styles/bright',
-    center: [-73.955, 40.756],
-    zoom: 14,
-    attributionControl: false,
+    center: [0, 0],
+    zoom: 1,
+    attributionControl: { compact: true },
 });
 
 const gpsTrail = {
@@ -324,6 +317,14 @@ const gpsTrail = {
     }]
 };
 
+let locationReceivedAt = 0;
+const locationTimer = setInterval(() => {
+    const fresh = deviceState.connected && locationReceivedAt && Date.now() - locationReceivedAt < 15000;
+    const node = document.getElementById('map-status');
+    const text = fresh && currentPosition ? `${currentPosition[1].toFixed(5)}, ${currentPosition[0].toFixed(5)}`
+        : locationReceivedAt ? `GPS stale · ${Math.floor((Date.now() - locationReceivedAt) / 1000)}s` : 'GPS —';
+    if (node.textContent !== text) node.textContent = text;
+}, 1000);
 let currentPosition = null;
 let lastTrailPoint = null;
 let isFollowing = true;
@@ -421,24 +422,25 @@ map.on('dragstart', () => {
 function showRecenterButton() {
     const recenterBtn = document.getElementById('recenter-btn');
     if (recenterBtn) {
-        recenterBtn.style.display = 'block';
+        recenterBtn.hidden = !currentPosition;
     }
 }
 
 document.getElementById('recenter-btn')?.addEventListener('click', () => {
     isFollowing = true;
-    document.getElementById('recenter-btn').style.display = 'none';
+    document.getElementById('recenter-btn').hidden = true;
 
     if (currentPosition) {
         map.flyTo({
             center: currentPosition,
             zoom: 15,
-            duration: 1000
+            duration: window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 0 : 1000
         });
     }
 });
 
 function updateGPSPosition(lng, lat, locationData) {
+    if (!Number.isFinite(lng) || !Number.isFinite(lat) || Math.abs(lng) > 180 || Math.abs(lat) > 90) return;
     const coords = gpsTrail.features[0].geometry.coordinates;
 
     if (currentPosition) {
@@ -451,6 +453,8 @@ function updateGPSPosition(lng, lat, locationData) {
             return;
         }
     }
+
+    locationReceivedAt = Date.now();
 
     // Determine if we should add this point to the trail
     let shouldAddToTrail = false;
@@ -477,14 +481,8 @@ function updateGPSPosition(lng, lat, locationData) {
         }
     }
 
-    // First position - fly to it
-    if (!currentPosition) {
-        map.flyTo({
-            center: [lng, lat],
-            zoom: 15,
-            essential: true
-        });
-    }
+    // Establish the first fix synchronously: following updates must not cancel the initial zoom.
+    if (!currentPosition) map.jumpTo({ center: [lng, lat], zoom: 15 });
 
     // Update current position marker
     currentPosition = [lng, lat];
@@ -506,7 +504,7 @@ function updateGPSPosition(lng, lat, locationData) {
         map.easeTo({
             center: [lng, lat],
             duration: 700,
-            essential: true
+            essential: false
         });
     }
 }
@@ -516,23 +514,6 @@ function updateGPSPosition(lng, lat, locationData) {
 // =============================================================================
 
 window.addEventListener('DOMContentLoaded', () => {
-    // Explicit legacy only; never copy page query/key into media URLs.
-    if (legacyMode) {
-        document.getElementById('viewer-state').textContent = 'EXPLICIT LEGACY · MediaMTX';
-        document.getElementById('projection').hidden = true;
-        video.classList.remove('decoder-source'); video.controls = true;
-        for (const id of ['projection-controls','talk','join-viewer','leave-viewer']) document.getElementById(id).hidden = true;
-        document.getElementById('listen').onclick = () => video.play().catch(() => setMessage('Legacy playback blocked'));
-        const script = document.createElement('script'); script.src = '/reader.js';
-        script.onload = () => {
-            try { new MediaMTXWebRTCReader({ url: new URL('whep', streamDomain + incomingStreamPath).toString(),
-                onError: () => setMessage('Legacy preview unavailable; camera controls remain available.'),
-                onTrack: evt => { setMessage(''); video.srcObject = evt.streams[0]; },
-            }); } catch { setMessage('Legacy preview endpoint unavailable.'); }
-        };
-        script.onerror = () => setMessage('Legacy player unavailable.'); document.head.append(script);
-    }
-
     // Setup device control buttons
     document.getElementById('btn-connect-camera')?.addEventListener('click', () => {
         window.wizardCommands.connectCamera();
@@ -560,180 +541,6 @@ window.addEventListener('DOMContentLoaded', () => {
 });
 
 // =============================================================================
-// PHRASES (TTS)
-// =============================================================================
-
-const PHRASES_KEY = 'commonPhrases';
-let currentPhrases = [];
-
-const phrasesTextarea = document.getElementById('phrases-textarea');
-const sayingsFileInput = document.getElementById('sayings');
-const applyButton = document.getElementById('apply-phrases');
-const resetButton = document.getElementById('reset-phrases');
-const phraseButtonsContainer = document.getElementById('phrase-buttons');
-const phrasesDetails = document.getElementById('phrases-details');
-
-function loadPhrasesFromStorage() {
-    const stored = localStorage.getItem(PHRASES_KEY);
-    if (stored) {
-        try {
-            currentPhrases = JSON.parse(stored);
-            if (phrasesTextarea) {
-                phrasesTextarea.value = currentPhrases.join('\n');
-            }
-            renderPhraseButtons();
-
-            if (currentPhrases.length > 0 && phrasesDetails) {
-                phrasesDetails.open = false;
-            }
-        } catch (e) {
-            console.error('Failed to load phrases from localStorage:', e);
-        }
-    }
-}
-
-function savePhrasesToStorage(phrases) {
-    localStorage.setItem(PHRASES_KEY, JSON.stringify(phrases));
-}
-
-// Handle file upload
-sayingsFileInput?.addEventListener('change', (e) => {
-    const file = e.target.files[0];
-    if (file && file.type === 'text/plain') {
-        const reader = new FileReader();
-        reader.onload = (event) => {
-            if (phrasesTextarea) {
-                phrasesTextarea.value = event.target.result;
-            }
-        };
-        reader.readAsText(file);
-    }
-});
-
-function renderPhraseButtons() {
-    if (!phraseButtonsContainer) return;
-
-    phraseButtonsContainer.innerHTML = '';
-
-    let currentDetails = null;
-    let currentButtonList = null;
-
-    currentPhrases.forEach(phrase => {
-        // Check if this is a markdown header (starts with #)
-        if (phrase.startsWith('#')) {
-            const headerText = phrase.replace(/^#+\s*/, '');
-
-            const details = document.createElement('details');
-            details.className = 'phrase-section';
-            details.open = true;
-
-            const summary = document.createElement('summary');
-            summary.className = 'phrase-section-header';
-            summary.textContent = headerText;
-            details.appendChild(summary);
-
-            const buttonList = document.createElement('div');
-            buttonList.className = 'button-list phrase-section-buttons';
-            details.appendChild(buttonList);
-
-            phraseButtonsContainer.appendChild(details);
-
-            currentDetails = details;
-            currentButtonList = buttonList;
-        } else {
-            const button = document.createElement('button');
-            button.className = 'action-button';
-            button.textContent = phrase;
-            button.onclick = () => handlePhraseClick(button);
-
-            if (currentButtonList) {
-                currentButtonList.appendChild(button);
-            } else {
-                phraseButtonsContainer.appendChild(button);
-            }
-        }
-    });
-}
-
-function handlePhraseClick(button) {
-    const text = button.textContent;
-    console.log('Phrase clicked:', text);
-
-    // Send speak command to device
-    window.wizardCommands.speak(text);
-
-    // Visual feedback
-    if (button.classList) {
-        button.classList.add('clicked');
-        setTimeout(() => {
-            button.classList.remove('clicked');
-        }, 500);
-    }
-}
-
-applyButton?.addEventListener('click', () => {
-    const text = phrasesTextarea?.value || '';
-
-    const phrases = text.split('\n')
-        .map(line => line.trim())
-        .filter(line => line.length > 0);
-
-    currentPhrases = phrases;
-    savePhrasesToStorage(currentPhrases);
-    renderPhraseButtons();
-
-    if (phrasesDetails) {
-        phrasesDetails.open = false;
-    }
-});
-
-resetButton?.addEventListener('click', () => {
-    if (phrasesTextarea) phrasesTextarea.value = '';
-    if (sayingsFileInput) sayingsFileInput.value = '';
-    currentPhrases = [];
-    localStorage.removeItem(PHRASES_KEY);
-    if (phraseButtonsContainer) phraseButtonsContainer.innerHTML = '';
-});
-
-loadPhrasesFromStorage();
-
-// =============================================================================
-// CHAT INPUT
-// =============================================================================
-
-const chatInput = document.getElementById('chat-input');
-const chatMessagesContainer = document.getElementById('chat-messages');
-
-chatInput?.addEventListener('keydown', (e) => {
-    if (e.key === 'Enter') {
-        const text = chatInput.value.trim();
-
-        if (text.length > 0) {
-            // Send speak command
-            handlePhraseClick({ textContent: text });
-
-            // Add to chat history
-            addChatButton(text);
-
-            // Clear input
-            chatInput.value = '';
-        }
-    }
-});
-
-function addChatButton(text) {
-    if (!chatMessagesContainer) return;
-
-    const button = document.createElement('button');
-    button.className = 'action-button';
-    button.textContent = text;
-    button.onclick = () => handlePhraseClick(button);
-
-    // Insert at beginning (newest first)
-    chatMessagesContainer.insertBefore(button, chatMessagesContainer.firstChild);
-}
-
-// =============================================================================
 // HEARTBEAT
 // =============================================================================
 
@@ -742,5 +549,5 @@ setInterval(() => {
         sensorWs.send(JSON.stringify({ type: 'ping' }));
     }
 }, 10000);
-window.addEventListener('pagehide', () => { liveViewer?.dispose(); libraryPanel.dispose(); cameraPanel.dispose(); managementPanel.dispose(); sensorWs.close(); });
+window.addEventListener('pagehide', () => { liveViewer.dispose(); libraryPanel.dispose(); cameraPanel.dispose(); managementPanel.dispose(); speechPanel.dispose(); destroySensorPanel(); clearInterval(locationTimer); map.remove(); sensorWs.close(); });
 window.addEventListener('pageshow', event => { if (event.persisted) window.location.reload(); });

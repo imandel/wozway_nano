@@ -143,3 +143,17 @@ test("dispose rejects pending credentials and no remote camera command is couple
   expect(FakeRoom.rooms).toHaveLength(0);
   expect(f.requests.every((r) => r.url.startsWith("/api/viewer-credentials?"))).toBe(!0);
 });
+test('single toggle cancels pending credentials and rejects late room creation', async () => {
+  const f = fixture(), joining = f.viewer.setKey('key'); await tick();
+  const toggle = f.nodes.get('#viewer-toggle'); expect(toggle.textContent).toBe('Cancel join');
+  toggle.dispatchEvent(new Event('click')); await tick();
+  expect(f.requests[0].options.signal.aborted).toBe(true); expect(toggle.textContent).toBe('Join view');
+  f.credentials(f.requests[0]); await joining; expect(FakeRoom.rooms).toHaveLength(0);
+});
+test('single toggle cannot rejoin until pending SDK connection retirement completes', async () => {
+  const f = fixture(), joining = f.viewer.setKey('key'); await tick(); f.credentials(f.requests[0]); await tick();
+  const toggle = f.nodes.get('#viewer-toggle'); toggle.dispatchEvent(new Event('click'));
+  expect(toggle.disabled).toBe(true);expect(toggle.textContent).toBe('Leaving…');
+  toggle.dispatchEvent(new Event('click')); expect(f.requests).toHaveLength(1);
+  FakeRoom.rooms[0].connection.resolve();await joining;await tick();expect(toggle.disabled).toBe(false);expect(toggle.textContent).toBe('Join view');
+});
