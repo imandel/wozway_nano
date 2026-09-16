@@ -111,7 +111,7 @@ body {
 
 /* Device Panel */
 #device-panel {
-    position: absolute;
+    position: fixed;
     top: 10px;
     left: 10px;
     z-index: 20;
@@ -119,7 +119,7 @@ body {
 
 #device-panel details {
     margin: 0;
-    background: rgba(0, 0, 0, 0.75);
+    background: #141512;
 }
 
 #device-panel summary {
@@ -638,3 +638,176 @@ summary::-webkit-details-marker {
     font-weight: 400;
     text-transform: lowercase;
 }
+/* Compact field-recorder controls: amber identifies the archival/master path, not preview. */
+#device-panel { --master-accent: #e5be72; --panel-line: #ffffff30; }
+#device-panel .device-content { width: min(310px, calc(100vw - 44px)); max-height: 75dvh; overflow-y: auto; }
+.master-block { border-top: 1px solid var(--panel-line); margin-top: 16px; padding-top: 12px; }
+.master-block h3 { display: flex; justify-content: space-between; gap: 8px; font-size: 12px; letter-spacing: .065em; margin: 0 0 6px; text-transform: uppercase; }
+.master-block h3 span { color: var(--master-accent); font-size: 10px; letter-spacing: 0; text-align: right; }
+.master-block h3 span[data-recording="true"] { color: #ffa08a; }
+.camera-note { color: #c0beb8; font-size: 11px; line-height: 1.5; margin: 6px 0; }
+.camera-label { display: block; font-size: 11px; color: #ded9ce; margin: 12px 0 6px; }
+.camera-label span { color: #a9a9a9; }
+.rig-key-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 8px; }
+.rig-key-row { margin-bottom: 14px; }
+#device-panel input, .rig-key-row button {
+    min-width: 0; box-sizing: border-box; background: #252624; border: 1px solid #ffffff40; color: #f0eee7; padding: 8px; font-size: 12px;
+}
+#camera-health { font: 11px/1.6 'SFMono-Regular', Consolas, monospace; white-space: pre-wrap; overflow-wrap: anywhere; color: #d3d6ce; }
+#camera-ops-error { color: #ffb3a5; font-size: 12px; line-height: 1.45; overflow-wrap: anywhere; }
+#device-panel button:focus-visible, #device-panel input:focus-visible { outline: 2px solid var(--master-accent); outline-offset: 2px; }
+#device-panel button:disabled { opacity: .4; cursor: not-allowed; }
+
+/* Field console: warm paper instruments under a dark, distraction-free viewfinder. */
+:root { --ink:#20271f; --paper:#f0ecdf; --surface:#141a16; --line:#64706155; --amber:#e7bb66; --muted:#acb5a7; }
+body { background:var(--paper); color:var(--ink); font-family:'Avenir Next','Trebuchet MS',sans-serif; }
+button,input,textarea,select { font:inherit; }
+button,a,input,summary { -webkit-tap-highlight-color:transparent; }
+button { cursor:pointer; }
+button:disabled { cursor:not-allowed; opacity:.45; }
+:focus-visible { outline:2px solid #b87a19; outline-offset:3px; }
+.console-header { min-height:48px; padding:12px 20px; display:flex; align-items:center; gap:24px; border-bottom:1px solid var(--line); font:11px/1.5 'SFMono-Regular',Consolas,monospace; letter-spacing:.055em; }
+.console-header strong { font-size:15px; letter-spacing:.1em; }
+.console-header strong span { color:#636c5f; font-size:11px; }
+.console-header > span { margin-left:auto; }
+.console-header a { color:var(--ink); text-underline-offset:4px; }
+#video-container { height:auto; min-height:610px; display:grid; grid-template-columns:300px minmax(0,1fr); background:var(--surface); }
+#plot-panel { padding:12px; overflow:visible; }
+#device-panel { position:relative; top:auto; left:auto; z-index:3; margin-bottom:20px; }
+#device-panel .device-content { width:auto; max-height:none; padding:12px; }
+#device-panel summary { border-color:var(--line); }
+#device-panel details { background:transparent; }
+#device-panel .device-content { border-color:var(--line); }
+#device-panel .device-buttons button { font-size:11px; }
+#btn-start-stream { border-color:var(--amber); color:var(--amber); }
+#btn-stop-stream { color:#ffbb98; }
+#plot-panel .sensor-label { font:10px 'SFMono-Regular',Consolas,monospace; letter-spacing:.1em; }
+#plot-panel .sensor-value { font:26px 'SFMono-Regular',Consolas,monospace; }
+.sensor-section { border-top:1px solid var(--line); padding-top:12px; }
+#live-panel { min-width:0; display:flex; flex-direction:column; padding:12px 18px 14px; border-left:1px solid var(--line); color:#e6e9df; }
+.viewer-toolbar { display:flex; flex-wrap:wrap; align-items:center; gap:10px; min-height:34px; margin-bottom:12px; }
+.section-tag { font:11px 'SFMono-Regular',Consolas,monospace; letter-spacing:.08em; color:var(--amber); }
+#viewer-state { font-size:12px; color:var(--muted); flex:1; }
+#live-panel button,.saved-player button { background:#252e25; color:#e8eade; border:1px solid #647061; padding:7px 12px; font-size:12px; border-radius:2px; }
+#live-panel button:hover:not(:disabled),.saved-player button:hover { background:#354335; }
+.video-stage { position:relative; background:#090c09; width:100%; min-height:260px; height:clamp(300px,45vw,65vh); overflow:hidden; }
+.video-stage canvas { display:block; width:100%; height:100%; touch-action:none; }
+/* Not display:none: keep one decoder/source alive; only the GPU canvas is visible. */
+#video.decoder-source,.decoder-source { position:absolute; width:2px; height:2px; opacity:.001; left:0; bottom:0; pointer-events:none; }
+#video:not(.decoder-source) { width:100%; height:100%; object-fit:contain; }
+.projection-modes { display:flex; gap:4px; margin:10px 0; }
+#live-panel button[aria-pressed="true"],.saved-player button[aria-pressed="true"] { color:#121b11; background:var(--amber); border-color:var(--amber); }
+.calibration { margin:0 0 10px; font:11px/1.6 'SFMono-Regular',Consolas,monospace; color:var(--muted); }
+.calibration summary { padding:4px 0; border:0; font-size:11px; text-decoration:underline; text-underline-offset:3px; }
+.calibration p { max-width:85ch; }
+.calibration label { display:inline-flex; align-items:center; gap:6px; margin:4px 16px 4px 0; }
+.calibration input[type="number"] { width:65px; color:#eee; background:#252e25; border:1px solid #647061; padding:5px; }
+.audio-controls { display:flex; flex-wrap:wrap; align-items:center; gap:8px; border-top:1px solid var(--line); padding-top:10px; }
+.audio-controls span { font-size:11px; color:var(--muted); }
+#live-panel #talk { min-width:154px; touch-action:none; user-select:none; -webkit-user-select:none; }
+#live-panel #talk[data-state="talking"] { color:#191d16; background:#efaa6b; border-color:#efaa6b; }
+#live-panel #talk[data-state="requesting"] { border-color:var(--amber); }
+#viewer-error,.playback-error { color:#f6b39e; font-size:12px; line-height:1.5; margin:6px 0; }
+.telemetry { font:10px/1.6 'SFMono-Regular',Consolas,monospace; color:var(--muted); margin:4px 0; overflow-wrap:anywhere; }
+#audio-sinks { height:0; overflow:hidden; }
+#bottom-container { min-height:340px; height:42vh; border-top:1px solid var(--line); background:var(--paper); }
+#left-panel { flex:1.2; min-width:0; }
+#right-panel { flex:1; min-width:0; }
+.column-header { display:block; margin:0; padding:12px 18px; font:11px 'SFMono-Regular',Consolas,monospace; text-transform:uppercase; letter-spacing:.1em; border-bottom:1px solid var(--line); }
+.column-content { padding:14px 18px; }
+.map-content { padding:0; }
+.chat-input-container { background:var(--paper); }
+#chat-input { font-family:inherit; padding:10px; }
+.action-button,.phrase-section-header { border-color:var(--line); }
+#recordings-panel { border-top:2px solid var(--ink); padding:20px; }
+.library-heading { display:flex; align-items:center; justify-content:space-between; gap:16px; }
+.library-heading h2 { font:13px 'SFMono-Regular',Consolas,monospace; letter-spacing:.08em; }
+#recordings-panel .camera-note { color:#53604e; max-width:110ch; }
+#recordings-panel button { padding:8px 12px; border:1px solid var(--line); background:#e5e2d5; color:var(--ink); }
+#library-status { font:12px/1.6 'SFMono-Regular',Consolas,monospace; }
+.library-grid { display:grid; grid-template-columns:minmax(220px,1fr) minmax(0,3fr); gap:20px; }
+#library-list { display:flex; flex-direction:column; gap:6px; max-height:600px; overflow:auto; }
+.recording-item { text-align:left; display:flex; flex-direction:column; gap:6px; }
+.recording-item strong { text-transform:uppercase; font-size:12px; }
+.recording-item span { font-size:11px; }
+#library-detail { min-width:0; }
+#library-detail h3 { font-size:13px; text-transform:uppercase; }
+.asset-list { padding:0; list-style:none; }
+.asset-list li { display:flex; flex-wrap:wrap; gap:10px; align-items:center; padding:10px 0; border-top:1px solid var(--line); }
+.asset-download { color:#344c2d; font-size:12px; overflow-wrap:anywhere; text-underline-offset:3px; }
+#recordings-panel .telemetry { color:#53604e; }
+.saved-player { background:var(--surface); padding:12px; color:#eee; }
+.saved-player .video-stage { height:400px; }
+.saved-controls { display:flex; align-items:center; flex-wrap:wrap; gap:8px; margin:10px 0; }
+.saved-controls input { flex:1; min-width:100px; accent-color:var(--amber); }
+.saved-controls output { font:11px 'SFMono-Regular',Consolas,monospace; }
+#recordings-panel .saved-player button { background:#252e25; color:#e8eade; }
+#recordings-panel .saved-player button[aria-pressed="true"] { background:var(--amber); color:#141a16; }
+#recordings-panel .saved-player .camera-note { color:var(--muted); }
+[hidden] { display:none !important; }
+@media (min-width:1500px) { #video-container { grid-template-columns:330px minmax(0,1fr); } }
+@media (max-width:850px) {
+    .console-header { flex-wrap:wrap; gap:8px 20px; padding:12px; }
+    .console-header > span { display:none; }
+    .console-header a { margin-left:auto; }
+    #video-container { grid-template-columns:1fr; }
+    #live-panel { grid-row:1; border-left:0; padding:12px; }
+    #plot-panel { display:grid; grid-template-columns:1fr 1fr; gap:12px; }
+    #device-panel { grid-column:1/-1; }
+    .video-stage { min-height:240px; height:48vh; }
+    #bottom-container { flex-direction:column; height:auto; }
+    #left-panel { min-height:350px; max-height:65vh; }
+    #right-panel { height:320px; flex:none; }
+    #recordings-panel { padding:12px; }
+    .library-grid { grid-template-columns:1fr; }
+    #library-list { max-height:240px; }
+}
+@media (prefers-reduced-motion:reduce) { *,*::before,*::after { animation:none !important; transition:none !important; scroll-behavior:auto !important; } }
+.management { border-top:1px solid var(--line); margin-top:12px; padding-top:10px; }
+#device-panel .management summary { border:0; padding:4px 0; color:var(--amber); font-size:11px; }
+.management button { margin:3px 0; background:#252e25; color:#eee; border:1px solid var(--line); padding:7px; font-size:11px; }
+.management input { width:100%; }
+#phone-diagnostics { font:10px/1.5 'SFMono-Regular',Consolas,monospace; max-height:220px; overflow:auto; white-space:pre-wrap; overflow-wrap:anywhere; }
+@media (min-width:851px) {
+    #video-container { height:clamp(560px,65vh,760px); min-height:0; }
+    #plot-panel { overflow-y:auto; }
+    #live-panel { min-height:0; }
+    #live-panel .video-stage { height:auto; flex:1; min-height:180px; }
+}
+@media (max-width:850px) {
+    .viewer-toolbar .section-tag { flex:1; }
+    #viewer-state { order:4; flex-basis:100%; }
+}
+/* Saved recording instruments share the console's amber / sage hierarchy. */
+.saved-timeline { border-top:1px solid var(--line); margin-top:18px; padding-top:14px; }
+.timeline-heading { display:flex; flex-wrap:wrap; align-items:center; gap:10px; justify-content:space-between; }
+.timeline-heading h4 { margin:0; font:11px 'SFMono-Regular',Consolas,monospace; letter-spacing:.08em; text-transform:uppercase; color:var(--amber); }
+.timeline-heading label { font-size:11px; color:var(--muted); }
+.timeline-heading input { width:66px; background:#252e25; color:#eee; border:1px solid #647061; padding:6px; margin-left:5px; }
+.timeline-caveat,.timeline-notice { font:11px/1.6 'SFMono-Regular',Consolas,monospace; color:#bac3b5; margin:8px 0; overflow-wrap:anywhere; }
+.timeline-notice[data-truncated="true"] { border-left:2px solid var(--amber); padding-left:8px; color:#f1cd89; }
+.timeline-readouts { display:grid; grid-template-columns:1fr 1fr; gap:12px; margin:12px 0; }
+.timeline-readouts p { margin:0; padding:10px 0; border-top:1px solid var(--line); font:11px/1.5 'SFMono-Regular',Consolas,monospace; color:#c5cebf; }
+.timeline-readouts strong { display:block; color:#f1eee2; font-size:22px; font-weight:500; font-variant-numeric:tabular-nums; margin:3px 0; }
+.timeline-readouts span { display:block; color:var(--muted); font-size:10px; }
+.timeline-graph { margin-top:10px; }
+.timeline-graph-label { display:flex; justify-content:space-between; gap:8px; font:10px/1.5 'SFMono-Regular',Consolas,monospace; color:#bdc8b7; }
+.timeline-graph-label output { color:var(--amber); }
+.timeline-graph svg { display:block; width:100%; height:74px; background:#0e140f; cursor:crosshair; }
+.timeline-grid { stroke:#64706150; stroke-width:1; fill:none; }
+.timeline-graph [data-cursor] { stroke:#f2eee2; }
+.timeline-graph [data-markers] { stroke:#cbbbdf; stroke-width:2; fill:none; vector-effect:non-scaling-stroke; }
+.timeline-scale { display:flex; justify-content:space-between; font:10px/1.5 'SFMono-Regular',Consolas,monospace; color:var(--muted); margin:5px 0 14px; }
+.timeline-scale output { color:#eee; }
+.timeline-event-heading { display:flex; align-items:center; flex-wrap:wrap; gap:6px; }
+.timeline-event-heading strong { font:10px 'SFMono-Regular',Consolas,monospace; margin-right:auto; }
+#recordings-panel .saved-timeline button { font-size:10px; padding:6px 8px; }
+.timeline-events { padding:0; margin:8px 0 0; list-style:none; display:flex; flex-direction:column; gap:4px; }
+.timeline-events li { font:11px/1.5 'SFMono-Regular',Consolas,monospace; color:#bdc8b7; overflow-wrap:anywhere; }
+.timeline-events button { width:100%; text-align:left; overflow-wrap:anywhere; }
+@media (max-width:550px) { .timeline-readouts { gap:8px; } .timeline-readouts strong { font-size:18px; } .timeline-heading label { width:100%; } }
+.preview-compatibility { padding:12px; margin:12px 0; border:1px solid var(--line); border-left:3px solid var(--amber); }
+.preview-compatibility h4 { margin:0 0 6px; font:11px 'SFMono-Regular',Consolas,monospace; text-transform:uppercase; letter-spacing:.06em; }
+.preview-compatibility p { font-size:11px; line-height:1.6; margin:6px 0; max-width:95ch; }
+.preview-compatibility [data-compat-status] { font:11px/1.6 'SFMono-Regular',Consolas,monospace; overflow-wrap:anywhere; }
+.preview-compatibility button { margin:6px 8px 0 0; }

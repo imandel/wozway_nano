@@ -45,7 +45,9 @@ export type LogEntryType =
   | 'speech_event'
   | 'video_segment'
   | 'device_event'
-  | 'mediamtx_hook';
+  | 'mediamtx_hook'
+  | 'preview_capture'
+  | 'device_management';
 
 /** Base fields present on every log entry */
 interface LogEntryBase {
@@ -79,6 +81,8 @@ export interface StreamLifecycleEntry extends LogEntryBase, Partial<DeviceOrigin
   stream_start_time?: number | null;   // Phone's streamStartTime (epoch ms)
   clock_offset?: number | null;        // server_timestamp - stream_start_time
   camera_state?: string;
+  master_recording_id?: string;
+  camera_timestamp_native?: number;
   error_message?: string;
 }
 
@@ -116,6 +120,7 @@ export interface SessionEndEntry extends LogEntryBase {
 }
 
 export type LogEntry =
+  | { type: 'preview_capture' | 'device_management'; server_timestamp: number; [key: string]: any }
   | SessionEndEntry
   | SessionHeaderEntry
   | SensorLogEntry
@@ -162,6 +167,8 @@ export interface DeviceState {
   streamStartTime?: number | null;  // Epoch ms for this publication's first delivered camera frame
   cameraTimestampMs?: number;       // Camera clock sync anchor
   micRoute?: 'phone' | 'bluetooth' | 'wired';
+  session?: 'idle' | 'starting' | 'active' | 'ending' | 'error';
+  masterRecordingId?: string;
   cameraBattery?: number | null;    // 0-100, null if unknown
   phoneBattery?: number | null;            // 0-100
   error?: string;                   // Error message if stream state is 'error'
@@ -190,12 +197,27 @@ export type CommandAction =
   | 'stop_stream'
   | 'stop_service'
   | 'shutdown_camera'
+  | 'refresh_camera'
+  | 'read_camera_clock'
+  | 'list_camera_files'
+  | 'list_recordings'
+  | 'set_recording_profile'
+  | 'sync_recordings'
+  | 'cancel_ingest'
+  | 'reboot_phone'
+  | 'collect_diagnostics'
+  | 'update_app'
+  | 'set_volume'
   | 'speak';
 
 export interface Command {
   type: 'command';
   action: CommandAction;
   text?: string;  // Required for 'speak' action
+  profile?: '8k30' | '5.7k30' | '5.7k60';
+  offset?: number;
+  percent?: number;
+  releaseId?: string;
 }
 
 // =============================================================================

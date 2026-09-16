@@ -1,0 +1,234 @@
+import { createPackedViewer, bindProjectionControls, projectionControls } from './packed-viewer.js';
+import { createSavedTimeline } from './timeline.js';
+
+// Only server-returned same-origin library routes are eligible media/download URLs.
+export function libraryAssetURL(value, origin = window.location.origin) {
+    if (typeof value !== 'string') throw new Error('Invalid asset URL');
+    const url = new URL(value, origin);
+    if (url.origin !== origin || !url.pathname.startsWith('/api/library/') || url.username || url.password || url.hash || [...url.searchParams].some(([k, v]) => k !== 'download' || v !== '1')) throw new Error('Unsafe asset URL');
+    return url.pathname + url.search;
+}
+export function isPlayablePreview(file) {
+    return file.kind === 'preview' && file.browserPlayable === true && file.mime?.startsWith('video/') && !/\.insv$/i.test(file.name);
+}
+export function previewPlaybackError(mediaError, cause) {
+    if ([3, 4].includes(mediaError?.code) || cause?.name === 'NotSupportedError') return 'This browser cannot decode the preview format, or the media is damaged. Try a browser with the required video/audio codecs or download the preview. Native SD .insv is download-only.';
+    if (cause?.name === 'NotAllowedError') return 'Playback permission blocked. Press Play / unlock audio and check browser playback permissions.';
+    return 'Preview unavailable or read session expired. Unlock / refresh to retry, or download the preview. SD .insv is not browser playable.';
+}
+export function previewCodecType(file) {
+    if (file.mime === 'video/mp4') return 'video/mp4; codecs="avc1.42E01F, mp4a.40.2"';
+    if (file.mime === 'video/webm') return 'video/webm; codecs="vp8, opus"';
+    return file.mime || '';
+}
+export function supportsPreview(file, probe) {
+    return isPlayablePreview(file) && !!probe.canPlayType(previewCodecType(file));
+}
+function waitForPoll(ms, signal) {
+    return new Promise((resolve, reject) => {
+        if (signal.aborted) { reject(new DOMException('Cancelled', 'AbortError')); return; }
+        const stop = () => { clearTimeout(timer); reject(new DOMException('Cancelled', 'AbortError')); };
+        const timer = setTimeout(() => { signal.removeEventListener('abort', stop); resolve(); }, ms);
+        signal.addEventListener('abort', stop, { once: true });
+    });
+}
+export async function pollPreviewCompatibility(load, { signal, onUpdate, maxPolls = 24, wait = waitForPoll, now = Date.now } = {}) {
+    const deadline = now() + 120000;
+    for (let count = 0; count < Math.min(24, maxPolls); count++) {
+        if (signal.aborted) throw new DOMException('Cancelled', 'AbortError');
+        if (now() >= deadline) return 'paused';
+        await wait(Math.min(5000, deadline - now()), signal);
+        if (signal.aborted) throw new DOMException('Cancelled', 'AbortError');
+        if (now() >= deadline) return 'paused';
+        const record = await load(signal, Math.min(10000, deadline - now()));
+        if (signal.aborted) throw new DOMException('Cancelled', 'AbortError');
+        onUpdate(record);
+        const state = record.compatibility?.status;
+        if (!['queued','running'].includes(state)) return state || 'unknown';
+    }
+    return 'paused';
+}
+async function compatibilityRequest(url, method, key, parentSignal, timeout = 10000) {
+    const controller = new AbortController(), abort = () => controller.abort();
+    parentSignal.addEventListener('abort', abort, { once: true });
+    const timer = setTimeout(abort, timeout);
+    try {
+        if (parentSignal.aborted) throw new DOMException('Cancelled', 'AbortError');
+        const response = await fetch(url, { method, headers: { Authorization: `Bearer ${key}` }, credentials: 'same-origin', cache: 'no-store', signal: controller.signal });
+        if (!response.ok) throw new Error(response.status === 401 || response.status === 403 ? 'Rig authorization refused. Re-enter the key and refresh.' : `Compatibility request failed (HTTP ${response.status}). Original recording unchanged.`);
+        return await response.json();
+    } finally { clearTimeout(timer); parentSignal.removeEventListener('abort', abort); }
+}
+function createCompatibilityPanel(root, initialRecord, key, onDetail) {
+    const base = `/api/library/${encodeURIComponent(initialRecord.id)}`;
+    root.className = 'preview-compatibility';
+    root.innerHTML = `<h4>Browser-compatible copy</h4><p>Explicit, bounded server conversion to packed VP8 / Opus WebM. The original MP4 is retained. One saved copy, no live-stream change. Limit: 2 GiB / 1 hour source.</p><p data-compat-status role="status"></p><button data-prepare>Prepare compatible copy</button><button data-refresh>Refresh status</button>`;
+    const status = root.querySelector('[data-compat-status]'), prepare = root.querySelector('[data-prepare]'), refresh = root.querySelector('[data-refresh]');
+    let record = initialRecord, disposed = false, operation = new AbortController();
+    const replaceOperation = () => { operation.abort(); operation = new AbortController(); return operation.signal; };
+    function render() {
+        const state = record.compatibility?.status;
+        status.textContent = state ? `Compatibility copy: ${state}${record.compatibility?.phase ? ` / ${String(record.compatibility.phase).slice(0,40)}` : ''}${record.compatibility?.error ? ` · ${String(record.compatibility.error).slice(0,300)}` : ''}.` : 'Not requested. Prepare only if this browser cannot play the original.';
+        prepare.disabled = ['queued','running','ready'].includes(state);
+        prepare.textContent = ['failed','interrupted'].includes(state) ? 'Retry compatible copy' : state === 'ready' ? 'Compatible copy ready' : 'Prepare compatible copy';
+    }
+    async function watch(signal) {
+        if (!['queued','running'].includes(record.compatibility?.status)) return;
+        try {
+            const outcome = await pollPreviewCompatibility((s,timeout) => compatibilityRequest(base,'GET',key,s,timeout), { signal, onUpdate: fresh => { if (disposed || signal.aborted) return; record = fresh; onDetail(fresh); render(); } });
+            if (!disposed && !signal.aborted && outcome === 'paused') status.textContent += ' Automatic checks paused after two minutes. Use Refresh status; conversion may continue on the server.';
+        } catch { if (!disposed && !signal.aborted) status.textContent += ' Status checks stopped (network/timeout). Use Refresh status.'; }
+    }
+    prepare.onclick = async () => {
+        const signal = replaceOperation(); prepare.disabled = true; refresh.disabled = true; status.textContent = 'Requesting compatibility conversion…';
+        try {
+            // POST is always explicit and Bearer-authenticated. The read-only cookie cannot authorize conversion.
+            const result = await compatibilityRequest(`${base}/compatibility`,'POST',key,signal);
+            if (disposed || signal.aborted) return;
+            record = { ...record, compatibility: result.compatibility }; render();
+            if (record.compatibility?.status === 'ready') {
+                const fresh = await compatibilityRequest(base,'GET',key,signal);
+                if (disposed || signal.aborted) return; record = fresh; onDetail(fresh); render();
+            } else void watch(signal);
+        } catch (error) { if (!disposed && !signal.aborted) { render(); status.textContent = error.name === 'AbortError' ? 'Request timed out; outcome unknown. Refresh status before retrying.' : error.message; } }
+        finally { if (!disposed && !signal.aborted) refresh.disabled = false; }
+    };
+    refresh.onclick = async () => {
+        const signal = replaceOperation(); refresh.disabled = true; prepare.disabled = true;
+        try {
+            const fresh = await compatibilityRequest(base,'GET',key,signal);
+            if (disposed || signal.aborted) return; record = fresh; onDetail(fresh); render(); void watch(signal);
+        } catch (error) { if (!disposed && !signal.aborted) { render(); status.textContent = error.name === 'AbortError' ? 'Status request timed out. Try Refresh status.' : error.message; } }
+        finally { if (!disposed && !signal.aborted) refresh.disabled = false; }
+    };
+    render(); void watch(operation.signal);
+    return { dispose() { disposed = true; operation.abort(); prepare.onclick = null; refresh.onclick = null; prepare.disabled = true; refresh.disabled = true; status.textContent += ' Checks stopped; reopen the recording to resume.'; } };
+}
+
+export function createLibraryPanel(root, getKey) {
+    const list = root.querySelector('#library-list'), detail = root.querySelector('#library-detail'), status = root.querySelector('#library-status');
+    let epoch = 0, request = null, player = null, compatibilityPanel = null, disposed = false, authQueue = Promise.resolve(), sessionKey = '';
+    const codecProbe = document.createElement('video'); // Capability query only: no source, attach or playback.
+    const events = new AbortController();
+    const node = (tag, text, className) => { const n = document.createElement(tag); if (text) n.textContent = text; if (className) n.className = className; return n; };
+    function cleanupPlayer() { player?.dispose(); player = null; }
+    function reset() {
+        ++epoch; request?.abort(); compatibilityPanel?.dispose(); compatibilityPanel = null; cleanupPlayer(); detail.replaceChildren(); list.replaceChildren();
+        status.textContent = 'Library locked. Refresh to authorize playback.';
+        // Serialize exchange/revocation so a late Set-Cookie cannot resurrect a stale key's session.
+        const old = sessionKey; sessionKey = '';
+        if (old) authQueue = authQueue.catch(() => {}).then(() => fetch('/api/library/playback-session', { method: 'DELETE', headers: { Authorization: `Bearer ${old}` }, credentials: 'same-origin', cache: 'no-store', keepalive: true })).catch(() => {});
+    }
+    async function authorize(key, current) {
+        sessionKey = key;
+        authQueue = authQueue.catch(() => {}).then(async () => {
+            if (current !== epoch || disposed) return;
+            const res = await fetch('/api/library/playback-session', { method: 'POST', headers: { Authorization: `Bearer ${key}` }, credentials: 'same-origin', cache: 'no-store' });
+            if (!res.ok) throw new Error('Library authorization failed. Check rig key and same-origin server configuration.');
+        });
+        await authQueue;
+    }
+    async function json(path, signal, key) {
+        const res = await fetch(path, { headers: { Authorization: `Bearer ${key}` }, signal, cache: 'no-store', credentials: 'same-origin' });
+        if (!res.ok) throw new Error(res.status === 401 ? 'Library access expired or key is incorrect. Unlock / refresh to retry.' : 'Library request failed; originals remain unchanged.');
+        return res.json();
+    }
+    function assetLink(file, text = file.name) {
+        const a = node('a', text); a.href = libraryAssetURL(file.downloadUrl || file.url); a.className = 'asset-download'; a.setAttribute('download', ''); return a;
+    }
+    function showPlayer(file, record) {
+        cleanupPlayer(); detail.querySelector('.saved-player')?.remove();
+        const section = node('section', null, 'saved-player'), video = node('video'), canvas = node('canvas');
+        video.playsInline = true; video.preload = 'metadata'; video.className = 'decoder-source';
+        canvas.tabIndex = 0; canvas.setAttribute('aria-label', 'Saved preview projection. Sphere: drag / arrow keys, plus and minus to zoom.');
+        const stage = node('div', null, 'video-stage'); stage.append(video, canvas);
+        const controls = node('div', null, 'saved-controls');
+        const play = node('button', 'Play / unlock audio'), mute = node('button', 'Mute'), seek = node('input'), time = node('output', '0:00'), error = node('p', '', 'playback-error');
+        error.setAttribute('role', 'alert'); seek.type = 'range'; seek.min = '0'; seek.max = '0'; seek.step = '.1'; seek.value = '0'; seek.setAttribute('aria-label', 'Recording position'); seek.disabled = true;
+        controls.append(play, mute, seek, time);
+        const projectionRoot = node('div'); projectionRoot.innerHTML = projectionControls();
+        const timelineRoot = node('section'); timelineRoot.setAttribute('aria-label', 'Saved preview sensor and event timeline');
+        section.append(stage, controls, projectionRoot, error, timelineRoot); detail.prepend(section);
+        const timeline = createSavedTimeline({ root: timelineRoot, video, record, key: getKey(), resolveURL: libraryAssetURL });
+        let renderer, unbind = () => {};
+        const controller = new AbortController(), on = (target, event, fn) => target.addEventListener(event, fn, { signal: controller.signal });
+        try {
+            renderer = createPackedViewer(video, canvas, { onError: text => { error.textContent = text; } });
+            unbind = bindProjectionControls(projectionRoot, renderer);
+            if (file.projection !== 'dual-fisheye') { projectionRoot.hidden = true; error.textContent = 'Unknown projection: showing raw video only.'; }
+            video.src = libraryAssetURL(file.url);
+        } catch { error.textContent = 'Preview projection unavailable; download the preview instead.'; }
+        on(play, 'click', async () => { if (!video.paused) video.pause(); else try { await video.play(); error.textContent = ''; } catch (cause) { error.textContent = previewPlaybackError(video.error, cause); } });
+        on(video, 'play', () => { play.textContent = 'Pause'; }); on(video, 'pause', () => { play.textContent = 'Play / unlock audio'; });
+        on(mute, 'click', () => { video.muted = !video.muted; mute.textContent = video.muted ? 'Unmute' : 'Mute'; });
+        const duration = () => { if (Number.isFinite(video.duration)) { seek.max = String(video.duration); seek.disabled = false; } };
+        on(video, 'loadedmetadata', duration); on(video, 'durationchange', duration);
+        on(video, 'timeupdate', () => { seek.value = String(video.currentTime); time.textContent = `${Math.floor(video.currentTime/60)}:${String(Math.floor(video.currentTime%60)).padStart(2,'0')} / ${Number.isFinite(video.duration) ? `${Math.floor(video.duration/60)}:${String(Math.floor(video.duration%60)).padStart(2,'0')}` : '—'}`; });
+        on(seek, 'input', () => { timeline.seekTo(Number(seek.value)); });
+        on(video, 'error', () => { error.textContent = previewPlaybackError(video.error); });
+        player = { dispose() { timeline.dispose(); controller.abort(); unbind(); renderer?.dispose(); video.pause(); video.removeAttribute('src'); video.load(); section.remove(); } };
+    }
+    async function select(item) {
+        request?.abort(); compatibilityPanel?.dispose(); compatibilityPanel = null;
+        request = new AbortController(); const current = ++epoch, key = getKey(); cleanupPlayer(); detail.replaceChildren();
+        status.textContent = 'Loading recording…';
+        try {
+            const record = await json(`/api/library/${encodeURIComponent(item.id)}`, request.signal, key);
+            if (current !== epoch || disposed) return;
+            detail.append(node('h3', `${record.kind || item.kind} / ${record.status || item.status}`));
+            if (record.error) { const warning = node('p', `Capture error: ${String(record.error).slice(0, 400)}`, 'playback-error'); warning.setAttribute('role', 'alert'); detail.append(warning); }
+            const alignment = node('p', 'Preview alignment is approximate. Native camera clock units are not calibrated; no frame-exact master/sensor alignment is implied.', 'camera-note'); detail.append(alignment);
+            const files = node('ul', null, 'asset-list');
+            const renderFiles = fresh => {
+                if (current !== epoch || disposed) return;
+                files.replaceChildren();
+                const sorted = [...(fresh.files || [])].sort((a,b) => Number(b.id === 'compatibility') - Number(a.id === 'compatibility'));
+                for (const file of sorted) {
+                    const li = node('li'); li.append(assetLink(file), node('span', ` ${file.kind} · ${(Number(file.size)/1024**2).toFixed(1)} MiB`, 'telemetry'));
+                    if (isPlayablePreview(file)) {
+                        const supported = supportsPreview(file, codecProbe), button = node('button', file.id === 'compatibility' ? 'Play compatible copy' : 'Play original preview');
+                        button.disabled = !supported;
+                        button.onclick = () => showPlayer(file, fresh); li.append(button);
+                        if (!supported) li.append(node('span', 'This browser reports no support for these video/audio codecs. Download the original or prepare a compatible copy below.', 'camera-note'));
+                    } else if (file.kind === 'original') li.append(node('span', ' Original only · download for Insta360 / native tools', 'camera-note'));
+                    files.append(li);
+                }
+                if (!files.childElementCount) files.append(node('li', 'No finalized files available yet.'));
+            };
+            renderFiles(record); detail.append(files);
+            if (record.kind === 'preview' && (record.files || []).some(f => f.id === 'video' && f.mime === 'video/mp4' && isPlayablePreview(f))) {
+                const compatibilityRoot = node('section'); detail.append(compatibilityRoot);
+                compatibilityPanel = createCompatibilityPanel(compatibilityRoot, record, key, renderFiles);
+            }
+            if (record.metadataUrl) detail.append(assetLink({ url: record.metadataUrl }, 'Download association / alignment metadata'));
+            for (const session of record.sessions || []) {
+                if (session.logUrl) { const line = node('p'); line.append(assetLink({ url: `${libraryAssetURL(session.logUrl)}?download=1` }, 'Download associated sensor / event log')); detail.append(line); }
+            }
+            for (const preview of record.previews || []) { if (preview.id === record.id) continue; const b = node('button', `Associated preview · ${preview.status}`); b.onclick = () => void select(preview); detail.append(b); }
+            status.textContent = `Selected ${item.kind} · ${item.status}. Downloads stream directly to the browser.`;
+        } catch (e) { if (current === epoch && !disposed) status.textContent = e.message || 'Recording unavailable.'; }
+    }
+    async function refresh(offset = 0) {
+        request?.abort(); compatibilityPanel?.dispose(); compatibilityPanel = null;
+        request = new AbortController(); const current = ++epoch, key = getKey();
+        if (!key) { status.textContent = 'Enter a rig key in Device, then unlock the library.'; return; }
+        if (!offset) { cleanupPlayer(); detail.replaceChildren(); list.replaceChildren(); }
+        status.textContent = 'Authorizing read-only library…';
+        try {
+            await authorize(key, current);
+            if (current !== epoch || disposed) return;
+            const page = await json(`/api/library?offset=${offset}`, request.signal, key);
+            if (current !== epoch || disposed) return;
+            list.querySelector('[data-more]')?.remove();
+            for (const item of page.items || []) {
+                const b = node('button', null, 'recording-item'); const when = new Date(item.createdAt);
+                b.append(node('strong', `${item.kind} / ${item.status}`), node('span', `${Number.isNaN(when.valueOf()) ? 'Time unavailable' : when.toLocaleString()} · ${item.streamId || 'stream unknown'}`));
+                b.onclick = () => void select(item); list.append(b);
+            }
+            if (page.nextOffset != null) { const more = node('button', 'Load more'); more.dataset.more = ''; more.onclick = () => void refresh(page.nextOffset); list.append(more); }
+            status.textContent = `${list.childElementCount ? 'Select a recording.' : 'No recordings indexed.'} ${page.capture?.configured ? 'Preview recorder configured.' : 'Preview recording is NOT configured.'}${page.capture?.error ? ' Preview capture reports an error; inspect server diagnostics.' : ''}`;
+        } catch (e) { if (current === epoch && !disposed) status.textContent = e.message || 'Library unavailable.'; }
+    }
+    root.querySelector('#library-refresh').addEventListener('click', () => void refresh(), { signal: events.signal });
+    return { reset, dispose() { disposed = true; reset(); events.abort(); } };
+}

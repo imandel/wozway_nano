@@ -1,4 +1,12 @@
 import { liveKitFromEnv, mintToken } from './livekit';
+import { WebhookReceiver } from 'livekit-server-sdk';
+import { PreviewCapture, sdkEgress } from './egress';
+import { RecordingLibrary } from './library';
+import { CompatibilityCopies } from './compatibility';
+import { LegacyLibrary } from './legacy-library';
+import { deviceRelease } from './device-releases';
+import { MasterArchive, MASTER_CHUNK, boundedBody, validRecording, HttpError } from './masters';
+import { validCameraStatus } from './camera-status';
 import { sharedSecretOk } from './auth';
 import type {
     ConnectionInfo,
@@ -38,6 +46,8 @@ const sessions = new Sessions(config.recordingsPath);
 const streamSessions = sessions.active;
 const deviceStates = new Map<string, { state: DeviceState; receivedAt: number }>();
 const latestSensors = new Map<string, OutgoingMessage>();
+const cameraStatuses = new Map<string, { data: any; receivedAt: number }>();
+const masterArchive = new MasterArchive(Bun.env.MASTER_RECORDINGS_PATH ?? join(config.recordingsPath, 'masters'));
 let connectionCounter = 0;
 
 // Track devices and wizards per stream
@@ -46,6 +56,19 @@ const wizardConnections = new Map<string, Set<any>>(); // streamId -> set of wiz
 
 const liveKit = liveKitFromEnv(Bun.env);
 const sharedSecret = Bun.env.WIZARD_SHARED_SECRET || null;
+const previewRoot = Bun.env.PREVIEW_RECORDINGS_PATH ?? join(config.recordingsPath, 'previews');
+const capture = liveKit && sharedSecret && Bun.env.LIVEKIT_EGRESS_ENABLED === '1'
+    ? new PreviewCapture(previewRoot, Bun.env.EGRESS_OUTPUT_PATH ?? resolve(previewRoot), sdkEgress(liveKit, Bun.env.LIVEKIT_API_URL), async p => {
+        broadcastToWizards(p.streamId, { type: 'preview_capture', preview: p, timestamp: Date.now() });
+        if (p.sessionId) await sessions.notePreview(p.streamId,p.sessionId, { type: 'preview_capture', server_timestamp: Date.now(),
+            preview_id: p.id, status: p.status, error: p.error, egress_id: p.egressId, master_recording_id:p.masterRecordingId,
+            stream_start_time:p.streamStartTime, egress_started_at_ns:p.startedAt, egress_ended_at_ns:p.endedAt });
+    }) : null;
+const webhookReceiver = liveKit ? new WebhookReceiver(liveKit.apiKey, liveKit.apiSecret) : null;
+const compatibility = new CompatibilityCopies(previewRoot,{ffmpeg:Bun.env.FFMPEG_PATH,ffprobe:Bun.env.FFPROBE_PATH});
+const library = new RecordingLibrary(config.recordingsPath, Bun.env.MASTER_RECORDINGS_PATH ?? join(config.recordingsPath, 'masters'), previewRoot, capture, sharedSecret, Bun.env.WIZARD_PUBLIC_ORIGIN, compatibility);
+const legacyLibrary = new LegacyLibrary(config.recordingsPath,library.auth,listSessions,getSessionData,findSessionFiles);
+function previewFailure(error: unknown) { console.error('Preview capture unavailable (SD untouched):', error); }
 
 // Heartbeat tracking
 const lastHeartbeat = new Map<any, number>(); // ws -> timestamp
@@ -128,6 +151,8 @@ function sendSnapshot(ws: any, streamId: string): void {
         type: 'state_snapshot', streamId, deviceConnected: deviceConnections.has(streamId),
         deviceState: cached?.state ?? null, stateReceivedAt: cached?.receivedAt ?? null,
         sensor: latestSensors.get(streamId) ?? null,
+        cameraStatus: cameraStatuses.get(streamId)?.data ?? null,
+        cameraStatusAgeMs: cameraStatuses.has(streamId) ? Date.now() - cameraStatuses.get(streamId)!.receivedAt : null,
         session: session ? { sessionId: session.sessionId, streamStartTime: session.streamStartTime } : null,
         timestamp: Date.now(),
     });
@@ -184,6 +209,36 @@ async function handleDeviceMessage(ws: any, connInfo: ConnectionInfo, data: any)
         return;
     }
 
+    if (data.type === 'camera_status' && sharedSecret && validCameraStatus(data)) {
+        cameraStatuses.set(streamId, { data, receivedAt: Date.now() });
+        broadcastToWizards(streamId, data);
+        return;
+    }
+    if (data.type === 'recording_manifest' && sharedSecret && validRecording(data.record) && data.record.streamId === streamId) {
+        try { await masterArchive.note(data.record); }
+        catch { sendMessage(ws, { type: 'error', message: 'Recording metadata persistence failed; phone journal retained', timestamp: Date.now() }); }
+        return;
+    }
+
+    if (sharedSecret && (data.type === 'diagnostics' || data.type === 'management_result')) {
+        const actions = ['reboot_phone','collect_diagnostics','update_app','set_volume'];
+        let safe: any;
+        if (data.type === 'management_result' && actions.includes(data.action) && ['accepted','completed','refused','failed'].includes(data.status) && typeof data.code === 'string' && /^[A-Za-z0-9_-]{1,100}$/.test(data.code)) {
+            safe = { type: data.type, action: data.action, status: data.status, code: data.code };
+        } else if (data.type === 'diagnostics' && data.diagnostics && typeof data.diagnostics === 'object') {
+            const d = data.diagnostics;
+            if (Number.isSafeInteger(d.versionCode) && typeof d.deviceOwner === 'boolean' && ['cameraPhase','mediaPhase','sessionPhase'].every(k => typeof d[k] === 'string' && /^[A-Za-z0-9_-]{1,80}$/.test(d[k])) && Array.isArray(d.events) && d.events.length <= 256 && d.events.every((e: any) => Number.isSafeInteger(e.at) && typeof e.event === 'string' && /^[A-Za-z0-9_.:-]{1,120}$/.test(e.event)))
+                safe = { type: data.type, diagnostics: { versionCode:d.versionCode, deviceOwner:d.deviceOwner, cameraPhase:d.cameraPhase, mediaPhase:d.mediaPhase, sessionPhase:d.sessionPhase,
+                    ...(['phone','bluetooth','wired','unknown'].includes(d.micRoute) ? {micRoute:d.micRoute} : {}),
+                    ...(['auto','phone','bluetooth'].includes(d.configuredAudioRoute) ? {configuredAudioRoute:d.configuredAudioRoute} : {}),
+                    events:d.events.map((e:any)=>({at:e.at,event:e.event})) } };
+        }
+        if (!safe) { sendMessage(ws,{type:'error',message:'Invalid management event',timestamp:Date.now()}); return; }
+        const session = streamSessions.get(streamId);
+        if (session) await writeLogEntry(session,{type:'device_management',server_timestamp:Date.now(),data:safe});
+        broadcastToWizards(streamId,safe); return;
+    }
+
     // Device state updates
     if (data.type === 'device_state' && validateDeviceState(data)) {
         deviceStates.set(streamId, { state: { ...data }, receivedAt: Date.now() });
@@ -216,6 +271,8 @@ async function handleDeviceMessage(ws: any, connInfo: ConnectionInfo, data: any)
                 server_timestamp: Date.now(),
                 event: streamEvent,
                 camera_state: data.camera,
+                ...(data.masterRecordingId ? { master_recording_id: data.masterRecordingId } : {}),
+                ...(data.cameraTimestampMs !== undefined ? { camera_timestamp_native: data.cameraTimestampMs } : {}),
             };
 
             // Add device-origin fields when available
@@ -227,18 +284,24 @@ async function handleDeviceMessage(ws: any, connInfo: ConnectionInfo, data: any)
             // On stream going live, record the critical sync point
             if (data.stream === 'live' && data.streamStartTime) {
                 lifecycleEntry.stream_start_time = data.streamStartTime;
-                lifecycleEntry.clock_offset = Date.now() - data.streamStartTime;
+                // This is an anchor, not a clock-offset measurement. Server-now minus the
+                // first-frame phone time includes elapsed publication time and is NOT skew.
             }
 
             if (data.stream === 'error' && data.error) {
                 lifecycleEntry.error_message = data.error;
             }
 
-            writeLogEntry(session, lifecycleEntry);
+            await writeLogEntry(session, lifecycleEntry);
+            if (capture) await capture.bind(streamId, { sessionId: session.sessionId,
+                ...(data.masterRecordingId ? { masterRecordingId: data.masterRecordingId } : {}),
+                ...(session.streamStartTime ? { streamStartTime: session.streamStartTime } : {}) }).catch(previewFailure);
 
-            // End session when stream stops — JSONL files correspond to video sessions
-            if (data.stream === 'idle' || data.stream === 'error') {
-                sessions.end(session, 'device_' + data.stream);
+            // Publishing errors/control loss do not stop SD or finalize preview ownership.
+            // Android session=idle is explicit owned finalization; legacy idle retains its semantics.
+            if (data.stream === 'idle' && (data.session === undefined || data.session === 'idle')) {
+                if (capture) await capture.stop(streamId).catch(previewFailure);
+                sessions.end(session, 'device_idle');
             }
         }
 
@@ -339,8 +402,14 @@ function handleWizardMessage(ws: any, connInfo: ConnectionInfo, data: any): void
     if (validateCommand(data)) {
         console.log(`Command: ${data.action}${data.text ? ` "${data.text}"` : ''}`);
 
-        const command: Command = { type: 'command', action: data.action, ...(data.action === 'speak' ? { text: data.text } : {}) };
+        const command: Command = { type: 'command', action: data.action,
+            ...(data.action === 'speak' ? { text: data.text } : {}),
+            ...(data.action === 'set_recording_profile' ? { profile: data.profile } : {}),
+            ...(['list_camera_files','list_recordings'].includes(data.action) ? { offset: data.offset ?? 0 } : {}),
+            ...(data.action === 'set_volume' ? { percent: data.percent } : {}),
+            ...(data.action === 'update_app' ? { releaseId: data.releaseId } : {}) }; 
         const sent = sendToDevice(streamId, command);
+        if (sent && ['stop_stream','stop_service'].includes(data.action) && capture) void capture.stop(streamId).catch(previewFailure);
         if (!sent) {
             sendMessage(ws, {
                 type: 'error',
@@ -371,7 +440,7 @@ async function findSessionFiles(): Promise<{ dir: string; file: string; path: st
                 const fullPath = join(dirPath, entry.name);
                 if (entry.isDirectory()) {
                     await scanDir(fullPath);
-                } else if (entry.name.endsWith('_events.jsonl')) {
+                } else if (entry.isFile() && !entry.isSymbolicLink() && entry.name.endsWith('_events.jsonl')) {
                     results.push({ dir: dirPath, file: entry.name, path: fullPath });
                 }
             }
@@ -597,20 +666,26 @@ async function getSessionData(sessionId: string): Promise<any | null> {
 // =============================================================================
 
 await initializeRecordingsDirectory();
+await compatibility.ready;
+if (capture) {
+    await capture.ready; // corrupt/unreadable journal fails closed, never duplicates captures
+    for (const [stream,binding] of Object.entries(capture.bindings())) if (!binding.stopped)
+        await sessions.restore(stream,binding.sessionId,binding.streamStartTime);
+}
 
 const server = Bun.serve<WebSocketData, {}>({
     hostname: Bun.env.WIZARD_SERVER_HOST ?? '0.0.0.0',
     port: config.port,
-    maxRequestBodySize: 64 * 1024,
+    maxRequestBodySize: MASTER_CHUNK,
 
     async fetch(req, server) {
+        const response = await (async () => {
         const url = new URL(req.url);
 
         // WebSocket upgrade
         if (req.headers.get("upgrade") === "websocket") {
-            // Legacy deployments remain unchanged until configured. LiveKit deployments must
-            // configure the key for both control and media; tokens cannot bypass this boundary.
-            if ((sharedSecret || liveKit) && !sharedSecretOk(req, sharedSecret, true)) return new Response("Unauthorized", { status: 401 });
+            // Rig control always requires the configured key; HTTP library cookies never authorize it.
+            if (!sharedSecretOk(req, sharedSecret, true)) return new Response("Unauthorized", { status: 401 });
             const streamId = url.searchParams.get("stream");
             const type = url.searchParams.get("type") as 'device' | 'wizard' | null;
 
@@ -636,6 +711,27 @@ const server = Bun.serve<WebSocketData, {}>({
             return new Response("WebSocket upgrade failed", { status: 400 });
         }
 
+        if (url.pathname === '/hooks/livekit') {
+            if (!capture || !webhookReceiver) return Response.json({error:'Egress not configured'}, {status:503,headers:{'Cache-Control':'no-store'}});
+            try { await capture.webhook(req,webhookReceiver); return new Response('OK',{headers:{'Cache-Control':'no-store'}}); }
+            catch(e:any) { previewFailure(e); return Response.json({error:e instanceof HttpError ? e.message : 'Preview reconciliation failed'}, {status:e instanceof HttpError ? e.status : 503,headers:{'Cache-Control':'no-store'}}); }
+        }
+        if (url.pathname === '/api/library/legacy/sessions' || url.pathname.startsWith('/api/library/legacy/sessions/')) return legacyLibrary.handle(req);
+        if (url.pathname === '/api/library' || url.pathname.startsWith('/api/library/')) return library.handle(req);
+        if (url.pathname.startsWith('/api/device/releases/')) return deviceRelease(req,Bun.env.DEVICE_RELEASES_PATH,sharedSecret);
+
+        // Legacy HTTP hooks/status/session/bundles require Bearer, even on loopback: a local
+        // reverse proxy is not authentication. Library cookies authorize no administrative route.
+        const privateRoute = url.pathname.startsWith('/api/') || url.pathname.startsWith('/hooks/') || url.pathname === '/status';
+        if (privateRoute && !sharedSecretOk(req,sharedSecret)) return new Response('Unauthorized',{status:401,headers:{'Cache-Control':'no-store'}});
+
+        if (url.pathname.startsWith('/api/masters/')) {
+            // Whole-file verification can exceed the ordinary HTTP idle timeout for large masters.
+            // Authentication/body limits are enforced by the archive; clients bound this to 30 min.
+            if (req.method === 'POST' && url.pathname.endsWith('/complete')) server.timeout(req, 0);
+            return masterArchive.handle(req, sharedSecret);
+        }
+
         // =====================================================================
         // HTTP HOOK ENDPOINTS (called by MediaMTX via curl)
         // =====================================================================
@@ -643,7 +739,7 @@ const server = Bun.serve<WebSocketData, {}>({
         // Segment hook: POST /hooks/segment
         if (url.pathname === "/hooks/segment" && req.method === "POST") {
             try {
-                const payload = await req.json();
+                const payload = JSON.parse(new TextDecoder().decode(await boundedBody(req, 64 * 1024)));
                 if (!validateSegmentHook(payload, config.recordingsPath)) {
                     return new Response("Missing required fields", { status: 400 });
                 }
@@ -651,14 +747,14 @@ const server = Bun.serve<WebSocketData, {}>({
                 return new Response(handled ? "OK" : "No segment owner", { status: handled ? 200 : 409 });
             } catch (error) {
                 console.error("Invalid segment hook payload:", error);
-                return new Response("Segment hook failed", { status: error instanceof SyntaxError ? 400 : 500 });
+                return new Response("Segment hook failed", { status: error instanceof HttpError ? error.status : error instanceof SyntaxError ? 400 : 500 });
             }
         }
 
         // Stream hook: POST /hooks/stream
         if (url.pathname === "/hooks/stream" && req.method === "POST") {
             try {
-                const payload = await req.json();
+                const payload = JSON.parse(new TextDecoder().decode(await boundedBody(req, 64 * 1024)));
                 if (!validateStreamHook(payload)) {
                     return new Response("Missing required fields", { status: 400 });
                 }
@@ -666,7 +762,7 @@ const server = Bun.serve<WebSocketData, {}>({
                 return new Response(handled ? "OK" : "No publisher owner", { status: handled ? 200 : 409 });
             } catch (error) {
                 console.error("Invalid stream hook payload:", error);
-                return new Response("Stream hook failed", { status: error instanceof SyntaxError ? 400 : 500 });
+                return new Response("Stream hook failed", { status: error instanceof HttpError ? error.status : error instanceof SyntaxError ? 400 : 500 });
             }
         }
 
@@ -689,7 +785,7 @@ const server = Bun.serve<WebSocketData, {}>({
             if (!validStreamId(stream)) return Response.json({ error: "Invalid stream" }, { status: 400 });
             const publisher = url.pathname === "/api/publish-credentials";
             const identity = publisher ? "phone" : `wizard-${crypto.randomUUID()}`;
-            const token = mintToken(liveKit, { identity, room: stream, publish: publisher ? ["camera", "microphone"] : ["microphone"] });
+            const token = await mintToken(liveKit, { identity, room: stream, publish: publisher ? ["camera", "microphone"] : ["microphone"] });
             return Response.json({ url: liveKit.url, token, room: stream, identity }, { headers: { 'Cache-Control': 'no-store' } });
         }
 
@@ -697,9 +793,6 @@ const server = Bun.serve<WebSocketData, {}>({
         if (url.pathname === "/health") {
             return Response.json({
                 status: "ok",
-                connections: connections.size,
-                devices: deviceConnections.size,
-                sessions: streamSessions.size,
                 timestamp: Date.now()
             });
         }
@@ -821,6 +914,9 @@ const server = Bun.serve<WebSocketData, {}>({
         }
 
         return new Response("Not Found", { status: 404 });
+        })();
+        if (response) { response.headers.set('Cache-Control','no-store'); response.headers.set('X-Content-Type-Options','nosniff'); }
+        return response;
     },
 
     websocket: {
@@ -854,6 +950,7 @@ const server = Bun.serve<WebSocketData, {}>({
                 deviceConnections.set(streamId, ws);
                 deviceStates.delete(streamId);
                 latestSensors.delete(streamId);
+                cameraStatuses.delete(streamId);
                 if (session) session.device = ws;
 
                 // Log device connection (only if session already exists)
@@ -962,6 +1059,7 @@ const server = Bun.serve<WebSocketData, {}>({
                     // until an explicit stop or a new streamStartTime is observed.
                     deviceStates.delete(streamId);
                     latestSensors.delete(streamId);
+                    cameraStatuses.delete(streamId);
                 }
 
             } else if (type === 'wizard') {
@@ -988,11 +1086,19 @@ const server = Bun.serve<WebSocketData, {}>({
 // =============================================================================
 
 startHeartbeatChecker();
+if (capture) {
+    const reconcile = () => void capture.reconcile().catch(previewFailure);
+    reconcile(); setInterval(reconcile, 15_000).unref();
+}
 for (const signal of ['SIGINT', 'SIGTERM'] as const) process.on(signal, async () => {
+    const compatibilityStop = compatibility.shutdown(); // stops only our derivative child; never Egress/SD
     // Bounded: a socket the server closed for heartbeat timeout was observed to make
     // server.stop(true) never resolve. Logs are flushed regardless, then exit.
     await Promise.race([server.stop(true), Bun.sleep(2000)]);
+    await Promise.race([compatibilityStop, Bun.sleep(3000)]);
+    await Promise.race([capture?.flush(), Bun.sleep(2000)]);
     await sessions.flush();
+    await Promise.race([masterArchive.flush(), Bun.sleep(2000)]);
     process.exit(0);
 });
 

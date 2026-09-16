@@ -3,12 +3,14 @@ import 'maplibre-gl/dist/maplibre-gl.css';
 import * as Plot from '@observablehq/plot';
 import JSZip from 'jszip';
 import { PlaybackController } from './playback-sync.js';
+import { libraryAssetURL, previewPlaybackError } from './recordings.js';
+import { legacySessionURL, legacyVideoSpans, boundedResponseJSON, validateLegacySession, OFFLINE_LIMITS, readZipEntry, zipJSON, validateOfflineZip } from './legacy-playback-data.js';
 
 // =============================================================================
 // CONFIGURATION
 // =============================================================================
 
-// Playback URLs are relative (/playback/...) — Caddy proxies to MediaMTX
+// Online media/downloads use only authenticated, read-only /api/library routes.
 
 // =============================================================================
 // STATE
@@ -70,6 +72,58 @@ const chatLogEl = document.getElementById('chat-log');
 
 controller.setVideoElement(video);
 
+// Same rig key as the console; only read-only library cookies reach media/download elements.
+let rigKey = '';
+try { rigKey = sessionStorage.getItem('wozway-rig-key') || ''; } catch { /* memory-only */ }
+let navigationEpoch = 0, navigation = new AbortController(), authQueue = Promise.resolve(), cookieKey = '';
+const importedUrls = new Set();
+const keyInput = document.getElementById('legacy-rig-key'), authStatus = document.getElementById('legacy-auth-status');
+const playbackError = document.getElementById('legacy-playback-error');
+keyInput.value = rigKey;
+function newNavigation() {
+    ++navigationEpoch; navigation.abort(); navigation = new AbortController();
+    controller.unload();
+    for (const url of importedUrls) URL.revokeObjectURL(url); importedUrls.clear();
+    playbackError.textContent = '';
+    speedValueEl.textContent = '--'; accelValueEl.textContent = '--';
+    return { epoch: navigationEpoch, signal: navigation.signal, key: rigKey };
+}
+function stillCurrent(operation) { return operation.epoch === navigationEpoch && !operation.signal.aborted; }
+function revokeReadSession() {
+    const old = cookieKey; cookieKey = '';
+    if (old) authQueue = authQueue.catch(() => {}).then(() => fetch('/api/library/playback-session', { method:'DELETE', headers:{Authorization:`Bearer ${old}`}, credentials:'same-origin', cache:'no-store', keepalive:true })).catch(() => {});
+}
+async function unlockReadSession(operation) {
+    if (!operation.key) throw new Error('Enter the rig key to unlock online legacy playback. Offline ZIP import remains available.');
+    cookieKey = operation.key;
+    // An older exchange finishes before its queued revocation/new key exchange.
+    authQueue = authQueue.catch(() => {}).then(async () => {
+        if (!stillCurrent(operation)) return;
+        const response = await fetch('/api/library/playback-session', { method:'POST', headers:{Authorization:`Bearer ${operation.key}`}, credentials:'same-origin', cache:'no-store' });
+        if (!response.ok) throw new Error('Read-session authorization failed. Check rig key and same-origin server configuration.');
+    });
+    await authQueue;
+}
+async function legacyJSON(url, operation) {
+    if (!stillCurrent(operation)) throw new DOMException('Cancelled','AbortError');
+    const response = await fetch(libraryAssetURL(url), { headers:{Authorization:`Bearer ${operation.key}`}, credentials:'same-origin',cache:'no-store',signal:operation.signal });
+    return boundedResponseJSON(response, operation.signal);
+}
+function showLoadMessage(target, text) {
+    const message=document.createElement('div');message.className='loading-message';message.textContent=text;target.replaceChildren(message);
+}
+async function useKey(value) {
+    newNavigation(); revokeReadSession(); rigKey=value.trim(); keyInput.value=rigKey;
+    try { sessionStorage.setItem('wozway-rig-key',rigKey); } catch { /* memory-only */ }
+    sessions=[];currentSessionIndex=-1;showSessionList({pushState:false});
+    authStatus.textContent = rigKey ? 'Authorizing online playback…' : 'Online locked. Offline ZIP import remains available.';
+    await loadSessionList();
+}
+document.getElementById('legacy-unlock').onclick=()=>void useKey(keyInput.value);
+document.getElementById('legacy-lock').onclick=()=>void useKey('');
+video.addEventListener('error',()=>{playbackError.textContent=previewPlaybackError(video.error);});
+
+
 // Size the video to fit without black bars, capped at 60vh.
 // The video sets the row height; the map fills the remaining width.
 let videoAspect = 0;
@@ -105,13 +159,19 @@ window.addEventListener('resize', sizeVideoToFit);
 // =============================================================================
 
 async function loadSessionList() {
-    sessionListEl.innerHTML = '<div class="loading-message">Loading sessions…</div>';
-
+    const operation = newNavigation();
+    if (!operation.key) { showLoadMessage(sessionListEl,'Online locked. Enter a rig key above, or import an offline ZIP.'); return; }
+    showLoadMessage(sessionListEl,'Authorizing and loading legacy sessions…');
     try {
-        const resp = await fetch('/api/sessions');
-        sessions = await resp.json();
+        await unlockReadSession(operation);
+        if (!stillCurrent(operation)) return;
+        const result = await legacyJSON('/api/library/legacy/sessions',operation);
+        if (!stillCurrent(operation)) return;
+        if (!Array.isArray(result)) throw new Error('Invalid legacy session list.');
+        sessions = result.slice(0,2000);
+        authStatus.textContent = result.length>2000 ? 'Online unlocked · showing first 2,000 sessions.' : 'Online unlocked · read-only media cookie expires after 30 minutes. Refresh if playback expires.';
     } catch (err) {
-        sessionListEl.innerHTML = '<div class="loading-message">Failed to load sessions.</div>';
+        if (stillCurrent(operation)) { authStatus.textContent=err.message; showLoadMessage(sessionListEl,err.message); }
         return;
     }
 
@@ -134,8 +194,8 @@ async function loadSessionList() {
                 <span class="session-card-date">${date.toLocaleDateString()} ${date.toLocaleTimeString()}</span>
                 <span class="session-card-meta">
                     <span>${durMin}m ${durSec}s</span>
-                    <span>${s.sensorCount} sensor</span>
-                    <span>${s.speechCount} speech</span>
+                    <span>${Number(s.sensorCount) || 0} sensor</span>
+                    <span>${Number(s.speechCount) || 0} speech</span>
                 </span>
             </div>
             <div class="session-card-right">
@@ -144,7 +204,7 @@ async function loadSessionList() {
                     <span class="session-badge ${s.hasGPS ? '' : 'inactive'}">gps</span>
                     <span class="session-badge ${s.hasSpeech ? '' : 'inactive'}">chat</span>
                 </div>
-                <button class="session-download-btn" title="Download session" data-session-id="${s.id}">download</button>
+                <button class="session-download-btn" title="Download session" >download</button>
             </div>
         `;
 
@@ -157,11 +217,16 @@ async function loadSessionList() {
     });
 }
 
-function downloadBundle(sessionId) {
-    const a = document.createElement('a');
-    a.href = `/api/sessions/${encodeURIComponent(sessionId)}/bundle`;
-    a.download = `session_${sessionId}.zip`;
-    a.click();
+async function downloadBundle(sessionId) {
+    const operation={epoch:navigationEpoch,signal:navigation.signal,key:rigKey};
+    try {
+        await unlockReadSession(operation);
+        if (!stillCurrent(operation)) return;
+        const a=document.createElement('a');
+        a.href=libraryAssetURL(legacySessionURL(sessionId)+'/bundle');
+        a.download='legacy-session.zip';a.click();
+        authStatus.textContent='Bundle download requested. It streams directly to disk; originals remain unchanged.';
+    } catch(error) { if(stillCurrent(operation)) authStatus.textContent=error.message; }
 }
 
 // =============================================================================
@@ -180,64 +245,39 @@ bundleFileInput.addEventListener('change', async (e) => {
 });
 
 async function importBundle(file) {
-    sessionListEl.innerHTML = '<div class="loading-message">Importing bundle…</div>';
-
+    const operation=newNavigation(), created=[];
+    showLoadMessage(sessionListEl,'Importing bounded offline bundle…');
     try {
-        const zip = await JSZip.loadAsync(file);
-
-        // Read manifest
-        const manifestText = await zip.file('manifest.json')?.async('string');
-        if (!manifestText) throw new Error('No manifest.json in bundle');
-        const manifest = JSON.parse(manifestText);
-
-        // Read session data
-        const sessionText = await zip.file('session.json')?.async('string');
-        if (!sessionText) throw new Error('No session.json in bundle');
-        const sessionData = JSON.parse(sessionText);
-
-        // Extract video files as blob URLs
-        const videoTimespans = [];
-        for (const v of manifest.videos) {
-            const videoFile = zip.file(v.filename);
-            if (!videoFile) continue;
-            const blob = await videoFile.async('blob');
-            const blobUrl = URL.createObjectURL(blob);
-            videoTimespans.push({
-                startServerTs: v.startMs,
-                endServerTs: v.startMs + v.durationSec * 1000,
-                durationSec: v.durationSec,
-                url: blobUrl,
-                _blobUrl: true,
-            });
+        await validateOfflineZip(file);
+        if(!stillCurrent(operation))return;
+        const zip=await JSZip.loadAsync(file);
+        if(!stillCurrent(operation))return;
+        const manifest=await zipJSON(zip.file('manifest.json'),operation.signal);
+        const sessionData=validateLegacySession(await zipJSON(zip.file('session.json'),operation.signal));
+        if(!Array.isArray(manifest.videos)||manifest.videos.length>OFFLINE_LIMITS.videos)throw new Error('Invalid or excessive offline video entries.');
+        let expanded=2*OFFLINE_LIMITS.jsonBytes;const videoTimespans=[]; // Reserve both bounded metadata entries.
+        for(const v of manifest.videos) {
+            if(!v || typeof v.filename!=='string' || !/^[A-Za-z0-9_.-]+\.(mp4|webm)$/i.test(v.filename) || !Number.isFinite(v.startMs) || v.startMs<=0 || !Number.isFinite(v.durationSec) || v.durationSec<=0 || v.durationSec>86400)throw new Error('Offline video timing or filename is invalid/unknown.');
+            const entry=zip.file(v.filename);if(!entry)continue;
+            const content=await readZipEntry(entry,Math.min(OFFLINE_LIMITS.videoBytes,OFFLINE_LIMITS.expandedBytes-expanded),operation.signal);
+            expanded+=content.size;
+            if(!stillCurrent(operation))return;
+            const mime=/\.webm$/i.test(v.filename)?'video/webm':'video/mp4';
+            const url=URL.createObjectURL(new Blob(content.chunks,{type:mime}));created.push(url);
+            videoTimespans.push({startServerTs:v.startMs,endServerTs:v.startMs+v.durationSec*1000,durationSec:v.durationSec,url,_blobUrl:true});
         }
-        videoTimespans.sort((a, b) => a.startServerTs - b.startServerTs);
-
-        // Clip session start to first video
-        if (videoTimespans.length > 0) {
-            sessionData.startTimestamp = videoTimespans[0].startServerTs;
-        }
-
-        // Switch to playback view
-        sessionListView.style.display = 'none';
-        playbackView.style.display = 'flex';
-        isFollowing = true;
-        document.getElementById('pb-recenter-btn').style.display = 'none';
-
-        controller.loadSession(sessionData, videoTimespans);
-        renderTimeline(sessionData, videoTimespans);
-        renderChatLog(sessionData.speechEvents);
-        initMap(sessionData);
-        renderPlots(sessionData);
-
-        // Disable nav buttons (imported session has no list context)
-        btnPrev.disabled = true;
-        btnNext.disabled = true;
-        currentSessionIndex = -1;
-
-    } catch (err) {
-        console.error('Failed to import bundle:', err);
-        sessionListEl.innerHTML = `<div class="loading-message">Failed to import: ${err.message}</div>`;
-    }
+        if(!stillCurrent(operation))return;
+        videoTimespans.sort((a,b)=>a.startServerTs-b.startServerTs);
+        if(videoTimespans.length)sessionData.startTimestamp=videoTimespans[0].startServerTs;
+        sessionListView.style.display='none';playbackView.style.display='flex';isFollowing=true;
+        document.getElementById('pb-recenter-btn').style.display='none';
+        for(const url of created)importedUrls.add(url);created.length=0;
+        controller.loadSession(sessionData,videoTimespans);
+        renderTimeline(sessionData,videoTimespans);renderChatLog(sessionData.speechEvents);initMap(sessionData);renderPlots(sessionData);
+        btnPrev.disabled=true;btnNext.disabled=true;currentSessionIndex=-1;
+        authStatus.textContent='Offline ZIP loaded locally. No online media request or rig key required.';
+    } catch(error) { if(stillCurrent(operation))showLoadMessage(sessionListEl,error.message||'Offline import failed.'); }
+    finally { for(const url of created)URL.revokeObjectURL(url); }
 }
 
 // =============================================================================
@@ -245,8 +285,8 @@ async function importBundle(file) {
 // =============================================================================
 
 async function openSession(index, { pushState = true } = {}) {
-    currentSessionIndex = index;
-    const meta = sessions[index];
+    const meta = sessions[index]; if(!meta)return;
+    const operation=newNavigation(); currentSessionIndex = index;
 
     if (pushState) {
         history.pushState({ sessionId: meta.id }, '', `?session=${encodeURIComponent(meta.id)}`);
@@ -260,12 +300,13 @@ async function openSession(index, { pushState = true } = {}) {
     document.getElementById('pb-recenter-btn').style.display = 'none';
 
     try {
-        const resp = await fetch(`/api/sessions/${meta.id}`);
-        const sessionData = await resp.json();
-
-        // Build video timespans and probe for faststart versions
-        const videoTimespans = buildVideoTimespans(sessionData);
-        await probeVideoUrls(videoTimespans);
+        await unlockReadSession(operation);
+        if(!stillCurrent(operation))return;
+        const sessionData=validateLegacySession(await legacyJSON(legacySessionURL(meta.id),operation));
+        if(!stillCurrent(operation))return;
+        const videoTimespans=legacyVideoSpans(sessionData);
+        const unknown=sessionData.videoTimespans.length-videoTimespans.length;
+        if(unknown)playbackError.textContent=`${unknown} segment(s) have unknown timing and are not linked to seek. Download the bundle to inspect originals; no clock was invented.`;
 
         // Clip session start to first video if available, so playback begins at the action
         if (videoTimespans.length > 0) {
@@ -281,71 +322,12 @@ async function openSession(index, { pushState = true } = {}) {
         updateNavButtons();
 
     } catch (err) {
-        console.error('Failed to load session:', err);
-        chatLogEl.innerHTML = '<div class="loading-message">Failed to load session.</div>';
+        if(stillCurrent(operation)){playbackError.textContent=err.message;showLoadMessage(chatLogEl,err.message||'Failed to load session.');}
     }
-}
-
-function buildVideoTimespans(sessionData) {
-    const timespans = [];
-
-    // Build timespans from actual MP4 files recorded by MediaMTX.
-    // Each "complete" video_segment entry has a file path and duration.
-    // The segment_path filename encodes the start timestamp.
-    for (const seg of sessionData.videoSegments) {
-        if (seg.event !== 'complete' || !seg.segmentPath || !seg.duration) continue;
-
-        // segment_path looks like: ./recordings/live/stream_web/2026-02-27_17-56-36_1772232996_307007.mp4
-        // Format: date_time_epochSeconds_microseconds.mp4
-        const filename = seg.segmentPath.split('/').pop();
-        const match = filename.match(/(\d{10})_(\d+)\.mp4$/);
-        if (!match) continue;
-
-        const startMs = parseInt(match[1], 10) * 1000 + Math.floor(parseInt(match[2], 10) / 1000);
-        const durationMs = seg.duration * 1000;
-
-        // Build URL: prefer _faststart.mp4 (seekable), fall back to original fMP4
-        const urlPath = seg.segmentPath.replace(/^\.\/recordings\//, '');
-        const base = urlPath.replace(/\.mp4$/, '');
-        const faststartUrl = `/recordings/${base}_faststart.mp4`;
-        const originalUrl = `/recordings/${urlPath}`;
-
-        timespans.push({
-            startServerTs: startMs,
-            endServerTs: startMs + durationMs,
-            durationSec: seg.duration,
-            faststartUrl,
-            originalUrl,
-            url: null, // resolved during probe
-        });
-    }
-
-    // Sort by start time
-    timespans.sort((a, b) => a.startServerTs - b.startServerTs);
-
-    return timespans;
-}
-
-/**
- * Probe each video timespan: use faststart version if available, else original.
- * Uses HEAD requests to check existence without downloading.
- */
-async function probeVideoUrls(timespans) {
-    await Promise.all(timespans.map(async (span) => {
-        try {
-            const resp = await fetch(span.faststartUrl, { method: 'HEAD' });
-            if (resp.ok) {
-                span.url = span.faststartUrl;
-                return;
-            }
-        } catch {}
-        span.url = span.originalUrl;
-    }));
-    return timespans;
 }
 
 function showSessionList({ pushState = true } = {}) {
-    controller.pause();
+    newNavigation();
     sessionListView.style.display = '';
     playbackView.style.display = 'none';
 
@@ -476,7 +458,7 @@ function initMap(session) {
         map.on('load', () => {
             mapLoaded = true;
             setupMapLayers();
-            loadTrailData(session);
+            if (controller.session) loadTrailData(controller.session);
         });
 
         map.on('click', 'gps-trail-line', handleMapClick);
@@ -1101,3 +1083,6 @@ window.addEventListener('resize', () => {
         renderPlots(controller.session);
     }
 });
+
+window.addEventListener('pagehide',()=>{newNavigation();revokeReadSession();map?.remove();});
+window.addEventListener('pageshow',event=>{if(event.persisted)location.reload();});

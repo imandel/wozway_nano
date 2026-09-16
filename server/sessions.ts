@@ -2,6 +2,7 @@ import { mkdir, writeFile, appendFile, readdir } from 'node:fs/promises';
 import { createReadStream } from 'node:fs';
 import { createInterface } from 'node:readline';
 import { join, resolve, basename } from 'node:path';
+import { safeFile } from './storage';
 import type { LogEntry, StreamSession, SegmentHookPayload, StreamHookPayload } from './types';
 
 // One writer per session. Capture the entry now, serialize initialization and append,
@@ -47,6 +48,35 @@ export class Sessions {
     private remember<T>(map: Map<string, T>, key: string, value: T, limit = 512) {
         map.set(key, value);
         if (map.size > limit) map.delete(map.keys().next().value!);
+    }
+
+    /** Restore only the durable preview binding, not a guessed most-recent log. */
+    async restore(streamId: string, sessionId: string, streamStartTime?: number): Promise<StreamSession | undefined> {
+        if (!/^[A-Za-z0-9_-]{1,100}$/.test(sessionId) || this.active.has(streamId)) return this.active.get(streamId);
+        const session = await this.existing(streamId,sessionId); if (!session) return;
+        session.endedAt = null; session.streamStartTime = streamStartTime ?? null;
+        this.active.set(streamId, session); return session;
+    }
+
+    private async existing(streamId: string, sessionId: string): Promise<StreamSession | undefined> {
+        const cached = this.recent.get(sessionId); if (cached?.streamId === streamId) return cached;
+        if (!/^[A-Za-z0-9_-]{1,100}$/.test(sessionId)) return;
+        const relative = join(streamId.replaceAll('/', '_'), `${sessionId}_events.jsonl`);
+        try {
+            const {fd,path} = await safeFile(this.directory,relative);
+            let header:any;
+            try { const b=Buffer.alloc(4096); const {bytesRead}=await fd.read(b,0,b.length,0); header=JSON.parse(b.subarray(0,bytesRead).toString().split('\n')[0]!); }
+            finally { await fd.close(); }
+            if (header.type !== 'session_header' || header.session_id !== sessionId || header.stream_id !== streamId) return;
+            const session=this.fromHeader(header,path); this.remember(this.recent,sessionId,session,128); return session;
+        } catch(e:any) { if(e.code!=='ENOENT') throw e; }
+    }
+
+    /** Late Egress completion appends to its exact durable log, not today's active session. */
+    async notePreview(streamId: string, sessionId: string, entry: LogEntry) {
+        const session = await this.existing(streamId,sessionId);
+        if (!session) throw new Error('Preview session log unavailable');
+        await appendSessionLog(session,entry);
     }
 
     getOrCreate(streamId: string): StreamSession {

@@ -2,7 +2,7 @@
 
 ## Migration and improvements
 
-See the [scoped migration plan](docs/migration/README.md) and [key findings](docs/migration/findings.md). The baseline is one camera, one upload and one viewer; five viewers is a ceiling. The SDK 2.1.5 camera owner and thin app shell are implemented; the initial LiveKit publisher passed a one-viewer LAN video smoke, but audio and full acceptance remain pending. Backend changes are local, not deployed. Exploratory test harnesses are no longer part of the repository.
+See the [current integration/acceptance checkpoint](docs/migration/acceptance.md), [scoped plan](docs/migration/README.md) and [key findings](docs/migration/findings.md). The baseline is one camera, one packed upload and one viewer; five is a ceiling. SDK 2.1.5, SD-backed Android sessions, LiveKit dashboard/PTT, GPU front/rear/sphere views, preview recording and recording/archive interfaces are implemented locally. Short hardware gates passed; audible audio, cellular media, sustained operation and production cutover remain open. No new droplet deployment or push has occurred.
 
 ## Hardware
 - [Pixel 9A](https://store.google.com/product/pixel_9a)
@@ -11,7 +11,29 @@ See the [scoped migration plan](docs/migration/README.md) and [key findings](doc
 
 Other android phones should work but have not been tested. Other Insta360 camera models *can* work, but the code needs to be updated.
 
-## Setup
+## Current rig setup
+
+- Build/install [`android_app/wozway`](android_app/wozway/README.md), not the old vendor-demo `:app`.
+  Update with `adb install -r`; never uninstall to work around signer/version checks.
+- In Android, stop the service and open **Rig setup** to set the WSS backend origin, rig key,
+  expected full camera serial and stream path. Grant microphone/location/Bluetooth permissions.
+  Release builds require secure transport; device-owner management has separate idle/signer guards.
+- Connect the camera in Android USB mode. **Start session** confirms SD before publishing;
+  **End session** releases media then finalizes only continuously owned capture. Next-session
+  quality and later explicit unmetered Wi-Fi sync are Android controls.
+- The [field console](server/frontend/VIEWER.md) uses the same rig key. Join/Leave affects only
+  the viewer; raw/front/rear/sphere use GPU projection of the same packed track. PTT must be
+  verified audibly on the actual phone/BT route.
+- Use the [reviewed opt-in server templates](server/deploy/livekit/README.md), with explicit
+  deployment approval, private secrets/signing material, storage and rollback. They are not
+  an already-deployed service or an unattended installer. Do not run the legacy setup script
+  as a migration command. [WizBots](wizbots/README.md) now use authenticated control and LiveKit.
+
+## Legacy setup (SDK 1.9.11 / MediaMTX reference)
+
+The following original instructions are retained for the isolated legacy app. They do **not**
+configure the migrated `:wozway` app or new LiveKit stack. In particular, `server/setup.sh` is an
+old installer that can replace configuration/services; do not apply it to an existing host.
 
 You will need access to a server with a public IP/Domain. You could also use something like [Tailscale](https://tailscale.com/) or [NetBird](https://netbird.io/) as a more secure alternative. I've tested this with a Digital Ocean Droplet ($18/month) but the process is *generally* the same for Hetzner or AWS/Azure/GCP with the latter requiring a bit more platform specific configuration of firewalls. If you have access to a publicly accessible domain like we do at Cornell, this can be run on a server running Ubuntu. MacOS and other Linux flavors can also work but [setup.sh](./server/setup.sh) will not. You will have to configure each service manually.
 
@@ -96,8 +118,12 @@ Then go back to wozway tap Background Launch Permission to open the accessibilit
 8. Plug the phone in
 9. Mount in your vehicle or micromobility device.
 
-## Running Sessions
-When running correctly the wizard should be capable of turning the camera on and off. When the camera is plugged into the phone you can set the camera to charge from the phone or not. This can only be done from the camera interface and needs to bey decided before deployment.
+## Legacy session controls
+
+For the migrated workflow use **Start/End session** above. Guarded camera shutdown/wake is separate.
+SDK 2.1.5 reports charging state but exposes no supported charging enable/disable API. A camera
+screen equivalent has not been qualified; Android USB-power changes may disrupt the connection.
+SDK USB disappearance and electrical power consumption are different observations.
 
 Whenever Enable Wizard Remote is toggled on in the phone settings it should automatically be discoverable to the server. If the phone is on and connected to the internet, the device indicator on the top left of the wizard panel should be green.
 

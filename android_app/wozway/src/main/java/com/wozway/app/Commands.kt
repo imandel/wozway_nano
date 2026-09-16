@@ -1,6 +1,7 @@
 package com.wozway.app
 
 import org.json.JSONObject
+import com.wozway.camera.RecordingProfile
 
 /**
  * The single command vocabulary. The dashboard (control WebSocket), the local activity and the
@@ -14,23 +15,70 @@ sealed class Command(val action: String) {
     object ShutdownCamera : Command("shutdown_camera")
     object StopService : Command("stop_service")
     data class Speak(val text: String) : Command("speak")
+    object RefreshCamera : Command("refresh_camera")
+    object ReadCameraClock : Command("read_camera_clock")
+    data class ListCameraFiles(val offset: Int = 0) : Command("list_camera_files")
+    data class ListRecordings(val offset: Int = 0) : Command("list_recordings")
+    data class SetRecordingProfile(val profile: RecordingProfile) : Command("set_recording_profile")
+    object SyncRecordings : Command("sync_recordings")
+    object CancelIngest : Command("cancel_ingest")
+    object RebootPhone : Command("reboot_phone")
+    object CollectDiagnostics : Command("collect_diagnostics")
+    data class UpdateApp(val releaseId: String) : Command("update_app")
+    data class SetVolume(val percent: Int) : Command("set_volume")
 
     companion object {
         /** Parses a dashboard `command` message or a debug broadcast; null for unknown/invalid input. */
-        fun parse(action: String?, text: String? = null): Command? = when (action) {
+        fun parse(action: String?, text: String? = null, profile: String? = null, offset: Int = 0, releaseId: String? = null, percent: Int? = null): Command? = when (action) {
+            "reboot_phone" -> RebootPhone
+            "collect_diagnostics" -> CollectDiagnostics
+            "update_app" -> releaseId?.takeIf(ManagementPolicy::validReleaseId)?.let(::UpdateApp)
+            "set_volume" -> percent?.takeIf { it in 0..100 }?.let(::SetVolume)
             "connect_camera" -> ConnectCamera
             "disconnect_camera" -> DisconnectCamera
             "start_stream" -> StartStream
             "stop_stream" -> StopStream
             "shutdown_camera" -> ShutdownCamera
             "stop_service" -> StopService
+            "refresh_camera" -> RefreshCamera
+            "read_camera_clock" -> ReadCameraClock
+            "list_camera_files" -> offset.takeIf { it in 0..9999 }?.let { ListCameraFiles(it) }
+            "list_recordings" -> offset.takeIf { it in 0..999 }?.let { ListRecordings(it) }
+            "set_recording_profile" -> RecordingProfile.parse(profile)?.let { SetRecordingProfile(it) }
+            "sync_recordings" -> SyncRecordings
+            "cancel_ingest" -> CancelIngest
             "speak" -> text?.takeIf { it.isNotBlank() && it.length <= 2000 }?.let { Speak(it) }
             else -> null
         }
 
-        fun parse(json: JSONObject): Command? =
-            if (json.optString("type") != "command") null
-            else parse(json.optString("action"), json.optString("text", null))
+        fun parse(json: JSONObject): Command? {
+            if (json.opt("type") != "command" || json.opt("action") !is String) return null
+            val action = json.getString("action")
+            val parameter = when (action) {
+                "update_app" -> "releaseId"
+                "set_volume" -> "percent"
+                "speak" -> "text"
+                "set_recording_profile" -> "profile"
+                "list_camera_files", "list_recordings" -> "offset"
+                else -> null
+            }
+            val allowed = setOfNotNull("type", "action", parameter)
+            if (json.keys().asSequence().any { it !in allowed }) return null
+            fun integer(key: String): Int? = (json.opt(key) as? Number)?.let {
+                if ((it is Int || it is Long) && it.toLong() in Int.MIN_VALUE..Int.MAX_VALUE) it.toInt() else null
+            }
+            return when (action) {
+                "reboot_phone" -> RebootPhone
+                "collect_diagnostics" -> CollectDiagnostics
+                "update_app" -> (json.opt("releaseId") as? String)?.takeIf(ManagementPolicy::validReleaseId)?.let(::UpdateApp)
+                "set_volume" -> integer("percent")?.takeIf { it in 0..100 }?.let(::SetVolume)
+                else -> {
+                    if (parameter in listOf("text", "profile") && json.opt(parameter!!) !is String) return null
+                    val offset = if (json.has("offset")) integer("offset") ?: return null else 0
+                    parse(action, json.opt("text") as? String, json.opt("profile") as? String, offset)
+                }
+            }
+        }
     }
 }
 

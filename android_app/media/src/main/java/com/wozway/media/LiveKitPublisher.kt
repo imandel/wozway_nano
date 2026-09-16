@@ -40,10 +40,11 @@ import livekit.org.webrtc.RtpParameters
 /**
  * LiveKit implementation of [Publisher]. Video: [CameraVideoCapturer] -> pinned Baseline H.264
  * encoder -> one track. Audio: phone microphone, routed by LiveKit's AudioSwitch handler with
- * Bluetooth hands-free preferred (car kit), wired next, speakerphone otherwise; remote audio
+ * Bluetooth hands-free preferred (car kit), speakerphone otherwise; wired/USB audio is refused.
+ * A local next-attempt preference can require phone or Bluetooth. Remote audio
  * (wizard push-to-talk) plays on the same route. Reconnection is the SDK's.
  */
-class LiveKitPublisher(private val context: Context, private val scope: CoroutineScope) : Publisher {
+class LiveKitPublisher(private val context: Context, private val scope: CoroutineScope, private val routePreference: String = "auto") : Publisher {
     private val mutableState = MutableStateFlow(PublishState(PublishPhase.IDLE))
     override val state: StateFlow<PublishState> = mutableState.asStateFlow()
 
@@ -61,8 +62,19 @@ class LiveKitPublisher(private val context: Context, private val scope: Coroutin
             val eglBase = EglBase.create().also { egl = it }
             val handler = AudioSwitchHandler(context).apply {
                 loggingEnabled = false
-                preferredDeviceList = listOf(AudioDevice.BluetoothHeadset::class.java, AudioDevice.WiredHeadset::class.java, AudioDevice.Speakerphone::class.java, AudioDevice.Earpiece::class.java)
-                registerAudioDeviceChangeListener { _, selected -> update { copy(micRoute = routeName(selected)) } }
+                require(routePreference in listOf("auto", "phone", "bluetooth"))
+                preferredDeviceList = if (routePreference == "phone") listOf(AudioDevice.Speakerphone::class.java, AudioDevice.Earpiece::class.java, AudioDevice.BluetoothHeadset::class.java, AudioDevice.WiredHeadset::class.java)
+                    else listOf(AudioDevice.BluetoothHeadset::class.java, AudioDevice.Speakerphone::class.java, AudioDevice.Earpiece::class.java, AudioDevice.WiredHeadset::class.java)
+                registerAudioDeviceChangeListener { _, selected ->
+                    update { copy(micRoute = routeName(selected)) }
+                    if (selected == null && state.value.phase in listOf(PublishPhase.PUBLISHING, PublishPhase.RECONNECTING)) fail("Communication audio route lost")
+                    if (!AudioRoutePolicy.accepts(routePreference, routeName(selected)))
+                        fail("Selected phone/Bluetooth audio route unavailable; wired/USB audio is not supported with mandatory SD capture")
+                }
+                registerOnAudioFocusChangeListener { focus ->
+                    if (focus == android.media.AudioManager.AUDIOFOCUS_LOSS || focus == android.media.AudioManager.AUDIOFOCUS_LOSS_TRANSIENT)
+                        fail("Communication audio focus lost; resume live after resolving audio")
+                }
             }.also { audioHandler = it }
             val r = LiveKit.create(
                 context,
@@ -70,9 +82,17 @@ class LiveKitPublisher(private val context: Context, private val scope: Coroutin
                 LiveKitOverrides(
                     videoEncoderFactory = PinnedBaselineEncoderFactory(eglBase.eglBaseContext) { Log.i(TAG, "encoder configured: $it") },
                     audioOptions = AudioOptions(audioHandler = handler, javaAudioDeviceModuleCustomizer = { builder ->
+                        builder.setAudioTrackErrorCallback(object : JavaAudioDeviceModule.AudioTrackErrorCallback {
+                            override fun onWebRtcAudioTrackInitError(message: String?) = fail("Audio playback initialization failed")
+                            override fun onWebRtcAudioTrackStartError(code: JavaAudioDeviceModule.AudioTrackStartErrorCode?, message: String?) = fail("Audio playback start failed")
+                            override fun onWebRtcAudioTrackError(message: String?) = fail("Audio playback failed")
+                        })
                         builder.setAudioRecordStateCallback(object : JavaAudioDeviceModule.AudioRecordStateCallback {
                             override fun onWebRtcAudioRecordStart() { update { copy(audioCapturing = true) } }
-                            override fun onWebRtcAudioRecordStop() { update { copy(audioCapturing = false) } }
+                            override fun onWebRtcAudioRecordStop() {
+                                update { copy(audioCapturing = false) }
+                                if (state.value.phase in listOf(PublishPhase.PUBLISHING, PublishPhase.RECONNECTING)) fail("Microphone capture stopped")
+                            }
                         })
                         builder.setAudioRecordErrorCallback(object : JavaAudioDeviceModule.AudioRecordErrorCallback {
                             override fun onWebRtcAudioRecordInitError(message: String?) = fail("Microphone initialization failed")
@@ -127,7 +147,7 @@ class LiveKitPublisher(private val context: Context, private val scope: Coroutin
             // Use the SDK's complete microphone lifecycle (prewarm, start, publish), not only
             // createAudioTrack + publishAudioTrack. The room owns and cleans up this track.
             check(r.localParticipant.setMicrophoneEnabled(true)) { "Microphone publication rejected" }
-            withTimeout(10_000) { state.first { it.audioCapturing || it.phase == PublishPhase.FAILED } }
+            withTimeout(10_000) { state.first { (it.audioCapturing && it.micRoute != null) || it.phase == PublishPhase.FAILED } }
             check(state.value.phase != PublishPhase.FAILED) { state.value.error ?: "Media failed" }
             update { if (phase == PublishPhase.FAILED) this else copy(phase = PublishPhase.PUBLISHING) }
         } catch (error: Exception) {

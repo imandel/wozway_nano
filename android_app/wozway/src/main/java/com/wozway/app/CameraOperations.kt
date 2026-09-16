@@ -1,0 +1,172 @@
+package com.wozway.app
+
+import android.content.Context
+import com.wozway.camera.*
+import kotlinx.coroutines.*
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.File
+
+/** Thin command adapter. All SDK work, including ingest, runs on the existing camera owner. */
+class CameraOperations(private val context: Context, private val scope: CoroutineScope,
+    private val owner: CameraConnectionOwner, private val stream: () -> Streaming.State,
+    private val requireMediaReleased: () -> Unit, private val send: (JSONObject) -> Unit) {
+    @Volatile private var book: MasterRecordingController? = null
+    private val ingest = MasterIngest(context)
+    @Volatile private var inventory: JSONObject? = null
+    @Volatile private var recordOffset = 0
+    @Volatile private var clock: JSONObject? = null
+    @Volatile private var error: String? = "Recording journal loading"
+    private val sentRecords = mutableMapOf<String, String>()
+    private val mutable = MutableStateFlow("{}")
+    val state = mutable.asStateFlow()
+    fun start() {
+        scope.launch {
+            try {
+                val b = MasterRecordingController(RecordingJournal(File(context.filesDir, "master-journal")), Prefs.expectedCameraSerial(context))
+                book = b; error = null
+                b.state.collect { publish() }
+            } catch (e: Exception) { error = "Recording journal unavailable; SD operations disabled: ${e.message}"; publish() }
+        }
+        scope.launch { ingest.state.collect { publish() } }
+        scope.launch {
+            owner.state.collect {
+                if (it.phase !in listOf(CameraConnectionOwner.Phase.CONNECTED, CameraConnectionOwner.Phase.SHUTTING_DOWN)) {
+                    book?.disconnected(); inventory = null; clock = null
+                }
+                publish()
+            }
+        }
+        scope.launch {
+            while (isActive) {
+                delay(5_000)
+                book?.let { b -> owner.execute("refresh_camera", 15_000) {
+                    b.refresh(it.controls)
+                    stream().startedAt?.let(b::linkPublication)
+                } }
+            }
+        }
+    }
+    fun managementJournalSafe(): Boolean = book?.state?.value?.let { b ->
+        b.ownedId == null && b.error == null && b.recordings.all { it.phase == "finalized" }
+    } == true
+
+    /** Read-only, serialized fresh identity/capture proof. No SD stop, adoption or wake. */
+    suspend fun requireManagementIdle() {
+        check(managementJournalSafe()) { "Journal unresolved or capture owned" }
+        owner.perform("management_idle", 15_000) { session ->
+            val b = checkNotNull(book)
+            b.refresh(session.controls)
+            val h = checkNotNull(b.state.value.health)
+            check(managementJournalSafe() && h.capture == CaptureState.IDLE &&
+                h.captureGeneration == session.controls.captureGeneration &&
+                System.currentTimeMillis() - h.sampledAt in 0..4999) { "Fresh camera IDLE required" }
+        }
+    }
+
+    fun recordingConfirmed(): Boolean {
+        val camera = owner.connectedSession()?.controls ?: return false
+        return book?.recordingConfirmed(camera) == true
+    }
+    suspend fun prepareSession() {
+        val b = checkNotNull(book) { "Recording journal not ready" }
+        val profile = Prefs.recordingProfile(context)
+        owner.perform("start_session", 70_000) { b.prepareSession(it.controls, profile, Prefs.streamPath(context)) }
+    }
+    suspend fun endSession() {
+        val b = checkNotNull(book) { "Recording journal not ready" }
+        owner.perform("end_session", 90_000) { b.endSession(it.controls) }
+    }
+    fun linkPublication(wallMs: Long) {
+        owner.execute("link_publication") { book?.linkPublication(wallMs) }
+    }
+    private fun pending(): List<MasterRecording> {
+        val base = Prefs.httpBase(context)
+        return book?.state?.value?.recordings.orEmpty().filter { it.phase == "finalized" && it.serial == Prefs.expectedCameraSerial(context) &&
+            (base == null || !Prefs.masterSynced(context, base, it.id)) }
+    }
+    @Synchronized fun connected() { sentRecords.clear(); publish() }
+    @Synchronized fun reject(message: String) { error = message; publish() }
+    private fun idleMedia() = requireMediaReleased()
+    fun handle(command: Command) {
+        if (command == Command.CancelIngest) {
+            if (!owner.cancelOperation("sync_recordings")) reject("No sync is running")
+            return
+        }
+        if (command is Command.SetRecordingProfile) {
+            try { Prefs.setRecordingProfile(context, command.profile); error = null; publish() }
+            catch (e: Exception) { reject(e.message ?: "Could not save quality") }
+            return // Preference for NEXT session; never mutates capture or requires USB/Wi-Fi.
+        }
+        val b = book ?: run { publish(); return }
+        if (command is Command.ListRecordings) { recordOffset = command.offset; publish(); return }
+        val accepted = owner.execute(command.action, if (command == Command.SyncRecordings) 24 * 60 * 60_000L else 45_000L) { session ->
+            val camera = session.controls
+            when (command) {
+                Command.RefreshCamera -> b.refresh(camera)
+                Command.ReadCameraClock -> {
+                    b.refresh(camera)
+                    val a = camera.clock()
+                    clock = JSONObject().put("phoneBeforeMs", a.phoneBeforeMs).put("phoneAfterMs", a.phoneAfterMs)
+                        .put("cameraMediaTime", a.cameraMediaTime.toString()).put("cameraTimeUnit", "sdk-native")
+                    publish()
+                }
+                is Command.ListCameraFiles -> {
+                    b.refresh(camera)
+                    val paths = camera.files()
+                    inventory = JSONObject().put("total", paths.size).put("offset", command.offset)
+                        .put("paths", JSONArray(paths.drop(command.offset).take(50)))
+                    publish()
+                }
+                Command.SyncRecordings -> {
+                    idleMedia()
+                    b.refresh(camera)
+                    check(b.state.value.ownedId == null && b.state.value.health?.capture == CaptureState.IDLE) { "End the session before syncing" }
+                    val base = Prefs.httpBase(context) ?: error("Archive server not configured")
+                    val key = Prefs.sharedSecret(context) ?: error("Rig key not configured")
+                    val records = pending()
+                    for (record in records) {
+                        ingest.run(b.finalized(record.id), camera, base, key)
+                        Prefs.markMasterSynced(context, base, record.id)
+                        publish()
+                    }
+                    if (records.isEmpty()) ingest.alreadySynced()
+                }
+                else -> error("Not a camera operation")
+            }
+        }
+        if (!accepted) reject("${command.action}: camera disconnected or busy") else { error = null; publish() }
+    }
+
+    @Synchronized private fun publish() {
+        val b = book?.state?.value
+        val h = b?.health
+        val health = h?.let { JSONObject().put("serial", it.serial).put("firmware", it.firmware)
+            .put("capture", it.capture.name).put("sampledAt", it.sampledAt).put("batteryPercent", it.batteryPercent)
+            .put("charging", it.charging).put("storageState", it.storageState).put("freeBytes", it.freeBytes)
+            .put("temperature", it.temperature).put("profile", it.profile?.id).put("remainingSeconds", it.remainingSeconds) }
+        val records = b?.recordings.orEmpty().drop(recordOffset).take(20)
+        val summaries = JSONArray(records.map { JSONObject().put("id", it.id).put("phase", it.phase).put("profile", it.profile)
+            .put("startedAt", it.start.phoneBeforeMs).put("fileCount", it.files.size) })
+        val i = ingest.state.value
+        val message = JSONObject().put("type", "camera_status").put("timestamp", System.currentTimeMillis())
+            .put("health", health ?: JSONObject.NULL).put("ownedId", b?.ownedId ?: JSONObject.NULL)
+            .put("operation", owner.state.value.operation ?: JSONObject.NULL).put("recordings", summaries)
+            .put("recordOffset", recordOffset).put("recordTotal", b?.recordings?.size ?: 0)
+            .put("selectedProfile", Prefs.recordingProfile(context).id).put("pendingSync", pending().size)
+            .put("inventory", inventory ?: JSONObject.NULL).put("clock", clock ?: JSONObject.NULL)
+            .put("error", (owner.state.value.error ?: error ?: b?.error)?.take(1500) ?: JSONObject.NULL)
+            .put("ingest", JSONObject().put("phase", i.phase).put("recordingId", i.recordingId ?: JSONObject.NULL)
+                .put("bytes", i.bytes).put("total", i.total).put("error", i.error ?: JSONObject.NULL))
+        mutable.value = message.toString(); send(message)
+        for (record in (records + b?.recordings.orEmpty().take(1)).distinctBy { it.id }) {
+            val json = RecordingJson.encode(record, privateJournal = false)
+            if (sentRecords[record.id] != json) {
+                send(JSONObject().put("type", "recording_manifest").put("record", JSONObject(json)))
+                sentRecords[record.id] = json
+            }
+        }
+    }
+}

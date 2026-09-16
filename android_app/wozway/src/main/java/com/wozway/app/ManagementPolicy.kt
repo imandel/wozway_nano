@@ -1,0 +1,58 @@
+package com.wozway.app
+
+import java.net.URI
+
+/** Pure validation: never include untrusted values or secrets in exception text. */
+data class RigConfiguration(val serverUrl: String, val rigKey: String, val serial: String, val streamPath: String) {
+    fun validate(debug: Boolean) {
+        val uri = try { URI(serverUrl) } catch (_: Exception) { error("Invalid server URL") }
+        require(uri.scheme in (if (debug) listOf("wss", "ws") else listOf("wss")) &&
+            !uri.host.isNullOrBlank() && uri.rawUserInfo == null && uri.rawQuery == null && uri.rawFragment == null &&
+            uri.rawPath in listOf("", "/") && (uri.port == -1 || uri.port in 1..65535)) { "Use a WSS server origin without path, credentials or query" }
+        require(rigKey.length in 16..512 && rigKey.all { it.code in 33..126 }) { "Rig key must be 16–512 printable non-space characters" }
+        require(serial.matches(Regex("[A-Za-z0-9]{7,64}"))) { "Expected camera serial is required" }
+        require(streamPath.matches(Regex("[A-Za-z0-9_-]{1,80}/[A-Za-z0-9_-]{1,80}"))) { "Stream path must be namespace/name" }
+    }
+    override fun toString() = "RigConfiguration(redacted)"
+}
+
+object ManagementPolicy {
+    const val MAX_APK_BYTES = 256L * 1024 * 1024
+    fun validReleaseId(id: String) = id.matches(Regex("[A-Za-z0-9_-]{1,80}"))
+    fun requireIdle(mediaReleased: Boolean, workflowIdle: Boolean, operation: String?, journalSafe: Boolean) {
+        check(mediaReleased && workflowIdle && operation == null && journalSafe) { "Idle media, workflow, sync and reconciled journal required" }
+    }
+    fun requireCameraIdle(connected: Boolean, freshIdle: Boolean, releasedIdle: Boolean) {
+        check(if (connected) freshIdle else releasedIdle) { "Fresh connected camera IDLE or explicitly idle released camera required" }
+    }
+    fun requireRelease(metadata: ReleaseMetadata, id: String, ownPackage: String, installedVersion: Long) {
+        require(validReleaseId(id) && metadata.releaseId == id && metadata.packageName == ownPackage &&
+            metadata.versionCode > installedVersion && metadata.sizeBytes in 1..MAX_APK_BYTES &&
+            metadata.sha256.matches(Regex("[a-fA-F0-9]{64}"))) { "Invalid release metadata" }
+    }
+    fun requireApk(metadata: ReleaseMetadata, pkg: String?, version: Long, installedSigners: Set<String>, apkSigners: Set<String>, hash: String, bytes: Long) {
+        require(pkg == metadata.packageName && version == metadata.versionCode && bytes == metadata.sizeBytes &&
+            hash.equals(metadata.sha256, true) && installedSigners.isNotEmpty() && apkSigners == installedSigners) { "APK identity, signer, version or checksum rejected" }
+    }
+}
+data class ReleaseMetadata(val releaseId: String, val packageName: String, val versionCode: Long, val sha256: String, val sizeBytes: Long)
+
+/** Exclusive dispatcher lease; configuration and commands never queue across a transition. */
+class ExclusiveBoundary {
+    private var held = false
+    @Synchronized fun enter(): Boolean { if (held) return false; held = true; return true }
+    @Synchronized fun leave() { held = false }
+    @Synchronized fun isHeld() = held
+}
+
+/** Allowlisted diagnostic events only. Raw messages, SDK errors, prefs, URLs and identifiers have no path here. */
+class DiagnosticRing {
+    data class Entry(val at: Long, val event: String)
+    private val events = ArrayDeque<Entry>()
+    @Synchronized fun add(event: String) {
+        if (event !in setOf("service_started", "service_stopped", "management_accepted", "management_refused", "management_failed", "management_completed", "configuration_saved")) return
+        if (events.size == 128) events.removeFirst()
+        events.addLast(Entry(System.currentTimeMillis(), event))
+    }
+    @Synchronized fun snapshot() = events.toList()
+}

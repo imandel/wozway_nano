@@ -12,7 +12,7 @@ This library compiles against **SDK 2.1.5**. It is deliberately **not yet a depe
 - Raw record-compatible preview is exposed through `PreviewSink`/`PreviewStream`; `:media` handles publishing. There are **no recording, stop-capture, formatting or deletion calls** here. Idle-only camera shutdown is separately guarded below.
 - `:wozway` uses `InstaUsbSession.createWithWake`: when USB is unavailable, its owned preparation phase wakes the configured X5 over BLE before opening USB. Direct `create` remains USB-only for the existing hardware tests.
 
-The SDK's public `release()` includes disconnect, so the adapter calls it once. **Do not poll `isConnected()` after release:** SDK 2.1.5 can retain its cached connected flag after USB has closed and its event collector has been destroyed. That caused a false release failure in the first adapter version and is now covered by a regression test. Hardware tests instead exercise immediate reopen and eventual closure of process USB descriptors. This is **not proof that every private SDK worker has joined**. Failed-release retention is in-process only; persistent recording ownership/recovery is still required before SD control.
+The SDK's public `release()` includes disconnect, so the adapter calls it once. **Do not poll `isConnected()` after release:** SDK 2.1.5 can retain its cached connected flag after USB has closed and its event collector has been destroyed. That caused a false release failure in the first adapter version and is now covered by a regression test. Hardware tests instead exercise immediate reopen and eventual closure of process USB descriptors. This is **not proof that every private SDK worker has joined**. Failed-release retention is in-process only. SD control now uses an atomic journal plus a continuous in-memory capture lease; recovered metadata never grants stop authority.
 
 SDK logging defaults to WARN because info/debug option dumps contain camera Wi-Fi credentials. Keep raw SDK logs private even at this level.
 
@@ -81,10 +81,12 @@ No transport, protocol, decoder or listener replacement is implemented. Layout c
 upgrades. There is no camera-side atomic "shutdown if idle" primitive: external camera-button
 races between the final status response and shutdown remain a limitation.
 
-**2026-09-16:** installed with `adb install -r`; authenticated dashboard command correctly refused
-an absent camera and reported the error. **Physical idle shutdown → BLE wake, active-recording
-refusal and power measurements remain untested:** the phone is charging from AC with no camera
-USB interface attached. Do not count the earlier one-way wake gate as a shutdown-cycle pass.
+**2026-09-16 update:** authenticated absent-camera refusal passed, followed by actual guarded
+idle shutdown → BLE wake → verified USB reconnect (about 12 seconds for wake), and further guarded
+shutdowns. A later wake timed out with no SDK USB device while phone charge was low; no session
+capture began in that attempt. Repeated cold/replug/cancellation and active-unowned-capture refusal
+still need qualification. USB disappearance is not measured electrical power. See the
+[current acceptance checkpoint](../../docs/migration/acceptance.md).
 
 ## Local checks
 
@@ -118,4 +120,22 @@ Run the second method only after the first gate passes. Accept the camera USB pe
 
 **Original USB gate result (2026-09-15):** 16 module JVM tests passed. Both hardware gates passed on Pixel 9a / Android 17 with an idle X5 / firmware v1.11.10, first individually and then together in one process (**2 tests, 4.754 s**). Identity and unchanged process binding were checked; each connection had real USB handles, and final/cancelled-session USB handles returned to zero. SD free space remained unchanged during the reopen cycles. No native fatal error appeared in the retained final process log.
 
-At that checkpoint only the instrumentation APK was installed with `-r`; the main app was replaced later by the thin `:wozway` shell with data preserved. No recording/preview was started, camera shutdown requested, or media deleted during those connection gates. Preview and app integration have since progressed; USB+cellular, SD capture ownership, publisher recovery and background/thermal acceptance remain pending. These connection-only tests do not qualify those paths. See the [migration plan](../../docs/migration/README.md).
+At that checkpoint only the instrumentation APK was installed with `-r`; the main app was replaced later by the thin `:wozway` shell with data preserved. No recording/preview was started, camera shutdown requested, or media deleted during those connection gates. Preview/app integration, SD ownership and short publisher-recovery gates subsequently passed;
+cellular media and background/thermal acceptance remain open. These original connection-only
+tests do not qualify those paths. See the [current acceptance checkpoint](../../docs/migration/acceptance.md).
+
+## Owned master/session operations
+
+`CameraControls` provides fresh health, safe profiles, bounded catalog, native-unit clock brackets
+and guarded start/stop. `MasterRecordingController` journals intent before mutation, confirms SD
+before publication and only stops a continuous connection/generation lease. Restart, callback
+changes, failed health queries or ambiguous acknowledgements revoke authority. Finalization
+requires confirmed idle and a stable master-file delta; LRV files are excluded.
+
+`CameraConnectionOwner.perform` awaits serialized work, including cancellation cleanup and short
+waits behind health queries. The [app workflow](../wozway/README.md#sessions-and-android-driven-sync)
+starts SD before media, retains it through media failures, and finalizes on explicit End after media
+release. `MasterTransfer` implements bounded resumable, checksummed copy. Neither API deletes SD
+files. Initial hardware gates now passed coupled streaming + SD, explicit finalization, an SFU
+outage retaining capture, and Android-driven copy/resume with five verified masters. SDK 2.1.5
+exposes battery/charging status but no supported charging enable/disable setter.

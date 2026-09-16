@@ -18,8 +18,8 @@ WebSocket. No SD recording operations occur here.
   encoded-input callback. Decoder failure or a 10-second decoded-frame stall propagates to
   publication state (no automatic camera reconnect).
 - Audio is **required**, not a video-only fallback. LiveKit enables the phone mic and manages the
-  communication route: Bluetooth hands-free → wired → phone speaker/mic. Route changes update
-  state. Remote audio subscriptions (wizard voice) use LiveKit playback on the same route.
+  communication route: automatic Bluetooth hands-free → phone, or explicitly required phone/BT.
+  Wired/USB routes are currently refused by the audited route policy. Route changes update state. Remote audio subscriptions (wizard voice) use LiveKit playback on the same route.
   Capture-start callbacks do **not** establish audible audio; permission/privacy/mute/routing
   and acoustic acceptance still need hardware checks.
 - The caller serializes start/stop and calls `stop()` in `finally`, including failed/cancelled
@@ -34,28 +34,62 @@ were visible at **1280×640**, ~**31 decoded fps**, **0 reported dropped frames*
 interval. Negotiated H.264 fmtp was `42001f`; the requested hardware encoder profile was Baseline.
 That run did not independently capture the emitted SPS or qualify sustained freshness/latency.
 
-**Audio gate did not pass:** Opus packets arrived (1,552 received, no packet loss in the sample),
-but receiver `totalAudioEnergy` was **zero**. The implementation now uses LiveKit's complete
-microphone enable lifecycle, verifies AudioRecord start, reports capture errors and rejects
-missing microphone access. These changes are **not a confirmed fix** until retested.
+**Historical audio failure:** the initial smoke received 1,552 Opus packets but zero energy.
+After the complete microphone-enable lifecycle was implemented, a later hardware session received
+nonzero audio energy. Missing microphone access still rejects startup. Neither sample establishes
+audible bidirectional playback.
 
-On resuming 2026-09-16, the phone was reachable but Android reported **no USB camera attached**.
-The revised APK was installed with `adb install -r`; authenticated control connection, remote
-`stop_service` and truthful refusal to stream without a camera were verified. The service was
-left running, camera/publication idle. The revised publisher has not passed a new end-to-end
-hardware gate. A later BLE-wake gate on 2026-09-16 restored the USB camera connection; media/audio
-checks are still pending. Wizard voice audibility,
-Bluetooth routing, Egress audio/video recording, Stop/restart on hardware, cellular, SD capture
-independence and screen-off/thermal endurance remain pending. Private samples/logs are outside
-this repository; no SDK projects, credentials or camera recordings belong here.
+**Current checkpoint:** the actual dashboard received 1280×640 frames and phone audio; a short
+SD-backed session produced an independently decoded official Egress H264/AAC recording. Explicit
+End and earlier forced-SFU-outage/SD-survival gates passed. GPU raw/front/rear/sphere views and
+compatible saved playback were checked. The SIM carried control/sensors in a short Wi-Fi-off
+probe, **not qualified live cellular media**. Wizard voice/BT audibility, sustained freshness,
+phone-emitted SPS and screen-off/thermal gates remain open. The service was stopped after phone
+charge fell to 9% and camera USB disappeared. See the
+[current acceptance checkpoint](../../docs/migration/acceptance.md); private media/logs remain
+outside this repository.
 
 ```sh
 cd android_app
 ./gradlew :media:testDebugUnitTest :wozway:testDebugUnitTest :wozway:assembleDebug
 ```
 
-Nine media JVM tests cover Annex-B/SPS parsing and output caps. Twelve app JVM tests cover
-streaming ownership, cancellation, late callbacks, first-frame timeout, mandatory microphone,
-cleanup failure and reconnect anchors. Including the camera/legacy-network tests: **41 JVM
-checks pass**; **30 Bun tests**, TypeScript checking, APK build and media/app lint pass (lint
-still has warnings). These are not hardware acceptance.
+Current checks: 11 media JVM tests and 50 thin-app JVM tests, including parsing/output caps,
+route policy, streaming/session ownership, cancellation, microphone and cleanup failures,
+management and update reconciliation. With camera/legacy tests: **147 Android JVM tests**;
+**128 Bun tests**, typecheck, app/instrumentation builds and camera/media/app lint passed.
+These are not hardware audio or endurance acceptance.
+
+## Audio route/focus audit (2026-09-16 implementation; not audible acceptance)
+
+Later parent-run capture reported **nonzero received phone-audio energy**. That supersedes the
+initial zero-energy sample above but does not establish intelligible or bidirectional sound.
+
+Android's **Audio route for next live attempt** offers automatic (Bluetooth hands-free then phone),
+phone required, or Bluetooth hands-free required. Changes do not reroute an active session.
+Wired/USB is refused: the camera's USB audio mode conflicts with mandatory SD recording; use
+phone microphone/speaker or Bluetooth. A required route cannot silently fall back to another.
+Route names in `device_state.micRoute`/diagnostics are allowlisted communication-route selections,
+not proof of actual AudioRecord hardware or audibility. Startup requires microphone capture AND
+an available route; no route times out. Missing permission/mute, AudioRecord errors/unexpected stop,
+playback errors, route loss and audio-focus loss fail publication; app cleanup retains the SD
+master until explicit End. LiveKit still owns subscribed voice playback, audio mode/focus and
+route teardown. No manual second AudioManager owner was introduced.
+
+Required physical tests (parent coordinates; **not performed here**):
+
+1. Phone route: intelligible phone→viewer AND viewer PTT→phone, with browser gesture/autoplay
+   permission, mute/privacy toggles and route/volume observed; compare received energy to listening.
+2. Bluetooth hands-free: both directions, connect/disconnect during live, explicit BT unavailable,
+   phone-required while BT connected, output vs microphone choice and communications volume.
+3. TTS while live/PTT: intelligibility, echo/ducking and audio-focus loss/recovery. TTS now respects
+   explicit media mute; it does not raise volume. `set_volume` is media-only, not call volume.
+4. Missing mic grant, Android privacy mute, record/playback initialization/runtime failure, lost
+   focus/route: publication must fail visibly, media must release, **same SD master continues**.
+   Retry live reuses continuous ownership; only End releases media then finalizes the master.
+5. End/start and failed-cleanup cycles: microphone, AudioSwitch routing/mode/focus, decoder/EGL and
+   remote audio must release. Screen-off, cellular, background, thermal and Egress A/V remain gates.
+
+JVM route-policy tests check rejected USB/wired/unknown routes and explicit-selection fallback
+refusals. These supplement existing preview/streaming/workflow ownership tests, not hardware audio
+acceptance. No unsupported SDK USB charging control was added.

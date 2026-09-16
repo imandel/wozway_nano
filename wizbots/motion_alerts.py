@@ -1,6 +1,6 @@
 # /// script
 # requires-python = ">=3.11"
-# dependencies = ["websockets"]
+# dependencies = ["websockets>=15,<16"]
 # ///
 """
 motion_alerts.py — Warn about hard acceleration and speeding.
@@ -17,6 +17,7 @@ import argparse
 import asyncio
 import math
 import time
+
 from wozway import WizardClient
 
 
@@ -47,19 +48,24 @@ async def main():
                 continue
 
             loc = data.get("location")
-            if loc and loc.get("speed") is not None:
-                if loc["speed"] > args.speed_limit:
-                    mph = loc["speed"] * 2.237
+            if loc and loc.get("speed") is not None and loc["speed"] > args.speed_limit:
+                mph = loc["speed"] * 2.237
+                last_alert = now
+                try:
                     await client.speak(f"You're going {mph:.0f} miles per hour. Please slow down.")
-                    last_alert = now
-                    continue
+                except ConnectionError:
+                    print("Alert dropped/uncertain; not retrying")
+                continue
 
             imu = data.get("imu")
             if imu and imu.get("accel"):
                 mag = dynamic_accel(imu["accel"])
                 if mag > args.accel_threshold:
-                    await client.speak(f"Hard acceleration detected.")
                     last_alert = now
+                    try:
+                        await client.speak("Hard acceleration detected.")
+                    except ConnectionError:
+                        print("Alert dropped/uncertain; not retrying")
 
 
 if __name__ == "__main__":

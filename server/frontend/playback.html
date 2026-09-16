@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<html>
+<html lang="en">
 
 <head>
     <meta charset="utf-8">
@@ -11,18 +11,26 @@
 </head>
 
 <body>
+    <section class="legacy-auth-panel" aria-label="Legacy online playback access">
+        <a href="/#recordings-panel">Field console / new recordings</a>
+        <label>Rig key <input id="legacy-rig-key" type="password" autocomplete="off" maxlength="512" placeholder="This browser tab"></label>
+        <button id="legacy-unlock">Unlock / refresh online</button><button id="legacy-lock">Lock online</button>
+        <span id="legacy-auth-status" role="status">Online playback requires a rig key. Offline ZIP import needs no key.</span>
+    </section>
     <!-- Session List (shown when no session is loaded) -->
     <div id="session-list-view">
         <div class="session-list-header">
-            <h2>Recorded Sessions</h2>
+            <h2>Legacy recorded sessions</h2>
             <button id="btn-import-bundle" class="import-btn" title="Import a downloaded session">Import Session</button>
             <input type="file" id="bundle-file-input" accept=".zip" style="display:none">
         </div>
+        <p class="legacy-import-note">Online video and bundle downloads stream through authenticated library routes. Offline ZIP import: max 128 MiB archive / 256 MiB expanded / 64 MiB per video / 8 MiB JSON. Larger archives require native tools. Browser codec support is required in both modes.</p>
         <div id="session-list" class="session-list"></div>
     </div>
 
     <!-- Playback View (shown when a session is loaded) -->
     <div id="playback-view" style="display: none;">
+        <p id="legacy-playback-error" role="alert"></p>
         <!-- Top: Video + Map -->
         <div id="playback-top">
             <div id="playback-video-container">

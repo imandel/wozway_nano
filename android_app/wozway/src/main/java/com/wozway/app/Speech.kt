@@ -1,7 +1,6 @@
 package com.wozway.app
 
 import android.content.Context
-import android.media.AudioManager
 import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
 import android.util.Log
@@ -10,10 +9,9 @@ import java.util.Locale
 
 /**
  * Text-to-speech for wizard prompts. Emits the existing `speech_event` messages
- * (`started`/`done`/`error`) and raises media volume to at least [volumeFloor] before speaking,
- * as the previous app did, so a muted phone does not silently swallow prompts.
+ * (`started`/`done`/`error`). Respects the operator's volume; never overrides an explicit mute.
  */
-class Speech(private val context: Context, private val send: (JSONObject) -> Unit, private val volumeFloor: Float = 0.8f) {
+class Speech(context: Context, private val send: (JSONObject) -> Unit) {
     @Volatile private var ready = false
     private lateinit var tts: TextToSpeech
 
@@ -43,19 +41,9 @@ class Speech(private val context: Context, private val send: (JSONObject) -> Uni
             send(JSONObject().put("type", "speech_event").put("event", "error").put("text", text).put("timestamp", System.currentTimeMillis()))
             return
         }
-        raiseVolume()
         val id = "wizard_${System.nanoTime()}"
         synchronized(texts) { texts[id] = text }
         if (tts.speak(text, TextToSpeech.QUEUE_FLUSH, null, id) != TextToSpeech.SUCCESS) event("error", id)
-    }
-
-    private fun raiseVolume() {
-        try {
-            val audio = context.getSystemService(AudioManager::class.java)
-            val max = audio.getStreamMaxVolume(AudioManager.STREAM_MUSIC)
-            val floor = (max * volumeFloor).toInt().coerceIn(0, max)
-            if (audio.getStreamVolume(AudioManager.STREAM_MUSIC) < floor) audio.setStreamVolume(AudioManager.STREAM_MUSIC, floor, 0)
-        } catch (e: Exception) { Log.w(TAG, "volume: ${e.message}") }
     }
 
     fun shutdown() { tts.stop(); tts.shutdown() }

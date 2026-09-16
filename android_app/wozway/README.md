@@ -19,18 +19,69 @@ start/stop/disconnect use that cleanup barrier. Missing microphone permission or
 access is a startup error, never an implicit video-only fallback. `device_state` reports stream
 status, first delivered camera timestamp and selected mic route.
 
-Still pending: SD capture ownership, phone reboot/update commands, dashboard LiveKit
-viewer/PTT, recording integration and hardware acceptance. `:app` stays buildable until this
-shell passes the one-viewer gates.
+Guarded phone management and fresh-install setup are implemented below. Management installation/
+reboot, audible audio, sustained operation and preview Egress acceptance remain hardware/operator
+gates; build/JVM tests are not physical acceptance. `:app` remains independently buildable.
 
 Hardware so far (2026-09-15, Pixel 9a / X5): connect and disconnect through the service work;
 first connect needed the USB permission dialog because the package changed. A slow answer to
 that dialog produced a truthful `FAILED: Timed out waiting for 45000 ms`, not a stuck state.
 
+## Sessions and Android-driven sync
+
+- **Start session** (`start_stream`) applies the Android-selected SD profile and confirms an owned
+  SD recording **before** publication. No SD confirmation means no publication. Callback/freshness
+  guards stop publishing if SD recording can no longer be confirmed.
+- Media startup failure, network loss, receiver loss and reconnect do **not** end the master.
+  Retrying Start reuses the continuously owned recording instead of creating another file.
+- **End session** (`stop_stream`) cancels/joins startup, fully releases media, then finalizes only
+  the owned master. Failed media cleanup prevents SD stop. Duplicate End never force-stops.
+- Disconnect, process death and ambiguous SDK acknowledgements revoke stop authority. External/
+  recovered capture is never adopted or stopped. Uncertain capture needs manual camera reconciliation.
+- Select **Next session SD quality** in Android: 8K30, 5.7K30 or 5.7K60, subject to camera support.
+  A change during recording only saves the next-session preference.
+- Later, bring phone and camera to **unmetered Wi-Fi**, keep USB connected and tap **Sync recordings**
+  in Android. All finalized, not-yet-acknowledged masters for this camera are copied sequentially.
+  Pause/network loss retains archive progress; tap Sync again to resume. Receipts are archive-address-
+  specific. No automatic uploads, cellular fallback, VPN bypass or SD deletion.
+- Dashboard controls are Start/Resume live, End session and **read-only SD health**, not independent
+  SD/quality/ingest controls. The shared dispatcher/API remains available.
+
+The atomic private journal is metadata, not stop authority. Native camera-clock samples retain their
+unknown SDK units and phone-query bracket. The first publication timestamp links into the master
+manifest; this is not frame-exact Egress alignment. Transfer uses bounded 4-MiB chunks and chunk/
+whole-file SHA-256, without staging a full master on the phone.
+
+**Hardware verification (2026-09-16, Pixel 9a / X5):** corrected APK installed with `adb install -r`;
+existing finalized journal retained through update and reboot. Android quality selection exercised
+and restored to 8K30. SD was confirmed before publication; the viewer received both fisheyes at
+1280×640/~30 fps in the initial sample. Explicit End released media before owned SD finalization.
+A forced local SFU outage produced live → reconnecting → live while retaining the **same** SD
+recording. A separate publication startup failure also retained SD until explicit End.
+
+Android sync correctly refused an active VPN. After explicitly pausing Tailscale, the local Sync
+button copied **five masters / 2,590,774,983 bytes**. Pause at 281,018,368 committed bytes and resume
+of a 1,489,293,661-byte file passed. All five whole-file SHA-256 values were independently checked
+on the archive; all originals remained in the camera inventory. Pending sync reached zero. Both
+3840×3840 HEVC lens tracks and stereo 48-kHz AAC were present; a complete two-lens decode of one
+21-second master passed. The prior HTTP framing failure was resolved by closing every source socket,
+not reusing surplus response bytes. Protocol errors are sanitized.
+
+Received phone-audio energy is now nonzero, but **audible bidirectional audio**, sustained cellular/
+background/thermal operation and Egress acceptance remain separate gates. SDK power/status data
+are not measured power consumption; SDK 2.1.5 exposes charging status, not a charging on/off setter.
+
+Tailscale boot recovery was configured with Android Always-on VPN, lockdown **off**, and battery
+optimization exemption. A real reboot returned Tailscale and paired ADB without opening Tailscale.
+The existing sync policy still rejects an active VPN; pause it explicitly for direct Wi-Fi sync,
+then restore it. This was exercised, and Tailscale was restored after copying with Always-on still
+enabled and lockdown off. No silent VPN bypass was introduced.
+
 ## Command API
 
 Every operation is a `Command` (`connect_camera`, `disconnect_camera`, `start_stream`, `stop_stream`,
-`shutdown_camera`, `speak`, `stop_service`) handled by `WozwayService.handle`. Sources:
+`shutdown_camera`, `speak`, `stop_service`, `set_recording_profile`, `sync_recordings`,
+`cancel_ingest`, plus read-only health/catalog/clock commands) handled by `WozwayService.handle`. Sources:
 
 - Dashboard: control WebSocket `command` messages via the Bun server (existing protocol).
 - Local UI: `MainActivity` buttons.
@@ -42,7 +93,8 @@ Every operation is a `Command` (`connect_camera`, `disconnect_camera`, `start_st
 
 Publishing requires the matching Bun `WIZARD_SHARED_SECRET` and `LIVEKIT_*` configuration; see
 [server configuration](../../server/README.md). The phone sends the shared key as a Bearer header
-on credential requests and control upgrades. Restart the service after changing preferences.
+on credential requests and control upgrades. Setup saves only after the service is fully stopped
+and cleanup has joined; then explicitly Start service. There is no stop/change/restart race.
 Release builds require HTTPS/WSS; local cleartext testing is enabled only in debug builds.
 
 Verified 2026-09-15 with a local Bun server: dashboard `disconnect_camera` / `connect_camera` / `speak`
@@ -90,7 +142,9 @@ No physical shutdown/wake cycle yet: the phone was charging on AC, with no camer
 
 `Sensors` emits `sensor_update` with IMU (accel/gyro/mag) at 20 Hz — the previous app sent one
 message per sensor event, ~150/s — and GPS at 1 Hz when granted. `Speech` emits `speech_event`
-(`started`/`done`/`error`) and raises media volume to ≥80 % before speaking.
+(`started`/`done`/`error`). TTS now respects the selected media volume, including mute; it no
+longer silently raises it to 80%. Remote `set_volume` changes only Android's media stream, not
+alarm/ringer/DND or Bluetooth communication volume.
 
 GPS: Android 14+ only allows the `location` foreground-service type from an eligible state
 (visible activity, device owner, …). The app therefore requests **background location ("Allow all
@@ -105,3 +159,147 @@ delivered IMU 20 Hz + GPS 1 Hz + camera connected; TTS events verified over the 
 `adb shell dpm set-device-owner com.wozway.app/.DeviceAdmin`. No factory reset is needed: remove the
 Google account, run the command, add the account back. It unlocks remote reboot, silent updates and
 permission grants; `clearDeviceOwnerApp()` reverses it. The rig phone was provisioned this way on 2026-09-15 and runs without any Google account, so Play-distributed apps (Tailscale, WebView, TTS engine) must be updated by sideloading.
+
+## Setup and guarded phone management (2026-09-16 implementation)
+
+Fresh installs open **Rig setup**: WSS server origin, rig key, full expected camera serial
+(`[A-Za-z0-9]{7,64}`), and `namespace/name` stream path. Rig key and serial inputs are masked,
+excluded from autofill/saved view state, and the dialog blocks screenshots. Blank key preserves
+an existing key. Existing legacy preference keys, boot settings, sync receipts and journals are
+preserved; nothing uninstalls/resets app data. WSS origins cannot contain userinfo, query,
+fragment or a path; debug alone permits WS. APK updates **always** require HTTPS, even in debug.
+
+End a session explicitly, pause sync and **Stop service** before saving setup. Saving is rejected
+while a service exists, while asynchronous cleanup is unfinished/failed, or while the journal
+contains any non-finalized/uncertain record. No auto-restart, queued config or automatic SD stop.
+Debug configuration uses the same boundary (it no longer modifies preferences during capture).
+
+Authenticated control commands use exact top-level fields; extra fields/coercions are rejected:
+
+```json
+{"type":"command","action":"collect_diagnostics"}
+{"type":"command","action":"set_volume","percent":40}
+{"type":"command","action":"reboot_phone"}
+{"type":"command","action":"update_app","releaseId":"operator_staged_release_60"}
+```
+
+- `set_volume`: device owner required, integer 0–100, media stream only, Android min/max enforced;
+  fixed-volume devices refuse. No bypass of safe-volume, DND or audio-focus policies.
+- `collect_diagnostics`: sends a bounded `<64 KiB` `type: diagnostics` message on the existing
+  authenticated control connection. It contains allowlisted phases, version/device-owner status,
+  `micRoute`, configured route and a 128-entry allowlisted operational-event ring. This is **not**
+  logcat, an SDK dump, preferences, microphone recordings, serials, keys, URLs or exception text.
+  Backend logs metadata only. Route selection is not proof of audibility or physical input routing.
+- Reboot/update: device owner, fully released media, workflow `idle`, no camera operation/sync,
+  loaded/reconciled journal with only finalized entries and no owned recording. A connected
+  camera must pass serialized **fresh identity + IDLE** checks, including after media cleanup.
+  Disconnected is not presumed safe: only the most recent explicitly idle successful release/
+  guarded camera shutdown **in this service lifetime** can authorize it. Process restart loses
+  that proof. Never wake solely for reboot/update; never adopt recovered/unowned capture.
+- APK is staged/verified before cleanup; idle proofs repeat after download. Camera/media/ancillary
+  cleanup must succeed before platform reboot or PackageInstaller commit. There is no End-session
+  or SD-stop call in this path. Management holds an exclusive reservation; concurrent commands
+  (including Stop) are refused, not queued. Service destruction cancels the HTTP call and joins
+  the file writer before its configuration boundary can reopen. No automatic retry/forced update.
+- `management_result` reports `action`, `status` (`accepted/completed/refused/failed`) and a bounded
+  generic `code`; no server-provided exception strings. `accepted/install_committed` is not an
+  installation-success claim. Own-package replacement now reconciles a bounded durable install
+  intent against installed package/version/signer pins and can report `completed/installed_verified`
+  without restarting camera/media/service (see follow-up below). Network failure can still delay
+  delivery. If installation needs user action it is refused/abandoned, not launched as an unattended prompt.
+  Successful commit retains the reservation until its matching installer callback/process exit;
+  a fast or stale callback cannot release another command's reservation.
+
+### Operator-staged release contract
+
+Only the configured backend origin is used, with `Authorization: Bearer <rig key>`:
+
+- `GET /api/device/releases/{releaseId}` → exactly `releaseId`, `packageName`, integer
+  `versionCode`, integer `sizeBytes`, 64-hex `sha256`.
+- `GET /api/device/releases/{releaseId}/apk` → APK bytes. Release IDs are
+  `[A-Za-z0-9_-]{1,80}`; there are no caller-selected URLs and **no redirects**.
+- Metadata ≤8 KiB; APK 1–256 MiB with exact length and SHA-256. Validate archive package is our
+  own `com.wozway.app`, version matches metadata and strictly increases, and the APK's current
+  signing-certificate set exactly equals the **installed app's** set. Signer rotation is not
+  implicitly trusted. Revalidate before own-package `PackageInstaller` commit.
+- Backend provisioning is an explicit operator action (`DEVICE_RELEASES_PATH`); an absent
+  staged manifest/APK simply refuses the command. Never download from a supplied external URL.
+- No install/uninstall, signature swap, device-owner provisioning or reboot is run by builds.
+  Do **not** replace an existing debug-signed install with an unrelated release key. Preserve its
+  trusted signer or leave remote updates unavailable; never uninstall to work around this guard.
+
+### Optional private release signing
+
+Normal `:wozway:assembleDebug` and unsigned `assembleRelease` do not require secrets. To build a
+signed artifact explicitly invoke `:wozway:assembleSignedRelease`. Missing/incomplete signing
+configuration fails closed. Provide `WOZWAY_KEYSTORE`, `WOZWAY_STORE_PASSWORD`, `WOZWAY_KEY_ALIAS`,
+`WOZWAY_KEY_PASSWORD` through a private environment, or set `WOZWAY_SIGNING_PROPERTIES` to a file
+**outside this working copy** containing `KEYSTORE`, `STORE_PASSWORD`, `KEY_ALIAS`, `KEY_PASSWORD`.
+Do not save secret values in shell history or this repository. No credentials are bundled.
+The keystore must itself use an **absolute path outside the working copy**, checked both lexically
+and after symlink resolution; relative/in-repo keystore paths are refused for signed releases.
+`WOZWAY_VERSION_CODE` optionally supplies a release version ≥60 (default **61**); the device still
+requires it to be greater than its installed version. This task only builds; no deployment.
+
+### Local validation and remaining gates
+
+The implementation was exercised with JVM tests, debug assembly and app/media Android lint,
+including invalid config/metadata/signers/commands, diagnostic redaction/bounds, concurrent
+boundary acquisition, fresh rechecks, cleanup failures and cancelled transfer/writer joining.
+The missing-signing-input task failed as intended. See `build/management-build.log` and
+`build/signing-fail-closed.log` for local output (generated, not committed).
+
+No management reboot, APK installation, physical device, ADB or audible test was performed by
+this implementation worker. Needed operator gates: existing-signer preservation, staged invalid/
+valid APK refusal/acceptance, package-installer results, reboot with fresh/released proof, setup
+through stop/destroy/restart, and audible phone/BT bidirectional/PTT/TTS/focus tests. After a
+platform/cleanup refusal that already released ancillary sensors/TTS, explicitly Stop/Start
+service to restore them; never restart automatically across an unresolved camera release.
+
+Final local verification for this implementation: **135 JVM tests passed** (camera 82, app 42,
+media 11), debug APK and **unsigned** release APK assembled, app/media debug + release lint
+completed with **0 errors** (existing/style/platform warnings remain). Sixteen added app/media
+checks cover management/config/transfer/route safety. Optional signed release without private
+inputs refused as intended; no trusted release key was supplied and no signed-install gate was run.
+
+### OTA replacement reporting follow-up
+
+Before PackageInstaller commit, one atomic ≤4 KiB record in app-private **no-backup** storage saves
+nonce, installer session ID, own package, expected version, installed signer SHA-256 pins, creation
+time and bounded report bookkeeping. It contains no keys, server URL or capture authority.
+Callbacks must match nonce **and** session ID. A callback status alone never qualifies success:
+`completed/installed_verified` requires the currently installed own package, exact expected
+version and exact current signer set. Pending session → `accepted/install_pending`; absent or
+ambiguous outcome → `accepted/install_outcome_unknown`; installation rejection → `failed`.
+Intents older than 24 hours (or future-dated) cannot qualify a later installation as completed.
+
+`MY_PACKAGE_REPLACED` and matching installer callbacks reconcile in the new process. With no
+running service, a **result-only**, authenticated control WebSocket gets at most seven seconds to
+send the report and close. All inbound commands are ignored. It starts **no foreground service,
+camera, media, sensor or installer operation**. An already-running service uses its existing
+control connection; the next explicit service/control reconnect can also reconcile. Each outcome
+has a persisted maximum of three delivery attempts; no old install/reboot/Start command is replayed.
+The current backend protocol has no per-message ACK, so a successful socket send/close does not
+erase evidence or claim dashboard delivery. Network-unavailable reports remain bounded/best-effort.
+
+**Migration caveat:** an older v60 updater cannot retroactively write this intent. Updating that
+binary directly to v61 reports `accepted/install_outcome_unknown_no_intent`, not fabricated
+completion. For the parent's positive 60→61 OTA gate, build outputs include a same-version v60
+baseline containing this persistence fix and a v61 target:
+
+- `build/outputs/ota/wozway-baseline60-debug.apk`
+- `build/outputs/ota/wozway-candidate61-debug.apk`
+
+Both signatures verify and their certificate pins match each other (normal developer debug
+signing); installed-device signer verification remains the parent's responsibility. Default
+version is 61; `WOZWAY_VERSION_CODE=60` remains supported solely for the parent-controlled baseline
+refresh. **This worker did not install either APK or run any physical test.**
+
+Follow-up validation: **50 app JVM tests passed**, including eight new durable-identity, process-
+roundtrip, wrong signer/version/package, callback nonce/session, expiration, malformed record and
+bounded-report tests. Debug and unsigned-release builds passed; debug/release app lint has zero
+errors. Opt-in signing rejected both relative and absolute in-repo keystore paths; normal debug
+assembly still passed with intentionally invalid optional signing settings. Evidence:
+`build/update-followup-build.log`, `build/update-baseline60-build.log`,
+`build/update-signing-path-check.log`, `build/update-debug-signing-independence.log`.
+Actual OTA/process-replacement delivery and audible/physical acceptance remain parent-run gates.

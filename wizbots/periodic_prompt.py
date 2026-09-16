@@ -1,6 +1,6 @@
 # /// script
 # requires-python = ">=3.11"
-# dependencies = ["websockets"]
+# dependencies = ["websockets>=15,<16"]
 # ///
 """
 periodic_prompt.py — Ask "Is now a good time?" at random intervals.
@@ -12,6 +12,7 @@ Usage:
 import argparse
 import asyncio
 import random
+
 from wozway import WizardClient
 
 
@@ -23,7 +24,10 @@ async def main():
     async with WizardClient(args.server) as client:
         while True:
             await asyncio.sleep(random.uniform(30, 120))
-            await client.speak("Is now a good time?")
+            try:
+                await client.speak("Is now a good time?")
+            except ConnectionError:
+                print("Speech dropped/uncertain; waiting for the next scheduled prompt")
 
 
 if __name__ == "__main__":

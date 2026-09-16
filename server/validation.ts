@@ -6,8 +6,15 @@ const text = (v: any, max = 1024): v is string => typeof v === 'string' && v.len
 export const validStreamId = (v: any): v is string => text(v, 200) && v.split('/').every(p => p !== '.' && p !== '..' && /^[\w.-]+$/.test(p));
 const battery = (v: any) => v == null || (finite(v) && v >= 0 && v <= 100);
 export function validateCommand(v: any): v is Command {
-    if (!object(v) || v.type !== 'command' || !['connect_camera','disconnect_camera','start_stream','stop_stream','stop_service','shutdown_camera','speak'].includes(v.action)) return false;
-    return v.action === 'speak' ? typeof v.text === 'string' && v.text.trim().length > 0 && v.text.length <= 2000 : v.text === undefined;
+    if (!object(v) || v.type !== 'command' || !['connect_camera','disconnect_camera','start_stream','stop_stream','stop_service','shutdown_camera','speak',
+        'refresh_camera','read_camera_clock','list_camera_files','list_recordings','set_recording_profile','sync_recordings','cancel_ingest',
+        'reboot_phone','collect_diagnostics','update_app','set_volume'].includes(v.action)) return false;
+    if (v.action === 'set_volume' ? !Number.isInteger(v.percent) || v.percent < 0 || v.percent > 100 : v.percent !== undefined) return false;
+    if (v.action === 'update_app' ? typeof v.releaseId !== 'string' || !/^[A-Za-z0-9_-]{1,80}$/.test(v.releaseId) : v.releaseId !== undefined) return false;
+    if (v.action === 'speak' ? !(typeof v.text === 'string' && v.text.trim().length > 0 && v.text.length <= 2000) : v.text !== undefined) return false;
+    if (v.action === 'set_recording_profile' ? !['8k30','5.7k30','5.7k60'].includes(v.profile) : v.profile !== undefined) return false;
+    if (v.recordingId !== undefined) return false;
+    return ['list_camera_files','list_recordings'].includes(v.action) ? v.offset === undefined || Number.isInteger(v.offset) && v.offset >= 0 && v.offset < (v.action === 'list_recordings' ? 1000 : 10000) : v.offset === undefined;
 }
 export function validateDeviceState(v: any): v is DeviceState {
     return object(v) && v.type === 'device_state' &&
@@ -16,6 +23,8 @@ export function validateDeviceState(v: any): v is DeviceState {
         (v.streamStartTime == null || (finite(v.streamStartTime) && v.streamStartTime > 0)) &&
         (v.cameraTimestampMs === undefined || (finite(v.cameraTimestampMs) && v.cameraTimestampMs >= 0)) &&
         (v.micRoute === undefined || ['phone', 'bluetooth', 'wired'].includes(v.micRoute)) &&
+        (v.session === undefined || ['idle','starting','active','ending','error'].includes(v.session)) &&
+        (v.masterRecordingId === undefined || typeof v.masterRecordingId === 'string' && /^[a-f0-9-]{36}$/.test(v.masterRecordingId)) &&
         battery(v.cameraBattery) && battery(v.phoneBattery) && (v.error === undefined || typeof v.error === 'string');
 }
 export function validateSensorData(v: any): v is SensorData {

@@ -1,5 +1,8 @@
 package com.wozway.camera
 
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.yield
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
@@ -25,6 +28,7 @@ data class CameraInfo(
 
 /** Connection, record-compatible preview and guarded idle-camera power-off. Never mutates SD media. */
 interface CameraSession {
+    val controls: CameraControls get() = throw UnsupportedOperationException("Camera controls unavailable")
     fun onDisconnected(listener: ((Throwable?) -> Unit)?)
     /** Optional, cancellable preparation (e.g. BLE wake). Resources remain owned until release. */
     suspend fun prepare(onWaking: () -> Unit) {}
@@ -55,14 +59,22 @@ class CameraConnectionOwner(
     private val shutdownTimeoutMs: Long = 45_000,
 ) {
     enum class Phase { IDLE, WAKING, CONNECTING, CONNECTED, SHUTTING_DOWN, SHUTDOWN, STOPPING, FAILED, RELEASE_FAILED }
-    data class State(val phase: Phase, val camera: CameraInfo? = null, val error: String? = null)
+    data class State(val phase: Phase, val camera: CameraInfo? = null, val error: String? = null, val operation: String? = null)
+
+    private class Operation(val name: String, val timeoutMs: Long, val action: suspend (CameraSession) -> Unit) {
+        var job: Job? = null
+        var cancelled = false
+        val done = CompletableDeferred<Result<Unit>>()
+    }
+    private class Request(val shutdown: (suspend () -> Unit)? = null, val operation: Operation? = null)
 
     private class Attempt {
         lateinit var job: Job
         var session: CameraSession? = null
         var stopping = false
         var failure: Throwable? = null
-        val shutdownRequests = Channel<suspend () -> Unit>(1)
+        val shutdownRequests = Channel<Request>(1)
+        var operation: Operation? = null
         var powerOffIssued = false
         var shutdownComplete = false
     }
@@ -129,15 +141,84 @@ class CameraConnectionOwner(
     /** Reserve the existing attempt; never wake/reconnect solely to shut down. No separate SDK job. */
     fun shutdown(stopMedia: suspend () -> Unit): Boolean = synchronized(lock) {
         val attempt = active
-        if (attempt == null || attempt.stopping || mutableState.value.phase != Phase.CONNECTED) {
+        if (attempt == null || attempt.stopping || attempt.operation != null || mutableState.value.phase != Phase.CONNECTED) {
             if (mutableState.value.phase !in setOf(Phase.SHUTTING_DOWN, Phase.SHUTDOWN)) {
                 mutableState.value = mutableState.value.copy(error = "Shutdown requires a connected, idle camera")
             }
             return false
         }
         mutableState.value = mutableState.value.copy(phase = Phase.SHUTTING_DOWN, error = null)
-        check(attempt.shutdownRequests.trySend(stopMedia).isSuccess)
+        check(attempt.shutdownRequests.trySend(Request(shutdown = stopMedia)).isSuccess)
         true
+    }
+
+    /** One reserved operation on the connection coroutine: SDK commands never race release. */
+    fun execute(name: String, timeoutMs: Long = 30_000, action: suspend (CameraSession) -> Unit): Boolean =
+        submit(name, timeoutMs, action) != null
+
+    private fun submit(name: String, timeoutMs: Long, action: suspend (CameraSession) -> Unit): Operation? = synchronized(lock) {
+        val attempt = active ?: return null
+        if (attempt.stopping || attempt.operation != null || mutableState.value.phase != Phase.CONNECTED) return null
+        val operation = Operation(name, timeoutMs, action)
+        attempt.operation = operation
+        mutableState.value = mutableState.value.copy(operation = name, error = null)
+        check(attempt.shutdownRequests.trySend(Request(operation = operation)).isSuccess)
+        operation
+    }
+
+    /** Await a serialized operation, including cancellation cleanup; never run SDK work off-owner. */
+    suspend fun perform(name: String, timeoutMs: Long = 45_000, action: suspend (CameraSession) -> Unit) {
+        var operation: Operation? = null
+        try {
+            withTimeout(20_000) {
+                while (operation == null) {
+                    currentCoroutineContext().ensureActive()
+                    check(state.value.phase == Phase.CONNECTED) { "Camera not connected" }
+                    operation = submit(name, timeoutMs, action)
+                    if (operation == null) { state.first { it.phase != Phase.CONNECTED || it.operation == null }; yield() }
+                }
+            }
+            checkNotNull(operation).done.await().getOrThrow()
+        } catch (e: CancellationException) {
+            // Includes cancellation at the reservation timeout boundary, after submit succeeded.
+            operation?.let { op ->
+                synchronized(lock) { op.cancelled = true; op.job?.cancel(e) }
+                withContext(NonCancellable) { op.done.await() }
+            }
+            throw e
+        }
+    }
+
+    fun cancelOperation(name: String): Boolean = synchronized(lock) {
+        val operation = active?.operation?.takeIf { it.name == name } ?: return false
+        operation.cancelled = true
+        operation.job?.cancel(CancellationException("Operation cancelled"))
+        true
+    }
+
+    private suspend fun runOperation(attempt: Attempt, session: CameraSession, operation: Operation) {
+        var failure: String? = null
+        var result: Result<Unit> = Result.success(Unit)
+        try {
+            withTimeout(operation.timeoutMs) {
+                val job = currentCoroutineContext()[Job]
+                synchronized(lock) {
+                    if (operation.cancelled) throw CancellationException("Operation cancelled")
+                    operation.job = job
+                }
+                operation.action(session)
+            }
+        } catch (error: Exception) {
+            result = Result.failure(error)
+            currentCoroutineContext().ensureActive()
+            failure = error.message ?: error.javaClass.simpleName
+        } finally {
+            synchronized(lock) {
+                attempt.operation = null
+                if (!attempt.stopping) mutableState.value = mutableState.value.copy(operation = null, error = failure)
+            }
+            operation.done.complete(result)
+        }
     }
 
     private suspend fun runAttempt(attempt: Attempt) {
@@ -173,7 +254,9 @@ class CameraConnectionOwner(
                 if (!attempt.stopping && active === attempt) mutableState.value = State(Phase.CONNECTED, info)
             }
             while (true) {
-                val stopMedia = attempt.shutdownRequests.receive()
+                val request = attempt.shutdownRequests.receive()
+                request.operation?.let { runOperation(attempt, session, it) }
+                val stopMedia = request.shutdown ?: continue
                 try {
                     withTimeout(shutdownTimeoutMs) {
                         val fresh = session.checkCanShutdown(info.serial)
@@ -214,6 +297,7 @@ class CameraConnectionOwner(
                 mutableState.value = State(if (attempt.shutdownComplete) Phase.SHUTTING_DOWN else Phase.STOPPING, mutableState.value.camera)
             }
             attempt.shutdownRequests.close()
+            attempt.operation?.done?.complete(Result.failure(CancellationException("Camera disconnected")))
             val session = synchronized(lock) { attempt.session }
             if (session != null) withContext(NonCancellable) {
                 // Listener removal failure must not skip the release attempt.

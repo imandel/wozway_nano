@@ -40,7 +40,28 @@ class StreamingTest {
         override suspend fun stop() { stops++; stopAction(); state.value = PublishState(PublishPhase.IDLE) }
     }
     private fun TestScope.controller(camera: Camera, pub: Pub, credentials: suspend () -> PublishCredentials = { credential }, mic: () -> Unit = {}) =
-        Streaming(backgroundScope, { camera }, credentials, { pub }, mic, startupTimeoutMs = 1000)
+        Streaming(backgroundScope, { camera }, credentials, { pub }, mic, startupTimeoutMs = 1000, recordingConfirmed = { true })
+
+    @Test fun sdNotConfirmedRefusesPublicationBeforeCredentialsOrPreview() = runTest {
+        val c = Camera(); val p = Pub(); var fetched = false
+        val s = Streaming(backgroundScope, { c }, { fetched = true; credential }, { p }, {}, recordingConfirmed = { false })
+        assertFalse(s.start()); runCurrent(); assertFalse(fetched); assertEquals(0, c.opens); assertEquals(0, p.starts)
+    }
+
+    @Test fun lostSdConfirmationStopsPublicationWithoutWaitingForAnotherVideoFrame() = runTest {
+        val c = Camera(); val p = Pub(); var confirmed = true
+        val s = Streaming(backgroundScope, { c }, { credential }, { p }, {}, recordingConfirmed = { confirmed })
+        s.start(); runCurrent(); assertEquals("live", s.state.value.stream)
+        confirmed = false; advanceTimeBy(251); runCurrent()
+        assertEquals(1, p.stops); assertEquals(1, c.closes); assertEquals("error", s.state.value.stream)
+    }
+
+    @Test fun throwingSdConfirmationIsUnknownNotAnUnsupervisedGuardFailure() = runTest {
+        val c = Camera(); val p = Pub(); var failed = false
+        val s = Streaming(backgroundScope, { c }, { credential }, { p }, {}, recordingConfirmed = { if (failed) error("released SDK handle") else true })
+        s.start(); runCurrent(); failed = true; advanceTimeBy(251); runCurrent()
+        assertEquals("error", s.state.value.stream); assertEquals(1, p.stops); assertFalse(s.start())
+    }
 
     @Test fun startStopAndReopen() = runTest {
         val camera = Camera(); val pub = Pub(); val s = controller(camera, pub)
@@ -152,7 +173,7 @@ class StreamingTest {
     @Test fun parentCancellationReleasesLiveResources() = runTest {
         val parent = CoroutineScope(SupervisorJob() + StandardTestDispatcher(testScheduler))
         val camera = Camera(); val pub = Pub()
-        val s = Streaming(parent, { camera }, { credential }, { pub }, {})
+        val s = Streaming(parent, { camera }, { credential }, { pub }, {}, recordingConfirmed = { true })
         s.start(); runCurrent(); parent.cancel(); runCurrent()
         assertEquals(1, pub.stops); assertEquals(1, camera.closes); assertFalse(s.start())
     }

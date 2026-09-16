@@ -1,0 +1,131 @@
+import { DEFAULT_CALIBRATION, radians } from './projection-math.js';
+
+export const VERTEX_SHADER = `attribute vec2 position; varying vec2 uv; void main(){uv=position*.5+.5;gl_Position=vec4(position,0.,1.);}`;
+export const FRAGMENT_SHADER = `precision highp float;
+varying vec2 uv; uniform sampler2D source; uniform vec2 viewport; uniform vec2 sourceSize;
+uniform float mode; uniform float yaw; uniform float pitch; uniform float fov; uniform float lensFov;
+uniform float swapLens; uniform float mirrorLens; uniform float rotation;
+void main(){
+ vec2 sampleUV=uv;
+ if(mode<.5){
+  float scale=(viewport.x/viewport.y)/(sourceSize.x/sourceSize.y);
+  sampleUV=vec2((uv.x-.5)*max(scale,1.)+.5,(uv.y-.5)*max(1./scale,1.)+.5);
+  if(any(lessThan(sampleUV,vec2(0.)))||any(greaterThan(sampleUV,vec2(1.)))){gl_FragColor=vec4(.035,.045,.04,1.);return;}
+ }else{
+  vec2 screen=(uv*2.-1.)*vec2(viewport.x/viewport.y,1.)*tan(fov*.5);
+  vec3 d=normalize(vec3(screen,1.));
+  d=vec3(d.x,d.y*cos(pitch)+d.z*sin(pitch),d.z*cos(pitch)-d.y*sin(pitch));
+  d=vec3(d.x*cos(yaw)+d.z*sin(yaw),d.y,d.z*cos(yaw)-d.x*sin(yaw));
+  bool rear=d.z<0.; float theta=acos(clamp(abs(d.z),0.,1.)); float radius=theta/(lensFov*.5);
+  if(radius>1.){gl_FragColor=vec4(.08,.08,.08,1.);return;}
+  vec2 p=vec2(rear?-d.x:d.x,d.y); p=length(p)>.000001?normalize(p)*radius:vec2(0.);
+  p.x*=mirrorLens>.5?-1.:1.;
+  p=vec2(p.x*cos(rotation)-p.y*sin(rotation),p.x*sin(rotation)+p.y*cos(rotation));
+  bool right=rear!=(swapLens>.5);
+  sampleUV=vec2(right?.75:.25,.5)+p*vec2(.25,.5);
+ }
+ gl_FragColor=texture2D(source,sampleUV);
+}`;
+
+// One decoded source; no second video element, canvas copy, CPU projection or animation timer.
+export function createPackedViewer(video, canvas, { onFrame = () => {}, onError = () => {} } = {}) {
+    const gl = canvas.getContext('webgl', { alpha: false, antialias: false, preserveDrawingBuffer: false });
+    if (!gl) throw new Error('WebGL unavailable');
+    const shaders = [];
+    function shader(type, text) {
+        const s = gl.createShader(type); shaders.push(s); gl.shaderSource(s, text); gl.compileShader(s);
+        if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw new Error('Projection shader unavailable');
+        return s;
+    }
+    const program = gl.createProgram();
+    gl.attachShader(program, shader(gl.VERTEX_SHADER, VERTEX_SHADER));
+    gl.attachShader(program, shader(gl.FRAGMENT_SHADER, FRAGMENT_SHADER)); gl.linkProgram(program);
+    if (!gl.getProgramParameter(program, gl.LINK_STATUS)) throw new Error('Projection unavailable');
+    gl.useProgram(program);
+    const buffer = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, buffer);
+    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1,-1, 1,-1, -1,1, -1,1, 1,-1, 1,1]), gl.STATIC_DRAW);
+    const position = gl.getAttribLocation(program, 'position'); gl.enableVertexAttribArray(position); gl.vertexAttribPointer(position, 2, gl.FLOAT, false, 0, 0);
+    const texture = gl.createTexture(); gl.bindTexture(gl.TEXTURE_2D, texture);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, true);
+    const locations = Object.fromEntries(['source','viewport','sourceSize','mode','yaw','pitch','fov','lensFov','swapLens','mirrorLens','rotation'].map(k => [k, gl.getUniformLocation(program, k)]));
+    const state = { mode: 'raw', yaw: 0, pitch: 0, fov: 90, ...DEFAULT_CALIBRATION };
+    let disposed = false, callback = null, uploaded = false, dirty = true, drag = null, failed = false;
+    const events = new AbortController();
+    const listen = (target, name, fn, options = {}) => target.addEventListener(name, fn, { ...options, signal: events.signal });
+    function draw() {
+        if (disposed || failed || document.hidden) return;
+        if (dirty && video.readyState >= 2 && video.videoWidth) {
+            try { gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, video); uploaded = true; dirty = false; }
+            catch { failed = true; onError('Video texture unavailable. Check browser GPU and source permissions.'); return; }
+        }
+        if (!uploaded) { gl.clearColor(.035, .045, .04, 1); gl.clear(gl.COLOR_BUFFER_BIT); return; }
+        gl.viewport(0, 0, canvas.width, canvas.height);
+        gl.uniform1i(locations.source, 0); gl.uniform2f(locations.viewport, canvas.width, canvas.height);
+        gl.uniform2f(locations.sourceSize, video.videoWidth || 2, video.videoHeight || 1);
+        for (const [key, value] of Object.entries({ mode: state.mode === 'raw' ? 0 : 1, yaw: radians(state.yaw), pitch: radians(state.pitch), fov: radians(state.fov), lensFov: radians(state.lensFov), swapLens: +state.swap, mirrorLens: +state.mirror, rotation: radians(state.rotation) })) gl.uniform1f(locations[key], value);
+        gl.drawArrays(gl.TRIANGLES, 0, 6);
+    }
+    function resize() {
+        const box = canvas.getBoundingClientRect(), dpr = Math.min(window.devicePixelRatio || 1, 2);
+        // Also cap total dimension on very large displays.
+        const scale = Math.min(dpr, 2560 / Math.max(box.width, box.height, 1));
+        canvas.width = Math.max(1, Math.round(box.width * scale)); canvas.height = Math.max(1, Math.round(box.height * scale)); draw();
+    }
+    function frame(now, metadata) {
+        callback = null; if (disposed) return;
+        dirty = true; draw(); onFrame({ at: now, mediaTime: metadata.mediaTime, presentedFrames: metadata.presentedFrames }); schedule();
+    }
+    function schedule() { if (!disposed && !failed && !document.hidden && callback === null && video.requestVideoFrameCallback) callback = video.requestVideoFrameCallback(frame); }
+    function cancel() { if (callback !== null) video.cancelVideoFrameCallback(callback); callback = null; }
+    listen(video, 'loadeddata', () => { dirty = true; draw(); schedule(); });
+    listen(video, 'seeked', () => { dirty = true; draw(); });
+    listen(video, 'emptied', () => { uploaded = false; dirty = true; draw(); });
+    // Event-driven fallback; never a requestAnimationFrame/setInterval render loop.
+    if (!video.requestVideoFrameCallback) listen(video, 'timeupdate', () => { dirty = true; draw(); onFrame({ at: performance.now(), mediaTime: video.currentTime }); });
+    listen(document, 'visibilitychange', () => { if (document.hidden) cancel(); else { dirty = true; resize(); schedule(); } });
+    listen(window, 'resize', resize);
+    listen(canvas, 'webglcontextlost', e => { e.preventDefault(); failed = true; cancel(); onError('GPU context lost. Reload this page to restore projection; camera session is unaffected.'); });
+    function pan(dx, dy) { if (state.mode !== 'sphere') return; state.yaw = (state.yaw + dx) % 360; state.pitch = Math.max(-89, Math.min(89, state.pitch + dy)); draw(); }
+    listen(canvas, 'pointerdown', e => { if (state.mode !== 'sphere' || e.button !== 0) return; canvas.focus(); canvas.setPointerCapture(e.pointerId); drag = { id: e.pointerId, x: e.clientX, y: e.clientY }; });
+    listen(canvas, 'pointermove', e => { if (!drag || drag.id !== e.pointerId) return; pan((drag.x-e.clientX)*.2, (e.clientY-drag.y)*.2); drag.x=e.clientX; drag.y=e.clientY; });
+    for (const name of ['pointerup','pointercancel','lostpointercapture']) listen(canvas, name, () => { drag = null; });
+    listen(canvas, 'wheel', e => { if (state.mode === 'raw') return; e.preventDefault(); state.fov = Math.max(35, Math.min(120, state.fov + e.deltaY*.04)); draw(); }, { passive: false });
+    listen(canvas, 'keydown', e => {
+        const keys = ['ArrowLeft','ArrowRight','ArrowUp','ArrowDown','+','=','-','Home']; if (!keys.includes(e.key)) return; e.preventDefault();
+        if (e.key === 'Home') { state.yaw = state.mode === 'rear' ? 180 : 0; state.pitch = 0; state.fov = 90; }
+        else if (e.key === '+' || e.key === '=') state.fov = Math.max(35, state.fov-5);
+        else if (e.key === '-') state.fov = Math.min(120, state.fov+5);
+        else pan(e.key === 'ArrowRight' ? 5 : e.key === 'ArrowLeft' ? -5 : 0, e.key === 'ArrowUp' ? 5 : e.key === 'ArrowDown' ? -5 : 0);
+        draw();
+    });
+    const observer = new ResizeObserver(resize); observer.observe(canvas); resize(); schedule();
+    return {
+        setMode(mode) { if (!['raw','front','rear','sphere'].includes(mode)) return; state.mode = mode; state.yaw = mode === 'rear' ? 180 : 0; state.pitch = 0; draw(); },
+        zoom(delta) { state.fov = Math.max(35, Math.min(120, state.fov + delta)); draw(); },
+        calibrate(value) {
+            if (Number.isFinite(value.lensFov)) state.lensFov = Math.max(180, Math.min(240, value.lensFov));
+            if (Number.isFinite(value.rotation)) state.rotation = Math.max(-180, Math.min(180, value.rotation));
+            if (typeof value.swap === 'boolean') state.swap = value.swap;
+            if (typeof value.mirror === 'boolean') state.mirror = value.mirror;
+            draw();
+        },
+        dispose() { disposed = true; cancel(); events.abort(); observer.disconnect(); gl.deleteTexture(texture); gl.deleteBuffer(buffer); gl.deleteProgram(program); shaders.forEach(s => gl.deleteShader(s)); },
+    };
+}
+
+export function bindProjectionControls(root, viewer) {
+    const events = new AbortController();
+    root.querySelectorAll('[data-view]').forEach(button => button.addEventListener('click', () => {
+        viewer.setMode(button.dataset.view);
+        root.querySelectorAll('[data-view]').forEach(b => b.setAttribute('aria-pressed', String(b === button)));
+    }, { signal: events.signal }));
+    root.querySelectorAll('[data-zoom]').forEach(button => button.addEventListener('click', () => viewer.zoom(Number(button.dataset.zoom)), { signal: events.signal }));
+    root.querySelectorAll('[data-calibration]').forEach(input => input.addEventListener('input', () => viewer.calibrate({ [input.dataset.calibration]: input.type === 'checkbox' ? input.checked : Number(input.value) }), { signal: events.signal }));
+    return () => events.abort();
+}
+export function projectionControls() {
+    return `<div class="projection-modes" role="group" aria-label="Video projection"><button data-view="raw" aria-pressed="true">Raw</button><button data-view="front" aria-pressed="false">Front</button><button data-view="rear" aria-pressed="false">Rear</button><button data-view="sphere" aria-pressed="false">Sphere</button><button data-zoom="-10" aria-label="Zoom in">+</button><button data-zoom="10" aria-label="Zoom out">−</button></div>
+    <details class="calibration"><summary>Lens calibration · approximate</summary><p>Front defaults to the left packed lens; physical mounting direction is unverified. Swap if needed. No factory stitching. Hemisphere seam and parallax are expected. Sphere: drag / arrow keys. Scroll or +/− to zoom; Home to reset.</p><label>Lens FOV <input data-calibration="lensFov" type="number" min="180" max="240" value="200" step="1">°</label><label><input data-calibration="swap" type="checkbox">Swap lenses</label><label><input data-calibration="mirror" type="checkbox">Mirror both lenses</label><label>Lens rotation <input data-calibration="rotation" type="number" min="-180" max="180" value="0" step="1">°</label></details>`;
+}

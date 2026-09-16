@@ -24,6 +24,12 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.flow.first
+import org.json.JSONArray
+import java.io.File
 import org.json.JSONObject
 
 /**
@@ -47,6 +53,22 @@ class WozwayService : Service() {
         private const val CHANNEL = "wozway"
         private const val NOTIFICATION_ID = 1
         private const val TAG = "WozwayService"
+        private val configurationBoundary = ExclusiveBoundary()
+        private val diagnostics = DiagnosticRing()
+        @Volatile private var instance: WozwayService? = null
+
+        /** No restart: only a fully released/stopped service may change its immutable configuration. */
+        fun configure(context: Context, config: RigConfiguration) {
+            config.validate(context.applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE != 0)
+            check(configurationBoundary.enter()) { "Stop service and wait for complete cleanup before saving setup" }
+            try {
+                check(RecordingJournal(File(context.filesDir, "master-journal")).all().all { it.phase == "finalized" }) { "Reconcile uncertain recording journal before changing setup" }
+                Prefs.saveConfiguration(context, config)
+                diagnostics.add("configuration_saved")
+            } finally { configurationBoundary.leave() }
+        }
+        fun installResult(attempt: String) { instance?.onInstallResult(attempt) }
+        fun reportPendingUpdate() { instance?.reportStoredUpdate() }
 
         private val mutableCamera = MutableStateFlow(CameraConnectionOwner.State(CameraConnectionOwner.Phase.IDLE))
         /** Latest camera owner state; IDLE when the service is not running. */
@@ -60,44 +82,86 @@ class WozwayService : Service() {
         private val mutableGps = MutableStateFlow("off")
         /** "off" (no permission), "pending" (needs a foreground/eligible start), or "on". */
         val gps: StateFlow<String> = mutableGps.asStateFlow()
+        private val mutableOperations = MutableStateFlow("{}")
+        val cameraOperations: StateFlow<String> = mutableOperations.asStateFlow()
+        private val mutableSession = MutableStateFlow(SessionWorkflow.State())
+        val session: StateFlow<SessionWorkflow.State> = mutableSession.asStateFlow()
 
         fun start(context: Context) {
+            if (instance?.shuttingDown == true || (instance == null && configurationBoundary.isHeld())) return
             context.startForegroundService(Intent(context, WozwayService::class.java).setAction(ACTION_START))
         }
 
         /** Delivers a command through the service, starting it if necessary. */
         fun send(context: Context, command: Command, source: CommandSource) {
+            if (instance?.shuttingDown == true || (instance == null && configurationBoundary.isHeld())) return
             val intent = Intent(context, WozwayService::class.java).setAction(ACTION_COMMAND)
                 .putExtra(EXTRA_ACTION, command.action).putExtra(EXTRA_SOURCE, source.name)
             if (command is Command.Speak) intent.putExtra(EXTRA_TEXT, command.text)
+            if (command is Command.SetRecordingProfile) intent.putExtra("profile", command.profile.id)
+            if (command is Command.ListCameraFiles) intent.putExtra("offset", command.offset)
+            if (command is Command.ListRecordings) intent.putExtra("offset", command.offset)
+            if (command is Command.UpdateApp) intent.putExtra("releaseId", command.releaseId)
+            if (command is Command.SetVolume) intent.putExtra("percent", command.percent)
             context.startForegroundService(intent)
         }
 
         fun usbAttached(context: Context) {
+            if (instance?.shuttingDown == true || (instance == null && configurationBoundary.isHeld())) return
             if (Prefs.usbAttachSuppressed(context)) return
             context.startForegroundService(Intent(context, WozwayService::class.java).setAction(ACTION_USB_ATTACHED))
         }
     }
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+    private var ownsConfigurationBoundary = false
     private lateinit var owner: CameraConnectionOwner
     private var wakeLock: PowerManager.WakeLock? = null
     private var control: ControlClient? = null
     private lateinit var streaming: Streaming
+    private lateinit var operations: CameraOperations
+    private lateinit var workflow: SessionWorkflow
     private var sensors: Sensors? = null
     private var speech: Speech? = null
+    private val management = ExclusiveBoundary()
+    @Volatile private var releasedIdle = false
+    @Volatile private var installing = false
+    @Volatile private var installToken: String? = null
+    private var managementJob: Job? = null
     @Volatile private var shuttingDown = false
     @Volatile private var disconnecting = false
 
     override fun onCreate() {
         super.onCreate()
+        ownsConfigurationBoundary = configurationBoundary.enter()
+        if (!ownsConfigurationBoundary) {
+            // A previously queued Android start can arrive after onDestroy but before its
+            // asynchronous cleanup joins. Refuse without creating a second owner or crashing.
+            startForeground(NOTIFICATION_ID, buildNotification(CameraConnectionOwner.State(CameraConnectionOwner.Phase.IDLE)))
+            stopSelf()
+            return
+        }
+        instance = this
+        diagnostics.add("service_started")
         val serial = Prefs.expectedCameraSerial(this)
         owner = CameraConnectionOwner(scope, { InstaUsbSession.createWithWake(application, serial) }, serial,
             startupTimeoutMs = 75_000) // 30 s wake/enumeration within a bounded total wake + USB startup.
         streaming = Streaming(scope, owner::connectedSession, PublishCredentialsClient(this)::fetch,
-            { LiveKitPublisher(applicationContext, scope) }, ::enterMicrophoneForeground)
-        scope.launch { owner.state.collect { mutableCamera.value = it; updateNotification(it); reportState() } }
-        scope.launch { streaming.state.collect { mutableStream.value = it; reportState() } }
+            { LiveKitPublisher(applicationContext, scope, Prefs.audioRoute(this)) }, ::enterMicrophoneForeground,
+            recordingConfirmed = { operations.recordingConfirmed() })
+        scope.launch { owner.state.collect {
+            if (it.phase == CameraConnectionOwner.Phase.SHUTDOWN) releasedIdle = true
+            mutableCamera.value = it; updateNotification(it); reportState()
+        } }
+        scope.launch { streaming.state.collect { mutableStream.value = it; if (::operations.isInitialized) it.startedAt?.let(operations::linkPublication); reportState() } }
+        operations = CameraOperations(this, scope, owner, { streaming.state.value }, streaming::requireReleased, ::sendToControl)
+        workflow = SessionWorkflow(scope,
+            { streaming.requireReleased(); enterMicrophoneForeground() }, operations::prepareSession, streaming::start,
+            { streaming.stop() }, streaming::stopAndRequireReleased, operations::endSession,
+            { streaming.state.value.stream in listOf("starting", "live", "stopping") })
+        scope.launch { workflow.state.collect { mutableSession.value = it; reportState() } }
+        operations.start()
+        scope.launch { operations.state.collect { mutableOperations.value = it } }
         mutableRunning.value = true
         startControl()
         speech = Speech(this, ::sendToControl)
@@ -134,6 +198,9 @@ class WozwayService : Service() {
      */
     @Synchronized
     private fun enterForeground() {
+        // Activity/permission refresh intents must not recreate ancillary resources during
+        // maintenance or final service cleanup (handle() shares this monitor).
+        if (management.isHeld() || shuttingDown) return
         val notification = buildNotification(owner.state.value)
         val baseTypes = ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE or
             (if (microphoneForeground && Build.VERSION.SDK_INT >= 30) ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE else 0)
@@ -156,18 +223,25 @@ class WozwayService : Service() {
 
     private fun startControl() {
         val url = Prefs.controlUrl(this) ?: run { Log.w(TAG, "control URL not configured"); return }
-        val client = ControlClient(scope, url, onCommand = { handle(it, CommandSource.DASHBOARD) }, onConnected = { reportState() }, sharedSecret = Prefs.sharedSecret(this))
+        val key = Prefs.sharedSecret(this) ?: run { Log.w(TAG, "rig key not configured"); return }
+        val uri = runCatching { java.net.URI(url) }.getOrNull() ?: return
+        val debug = applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE != 0
+        if (uri.rawUserInfo != null || uri.host == null || uri.scheme !in (if (debug) listOf("ws", "wss") else listOf("wss"))) return
+        val client = ControlClient(scope, url, onCommand = { handle(it, CommandSource.DASHBOARD) }, onConnected = { reportState(); operations.connected(); reportStoredUpdate() }, sharedSecret = key)
         control = client
         scope.launch { client.state.collect { mutableControl.value = it } }
         client.start()
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        if (!ownsConfigurationBoundary) { stopSelf(startId); return START_NOT_STICKY }
         enterForeground()
         when (intent?.action) {
             ACTION_COMMAND -> {
                 val source = intent.getStringExtra(EXTRA_SOURCE)?.let { runCatching { CommandSource.valueOf(it) }.getOrNull() } ?: CommandSource.LOCAL_UI
-                val command = Command.parse(intent.getStringExtra(EXTRA_ACTION), intent.getStringExtra(EXTRA_TEXT))
+                val command = Command.parse(intent.getStringExtra(EXTRA_ACTION), intent.getStringExtra(EXTRA_TEXT),
+                    intent.getStringExtra("profile"), intent.getIntExtra("offset", 0), intent.getStringExtra("releaseId"),
+                    if (intent.hasExtra("percent")) intent.getIntExtra("percent", -1) else null)
                 if (command == null) Log.w(TAG, "invalid command intent") else handle(command, source)
             }
             ACTION_USB_ATTACHED -> handle(Command.ConnectCamera, CommandSource.USB_ATTACH)
@@ -182,9 +256,12 @@ class WozwayService : Service() {
     fun handle(command: Command, source: CommandSource) {
         Log.i(TAG, "command ${command.action} from $source (camera=${owner.state.value.phase})")
         if (shuttingDown) { Log.w(TAG, "ignored during shutdown"); return }
+        if (management.isHeld()) { managementResult(command.action, "refused", "management_busy"); return }
         when (command) {
+            Command.RebootPhone, Command.CollectDiagnostics, is Command.UpdateApp, is Command.SetVolume -> manage(command)
             Command.ConnectCamera -> {
                 if (source == CommandSource.USB_ATTACH && Prefs.usbAttachSuppressed(this)) return
+                releasedIdle = false
                 if (!disconnecting && owner.start()) {
                     if (source != CommandSource.USB_ATTACH) Prefs.suppressUsbAttach(this, false)
                     acquireWakeLock()
@@ -195,10 +272,27 @@ class WozwayService : Service() {
                 if (disconnecting) return
                 disconnecting = true
                 streaming.stop()
-                scope.launch { streaming.stopAndJoin(); owner.stop(); disconnecting = false }
+                scope.launch {
+                    var idleProof = false
+                    try {
+                        if (workflow.state.value.phase == "idle" && operations.managementJournalSafe()) {
+                            streaming.requireReleased()
+                            operations.requireManagementIdle()
+                            idleProof = true
+                        }
+                    } catch (_: Exception) { /* disconnect remains allowed, but never grants idle proof */ }
+                    releasedIdle = false
+                    workflow.cancelAndJoin(); streaming.stopAndJoin(); owner.stop()
+                    val terminal = owner.state.first { it.phase !in listOf(CameraConnectionOwner.Phase.STOPPING, CameraConnectionOwner.Phase.CONNECTED, CameraConnectionOwner.Phase.CONNECTING, CameraConnectionOwner.Phase.WAKING) }
+                    releasedIdle = idleProof && terminal.phase == CameraConnectionOwner.Phase.IDLE
+                    disconnecting = false
+                }
             }
-            Command.StartStream -> if (!disconnecting) streaming.start()
-            Command.StopStream -> streaming.stop()
+            Command.StartStream -> if (!disconnecting) {
+                if (owner.state.value.operation == "sync_recordings") operations.reject("Pause sync before starting a session")
+                else if (!workflow.start()) operations.reject("Session already starting, ending or publishing")
+            }
+            Command.StopStream -> if (!disconnecting) workflow.end()
             is Command.Speak -> speech?.speak(command.text)
             Command.ShutdownCamera -> {
                 Prefs.suppressUsbAttach(this, true)
@@ -208,6 +302,134 @@ class WozwayService : Service() {
                 reportState()
             }
             Command.StopService -> { streaming.stop(); shutdown() }
+            else -> if (!disconnecting) {
+                if (command == Command.SyncRecordings && workflow.state.value.phase in listOf("starting", "ending")) operations.reject("Wait for session transition before syncing")
+                else operations.handle(command)
+            }
+        }
+    }
+
+    private fun managementResult(action: String, status: String, code: String) {
+        diagnostics.add("management_$status")
+        sendToControl(JSONObject().put("type", "management_result").put("action", action)
+            .put("status", status).put("code", code))
+    }
+
+    private fun requireManagementIdle() {
+        streaming.requireReleased()
+        ManagementPolicy.requireIdle(true, workflow.state.value.phase == "idle", owner.state.value.operation, operations.managementJournalSafe())
+        check(!disconnecting && !shuttingDown) { "Cleanup in progress" }
+    }
+
+    private suspend fun proveCameraIdle() {
+        if (owner.state.value.phase == CameraConnectionOwner.Phase.CONNECTED) operations.requireManagementIdle()
+        else ManagementPolicy.requireCameraIdle(false, false, releasedIdle && owner.state.value.phase in
+            listOf(CameraConnectionOwner.Phase.IDLE, CameraConnectionOwner.Phase.SHUTDOWN))
+    }
+
+    /** No workflow End/SD stop here. Keep authenticated control alive for bounded results. */
+    private fun maintenance() = PhoneMaintenance(::requireManagementIdle, ::proveCameraIdle,
+        streaming::stopAndRequireReleased, releaseCamera = {
+            if (owner.state.value.phase == CameraConnectionOwner.Phase.CONNECTED) {
+                releasedIdle = false
+                check(Prefs.suppressUsbAttach(this, true)) { "Could not suppress auto-attach" }
+                owner.stop()
+                val terminal = withTimeout(30_000) { owner.state.first { it.phase != CameraConnectionOwner.Phase.STOPPING } }
+                check(terminal.phase == CameraConnectionOwner.Phase.IDLE) { "Camera cleanup failed" }
+                releasedIdle = true
+            } else {
+                // A physical disconnect between the proof and release is not an idle release.
+                proveCameraIdle()
+            }
+        }, releaseAncillary = {
+            speech?.shutdown(); speech = null
+            sensors?.stop(); sensors = null
+            mutableGps.value = "off"
+            releaseWakeLock()
+        })
+
+    private fun manage(command: Command) {
+        if (!management.enter()) return
+        managementJob = scope.launch(start = kotlinx.coroutines.CoroutineStart.LAZY) {
+            var staged: AppUpdater.Staged? = null
+            try {
+                if (command == Command.CollectDiagnostics) {
+                    val info = JSONObject().put("versionCode", packageManager.getPackageInfo(packageName, 0).longVersionCode)
+                        .put("cameraPhase", owner.state.value.phase.name).put("mediaPhase", streaming.state.value.stream)
+                        .put("sessionPhase", workflow.state.value.phase).put("deviceOwner", DeviceAdmin.isDeviceOwner(this@WozwayService))
+                        .put("micRoute", streaming.state.value.micRoute?.takeIf { it in listOf("phone", "bluetooth", "wired") } ?: "unknown")
+                        .put("configuredAudioRoute", Prefs.audioRoute(this@WozwayService).takeIf { it in listOf("auto", "phone", "bluetooth") } ?: "auto")
+                        .put("events", JSONArray(diagnostics.snapshot().map { JSONObject().put("at", it.at).put("event", it.event) }))
+                    val message = JSONObject().put("type", "diagnostics").put("diagnostics", info)
+                    check(message.toString().toByteArray(Charsets.UTF_8).size <= 64 * 1024)
+                    check(control?.send(message) == true) { "Authenticated control unavailable" }
+                    managementResult(command.action, "completed", "diagnostics_sent")
+                } else {
+                    check(DeviceAdmin.isDeviceOwner(this@WozwayService)) { "Device owner required" }
+                    if (command is Command.SetVolume) {
+                        require(command.percent in 0..100)
+                        val audio = getSystemService(android.media.AudioManager::class.java)
+                        check(!audio.isVolumeFixed) { "Volume fixed" }
+                        val max = audio.getStreamMaxVolume(android.media.AudioManager.STREAM_MUSIC)
+                        val min = audio.getStreamMinVolume(android.media.AudioManager.STREAM_MUSIC)
+                        audio.setStreamVolume(android.media.AudioManager.STREAM_MUSIC, (max * command.percent / 100).coerceIn(min, max), 0)
+                        managementResult(command.action, "completed", "media_volume_set")
+                    } else {
+                        val safety = maintenance()
+                        safety.prepare()
+                        managementResult(command.action, "accepted", "idle_verified")
+                        val updater = AppUpdater(this@WozwayService)
+                        if (command is Command.UpdateApp) staged = updater.stage(command.releaseId)
+                        safety.release()
+                        when (command) {
+                            Command.RebootPhone -> {
+                                managementResult(command.action, "accepted", "reboot_requested")
+                                getSystemService(android.app.admin.DevicePolicyManager::class.java).reboot(android.content.ComponentName(this@WozwayService, DeviceAdmin::class.java))
+                                // Keep the reservation if the platform returns before reboot.
+                                installing = true
+                            }
+                            is Command.UpdateApp -> {
+                                installing = true
+                                val token = java.util.UUID.randomUUID().toString().also { installToken = it }
+                                withContext(Dispatchers.IO) { updater.install(checkNotNull(staged), token) }
+                                managementResult(command.action, "accepted", "install_committed")
+                            }
+                            else -> error("Invalid management operation")
+                        }
+                    }
+                }
+            } catch (_: Exception) {
+                installing = false
+                managementResult(command.action, "refused", "safety_or_operation_failed")
+            } finally {
+                staged?.file?.delete()
+                if (!installing) { installToken = null; management.leave() }
+            }
+        }.also { it.start() }
+    }
+
+    private fun onInstallResult(attempt: String) {
+        if (attempt != installToken) { reportStoredUpdate(); return }
+        val committing = managementJob
+        scope.launch {
+            // A fast installer callback must not unlock commands while commit/finally is still
+            // running, nor may an old callback release a later maintenance reservation.
+            committing?.join()
+            synchronized(this@WozwayService) {
+                if (!installing || attempt != installToken) return@synchronized
+                // Installer STATUS_SUCCESS alone is not proof across package/process replacement.
+                // The durable intent and current PackageManager identity determine the report.
+                reportStoredUpdate()
+                installing = false; installToken = null
+                management.leave()
+            }
+        }
+    }
+
+    private fun reportStoredUpdate() {
+        scope.launch {
+            if (control?.state?.value != ControlClient.State.CONNECTED) return@launch
+            runCatching { PendingUpdates.reserveReport(this@WozwayService)?.let { sendToControl(PendingUpdates.message(it)) } }
         }
     }
 
@@ -227,11 +449,13 @@ class WozwayService : Service() {
         val stream = streaming.state.value
         val message = JSONObject().put("type", "device_state").put("camera", cameraState).put("stream", stream.stream)
             .put("timestamp", System.currentTimeMillis())
+            .put("session", mutableSession.value.phase)
+        if (::operations.isInitialized) JSONObject(operations.state.value).optString("ownedId").takeIf { it.isNotBlank() && it != "null" }?.let { message.put("masterRecordingId", it) }
         if (battery in 0..100) message.put("phoneBattery", battery)
         stream.startedAt?.let { message.put("streamStartTime", it) }
         stream.firstFrameCameraMs?.let { message.put("cameraTimestampMs", it) }
         stream.micRoute?.let { message.put("micRoute", it) }
-        (camera.error ?: stream.error)?.let { message.put("error", it) }
+        (camera.error ?: mutableSession.value.error ?: stream.error)?.let { message.put("error", it) }
         client.send(message)
     }
 
@@ -241,6 +465,7 @@ class WozwayService : Service() {
         shuttingDown = true
         streaming.stop()
         scope.launch {
+            workflow.cancelAndJoin()
             streaming.stopAndJoin()
             owner.stop()
             owner.state.collect { state ->
@@ -253,7 +478,10 @@ class WozwayService : Service() {
     }
 
     override fun onDestroy() {
+        if (!ownsConfigurationBoundary) { scope.cancel(); super.onDestroy(); return }
         mutableRunning.value = false
+        diagnostics.add("service_stopped")
+        if (instance === this) instance = null
         sensors?.stop(); sensors = null
         speech?.shutdown(); speech = null
         control?.stop(); control = null
@@ -261,9 +489,20 @@ class WozwayService : Service() {
         streaming.stop()
         // Cancellation runs both owners' NonCancellable cleanup, including media startup failure.
         scope.cancel()
+        // onDestroy is not a cleanup barrier. Keep setup locked until non-cancellable SDK/media
+        // cleanup has joined; failed cleanup deliberately retains the lock until process restart.
+        CoroutineScope(Dispatchers.Default).launch {
+            scope.coroutineContext[Job]?.join()
+            File(cacheDir, "staged-update.apk").delete()
+            val released = runCatching { streaming.requireReleased() }.isSuccess &&
+                owner.state.value.phase in listOf(CameraConnectionOwner.Phase.IDLE, CameraConnectionOwner.Phase.FAILED, CameraConnectionOwner.Phase.SHUTDOWN)
+            if (released) configurationBoundary.leave()
+        }
         releaseWakeLock()
         mutableCamera.value = CameraConnectionOwner.State(CameraConnectionOwner.Phase.IDLE)
         mutableStream.value = Streaming.State("idle")
+        mutableOperations.value = "{}"
+        mutableSession.value = SessionWorkflow.State()
         super.onDestroy()
     }
 

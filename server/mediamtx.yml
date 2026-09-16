@@ -1,3 +1,5 @@
+# Legacy MediaMTX reference only; new media uses LiveKit. Never expose anonymous legacy ports.
+# Inherit WIZARD_SHARED_SECRET privately for loopback authenticated backend hooks.
 ###############################################
 # Global settings
 
@@ -213,7 +215,7 @@ pprofTrustedProxies: []
 # Enable downloading recordings from the playback server.
 playback: yes
 # Address of the playback server listener.
-playbackAddress: :9996
+playbackAddress: 127.0.0.1:9996
 # Enable TLS/HTTPS on the playback server.
 playbackEncryption: no
 # Path to the server key. This is needed only when encryption is yes.
@@ -296,7 +298,7 @@ rtmpServerCert: server.crt
 # Enable reading streams with the HLS protocol.
 hls: yes
 # Address of the HLS listener.
-hlsAddress: :8888
+hlsAddress: 127.0.0.1:8888
 # Enable TLS/HTTPS on the HLS server.
 # This is required for Low-Latency HLS.
 hlsEncryption: no
@@ -355,7 +357,7 @@ hlsMuxerCloseAfter: 60s
 # Enable publishing and reading streams with the WebRTC protocol.
 webrtc: yes
 # Address of the WebRTC HTTP listener.
-webrtcAddress: :8889
+webrtcAddress: 127.0.0.1:8889
 # Enable TLS/HTTPS on the WebRTC server.
 webrtcEncryption: no
 # Path to the server key.
@@ -742,10 +744,12 @@ paths:
     runOnRecordSegmentCreate: >
       curl -s -X POST http://localhost:3002/hooks/segment
       -H "Content-Type: application/json"
+      -H "Authorization: Bearer $WIZARD_SHARED_SECRET"
       -d "{\"event\":\"create\",\"path\":\"$MTX_PATH\",\"segmentPath\":\"$MTX_SEGMENT_PATH\"}"
     runOnRecordSegmentComplete: >
       bash -c 'curl -s -X POST http://localhost:3002/hooks/segment
       -H "Content-Type: application/json"
+      -H "Authorization: Bearer $WIZARD_SHARED_SECRET"
       -d "{\"event\":\"complete\",\"path\":\"$MTX_PATH\",\"segmentPath\":\"$MTX_SEGMENT_PATH\",\"duration\":\"$MTX_SEGMENT_DURATION\"}";
       ./scripts/process-segment.sh "$MTX_SEGMENT_PATH"'
   
@@ -756,6 +760,7 @@ paths:
     runOnReady: >
       bash -c 'curl -s -X POST http://localhost:3002/hooks/stream
       -H "Content-Type: application/json"
+      -H "Authorization: Bearer $WIZARD_SHARED_SECRET"
       -d "{\"event\":\"ready\",\"path\":\"$MTX_PATH\",\"sourceType\":\"$MTX_SOURCE_TYPE\",\"sourceId\":\"$MTX_SOURCE_ID\"}" &
       ffmpeg -i rtmp://localhost:3001/$MTX_PATH
       -c:v copy -c:a libopus -b:a 128k
@@ -764,6 +769,7 @@ paths:
     runOnNotReady: >
       curl -s -X POST http://localhost:3002/hooks/stream
       -H "Content-Type: application/json"
+      -H "Authorization: Bearer $WIZARD_SHARED_SECRET"
       -d "{\"event\":\"not_ready\",\"path\":\"$MTX_PATH\",\"sourceType\":\"$MTX_SOURCE_TYPE\",\"sourceId\":\"$MTX_SOURCE_ID\"}"
       
   all_others:

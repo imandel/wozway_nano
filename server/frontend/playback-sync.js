@@ -29,6 +29,7 @@ export class PlaybackController {
 
         this._syncId = 0;
         this._videoDriving = false;
+        this._pendingWaits = new Set();
     }
 
     setVideoElement(el) {
@@ -59,6 +60,7 @@ export class PlaybackController {
     loadSession(session, videoTimespans) {
         this.pause();
         this._syncId++;
+        this._cancelPendingWaits();
         this.session = session;
         this.videoTimespans = videoTimespans;
         this.startTime = session.startTimestamp;
@@ -76,8 +78,16 @@ export class PlaybackController {
         }
     }
 
+    unload() {
+        this.pause(); this._syncId++; this._cancelPendingWaits(); this._clearVideo();
+        this.session = null; this.videoTimespans = null; this.currentTime = 0;
+        this.startTime = 0; this.endTime = 0; this._notify();
+    }
+
+    _cancelPendingWaits() { for (const cancel of [...this._pendingWaits]) cancel(); }
+
     play() {
-        if (this.isPlaying) return;
+        if (this.isPlaying || !this.session) return;
         this.isPlaying = true;
         this._notify();
         this._syncAndStart();
@@ -206,18 +216,21 @@ export class PlaybackController {
     _waitForEvent(eventName, timeoutMs = 5000) {
         const video = this._videoElement;
         return new Promise((resolve) => {
-            const timer = setTimeout(() => { cleanup(); resolve(false); }, timeoutMs);
-            const onEvent = () => { cleanup(); resolve(true); };
+            const finish = success => { cleanup(); resolve(success); };
+            const timer = setTimeout(() => finish(false), timeoutMs);
+            const onEvent = () => finish(true), cancel = () => finish(false);
             const cleanup = () => {
-                clearTimeout(timer);
-                video.removeEventListener(eventName, onEvent);
+                clearTimeout(timer); this._pendingWaits.delete(cancel);
+                video.removeEventListener(eventName, onEvent); video.removeEventListener('error', cancel);
             };
-            video.addEventListener(eventName, onEvent, { once: true });
+            this._pendingWaits.add(cancel);
+            video.addEventListener(eventName, onEvent, { once: true }); video.addEventListener('error', cancel, { once: true });
         });
     }
 
     async _syncAndStart() {
         const mySyncId = ++this._syncId;
+        this._cancelPendingWaits();
         const video = this._videoElement;
         const targetTime = this.currentTime;
         const span = this.findVideoSpan(targetTime);
@@ -267,19 +280,11 @@ export class PlaybackController {
         // Use loadeddata (first frame decoded) rather than canplay (enough buffered)
         // so playback begins as soon as possible — the fMP4 files are streaming-friendly.
         try {
-            await new Promise((resolve, reject) => {
-                const onReady = () => { cleanup(); resolve(); };
-                const onError = () => { cleanup(); reject(new Error('Video load failed')); };
-                const cleanup = () => {
-                    video.removeEventListener('loadeddata', onReady);
-                    video.removeEventListener('error', onError);
-                };
-                video.addEventListener('loadeddata', onReady);
-                video.addEventListener('error', onError);
-                video.load();
-            });
-        } catch (e) {
-            console.warn('Video load failed:', span.url, e);
+            const ready = this._waitForEvent('loadeddata');
+            video.load();
+            if (!await ready) throw new Error('Video load cancelled or unavailable');
+        } catch {
+            if (mySyncId !== this._syncId) return;
             span._failed = true;
             this._currentVideoSpan = null;
             if (mySyncId !== this._syncId) return;

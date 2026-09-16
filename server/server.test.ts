@@ -36,11 +36,11 @@ const state = (stream: string, time: number | null = null, camera = 'connected')
     type: 'device_state', camera, stream, streamStartTime: time, timestamp: Date.now(), cameraBattery: 70, phoneBattery: 50,
 });
 async function session(stream: string): Promise<any> {
-    const status: any = await (await fetch(base + '/status')).json();
+    const status: any = await (await fetch(base + '/status', { headers: { authorization:'Bearer s3cret' } })).json();
     return status.sessions.find((s: any) => s.streamId === stream);
 }
-async function data(id: string): Promise<any> { return (await fetch(base + '/api/sessions/' + id)).json(); }
-async function hook(path: string, body: any) { return fetch(base + '/hooks/' + path, { method: 'POST', body: JSON.stringify(body) }); }
+async function data(id: string): Promise<any> { return (await fetch(base + '/api/sessions/' + id, { headers: { authorization:'Bearer s3cret' } })).json(); }
+async function hook(path: string, body: any) { return fetch(base + '/hooks/' + path, { method: 'POST', headers: { authorization:'Bearer s3cret' }, body: JSON.stringify(body) }); }
 
 test('wizard reconnect receives current state, batteries and sync point without waiting for another device update', async () => {
     const device = await client('snapshot', 'device'); device.send(state('live', 1234));
@@ -160,4 +160,53 @@ test('media reconnect with the original live anchor does not create a new record
     device.send(state('live', 6789));
     await viewer.wait(m => m.type === 'device_state' && m.stream === 'live');
     expect((await session('reconnect-anchor')).sessionId).toBe(original.sessionId);
+});
+
+test('legacy HTTP and archive mutations require Bearer; read cookie is scoped and cannot administer',async()=>{
+    for(const path of ['/status','/api/sessions','/hooks/segment','/hooks/stream','/api/masters/anything']) {
+        expect((await fetch(base+path,{method:path.startsWith('/hooks')?'POST':'GET'})).status).toBe(401);
+        expect((await fetch(base+path+'?key=s3cret')).status).toBe(401);
+    }
+    expect((await fetch(base+'/status',{headers:{authorization:'s3cret'}})).status).toBe(401);
+    const exchange=await fetch(base+'/api/library/playback-session',{method:'POST',headers:{authorization:'Bearer s3cret',origin:base}});
+    expect(exchange.status).toBe(200);const cookie=exchange.headers.get('set-cookie')!;
+    expect((await fetch(base+'/api/library',{headers:{cookie}})).status).toBe(200);
+    expect((await fetch(base+'/status',{headers:{cookie}})).status).toBe(401);
+    expect((await fetch(base+'/api/masters/anything',{method:'POST',headers:{cookie}})).status).toBe(401);
+    expect((await fetch(base+'/api/viewer-credentials?stream=live/stream',{headers:{cookie}})).status).toBe(401);
+    expect((await fetch(base+'/status',{headers:{authorization:'Bearer s3cret'}})).headers.get('cache-control')).toBe('no-store');
+    for(const path of ['/recordings/foo.mp4','/playback/foo'])expect((await fetch(base+path)).status).toBe(404);
+});
+
+test('management commands preserve validated payloads and device events are allowlisted',async()=>{
+    const device=await client('management','device'),viewer=await client('management','wizard');
+    viewer.send({type:'command',action:'set_volume',percent:25});
+    expect((await device.wait(m=>m.action==='set_volume')).percent).toBe(25);
+    viewer.send({type:'command',action:'update_app',releaseId:'v2'});
+    expect((await device.wait(m=>m.action==='update_app')).releaseId).toBe('v2');
+    device.send({type:'diagnostics',diagnostics:{versionCode:2,cameraPhase:'idle',mediaPhase:'idle',sessionPhase:'idle',deviceOwner:true,secret:'never relay',micRoute:'phone',configuredAudioRoute:'auto',events:[{at:123,event:'idle',secret:'never relay'}]}});
+    const report=await viewer.wait(m=>m.type==='diagnostics');expect(JSON.stringify(report)).not.toContain('secret');expect(report.diagnostics.micRoute).toBe('phone');
+    device.send({type:'management_result',action:'reboot_phone',status:'refused',code:'busy'});
+    expect((await viewer.wait(m=>m.type==='management_result')).status).toBe('refused');
+});
+
+test('publishing failure does not finalize the logical SD-associated session',async()=>{
+    const device=await client('publish-failure','device');device.send({...state('live',7890),session:'active'});
+    const initial=await until(()=>session('publish-failure'),Boolean);
+    device.send({...state('error',7890),session:'active',error:'media reconnecting'});await Bun.sleep(50);
+    expect((await session('publish-failure')).sessionId).toBe(initial.sessionId);
+    device.send({...state('idle',null),session:'idle'});await until(()=>session('publish-failure'),s=>!s);
+});
+
+test('scoped legacy aliases preserve sessions and bundle delivery without public recordings',async()=>{
+    const exchange=await fetch(base+'/api/library/playback-session',{method:'POST',headers:{authorization:'Bearer s3cret',origin:base}});
+    const cookie=exchange.headers.get('set-cookie')!;
+    const list=await fetch(base+'/api/library/legacy/sessions',{headers:{cookie}});expect(list.status).toBe(200);
+    const entries:any[]=await list.json() as any[];const id=entries[0].id;
+    const detail:any=await (await fetch(base+'/api/library/legacy/sessions/'+id,{headers:{cookie}})).json();
+    expect(detail.header.sessionId).toBe(id);expect(Array.isArray(detail.videoTimespans)).toBe(true);
+    expect(detail.bundleUrl).toBe('/api/library/legacy/sessions/'+id+'/bundle');
+    const bundle=await fetch(base+detail.bundleUrl,{headers:{cookie}});expect(bundle.status).toBe(200);expect(bundle.headers.get('cache-control')).toBe('no-store');expect((await bundle.arrayBuffer()).byteLength).toBeGreaterThan(0);
+    expect((await fetch(base+'/api/library/legacy/sessions',{method:'POST',headers:{cookie}})).status).toBe(401);
+    expect((await fetch(base+'/api/library/preview-00000000-0000-0000-0000-000000000001/compatibility',{method:'POST',headers:{cookie,origin:base}})).status).toBe(401);
 });

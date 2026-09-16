@@ -33,6 +33,8 @@ class InstaUsbSession internal constructor(
     private var disconnectListener: DisconnectListener? = null
     private var released = false
     private val preview = AtomicReference<SdkPreviewStream?>(null)
+    private val operational = lazy { InstaCameraControls(device, { preview.get() != null }, { released }) }
+    override val controls: CameraControls get() = operational.value
 
     override fun onDisconnected(listener: ((Throwable?) -> Unit)?) {
         disconnectListener?.let { device.unregisterDisconnectListener(it) }
@@ -66,7 +68,11 @@ class InstaUsbSession internal constructor(
         try {
             // Preview must be record-compatible: panoramic sensors, normal video mode.
             // Never change modes under an active recording; the camera decides what it can stream.
-            if (!device.capture.isWorking()) {
+            val capture = ShutdownCaptureGuard.fetch(SdkCaptureTransport.contextFrom(device).transport.events,
+                SdkCaptureTransport.contextFrom(device).transport::fetchCaptureState)
+            check(capture.unknownFields.size == 0) { "Preview refused: capture state unknown" }
+            if (capture.state == insta360.messages.CameraCaptureState.NOT_CAPTURE &&
+                capture.capture_submode == insta360.messages.CaptureStateSubmode.get_capture_state_submod_null) {
                 device.capture.loadJson().getOrThrow()
                 if (device.capture.lensType.getValue().getOrNull() != SensorMode.ALL) {
                     device.capture.lensType.setValue(SensorMode.ALL).getOrThrow()
@@ -176,6 +182,7 @@ class InstaUsbSession internal constructor(
         // the SDK's event collector. Never use that dead object as a teardown barrier.
         // Hardware tests check rapid reopen and eventual closure of process USB fds;
         // this API return alone is not proof that every private SDK worker has joined.
+        if (operational.isInitialized()) operational.value.close()
         device.release()
         released = true
         sdkLease?.close()

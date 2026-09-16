@@ -12,13 +12,18 @@ import android.content.Intent
  */
 class DebugCommandReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
-        var configured = false
-        intent.getStringExtra("server_url")?.let { Prefs.setServerUrl(context, it); configured = true }
-        intent.getStringExtra("stream_path")?.let { Prefs.setStreamPath(context, it); configured = true }
-        if (intent.hasExtra("shared_secret")) { Prefs.setSharedSecret(context, intent.getStringExtra("shared_secret")); configured = true }
-        if (intent.hasExtra("camera_serial")) { Prefs.setExpectedCameraSerial(context, intent.getStringExtra("camera_serial")); configured = true }
-        if (configured) WozwayService.send(context, Command.StopService, CommandSource.DEBUG)
-        val command = Command.parse(intent.getStringExtra("action"), intent.getStringExtra("text")) ?: return
+        if (listOf("server_url", "stream_path", "shared_secret", "camera_serial").any(intent::hasExtra)) {
+            val config = RigConfiguration(intent.getStringExtra("server_url") ?: Prefs.serverUrl(context),
+                intent.getStringExtra("shared_secret") ?: Prefs.sharedSecret(context).orEmpty(),
+                intent.getStringExtra("camera_serial") ?: Prefs.expectedCameraSerial(context).orEmpty(),
+                intent.getStringExtra("stream_path") ?: Prefs.streamPath(context))
+            if (runCatching { WozwayService.configure(context, config) }.isFailure) {
+                android.util.Log.w("DebugCommandReceiver", "Configuration refused: invalid or service not fully released")
+                return
+            }
+        }
+        val command = Command.parse(intent.getStringExtra("action"), intent.getStringExtra("text"), intent.getStringExtra("profile"),
+            intent.getIntExtra("offset", 0)) ?: return
         WozwayService.send(context, command, CommandSource.DEBUG)
     }
 }

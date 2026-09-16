@@ -1,7 +1,7 @@
 // Control connectivity is not proof of camera/recording state or fresh video.
 export function emptyDeviceState(connected = false) {
     return { connected, stateKnown: false, camera: 'unknown', stream: 'unknown',
-        cameraBattery: null, phoneBattery: null, streamStartTime: null };
+        cameraBattery: null, phoneBattery: null, streamStartTime: null, session: 'unknown', error: null };
 }
 
 export function reduceDeviceState(state, message) {
@@ -16,6 +16,7 @@ export function reduceDeviceState(state, message) {
         connected: true, stateKnown: true, camera: message.camera, stream: message.stream,
         cameraBattery: message.cameraBattery ?? null, phoneBattery: message.phoneBattery ?? null,
         streamStartTime: message.streamStartTime ?? null,
+        session: message.session ?? 'unknown', error: message.error ?? null,
     };
     return state;
 }

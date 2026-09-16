@@ -1,7 +1,11 @@
 import maplibregl from 'maplibre-gl';
+import { createLiveViewer } from './live-viewer.js';
+import { createLibraryPanel } from './recordings.js';
+import { createManagementPanel } from './management.js';
 import 'maplibre-gl/dist/maplibre-gl.css';
 import ReconnectingWebSocket from 'reconnecting-websocket';
 import { emptyDeviceState, reduceDeviceState } from './device-state.js';
+import { createCameraPanel } from './camera-panel.js';
 import { distance } from "@turf/distance";
 import { point } from "@turf/helpers";
 import { initSensorPanel, pushSpeed, pushAcceleration } from './sensors.js';
@@ -11,11 +15,12 @@ import { initSensorPanel, pushSpeed, pushAcceleration } from './sensors.js';
 // =============================================================================
 
 const streamDomain = import.meta.env.VITE_MEDIAMTX_DOMAIN;
-const sensorServerUrl = import.meta.env.VITE_SENSOR_SERVER_URL;
+const sensorServerUrl = import.meta.env.VITE_SENSOR_SERVER_URL || window.location.origin.replace(/^http/, 'ws');
 const params = new URLSearchParams(window.location.search);
 const videoStreamPath = params.get('stream') || 'live/stream_web';
 const wsStreamPath = params.get('wsStream') || 'live/stream';
 const incomingStreamPath = `/${videoStreamPath}/`;
+const legacyMode = params.get('mode') === 'legacy';
 const GPS_DISTANCE_THRESHOLD_METERS = 5;
 const GPS_MIN_POINTS_BEFORE_FILTERING = 3;
 const GPS_MAX_JUMP_METERS = 50;
@@ -34,17 +39,12 @@ console.log('Configuration:', {
 
 const video = document.getElementById('video');
 video.controls = false;
-video.muted = false;
+video.muted = !legacyMode;
 video.autoplay = true;
 video.playsInline = true;
 
-video.addEventListener('enterpictureinpicture', () => {
-    video.style.display = 'none'; // or set width to 0
-});
-
-video.addEventListener('leavepictureinpicture', () => {
-    video.style.display = '';
-});
+// Projection consumes this one decoder; do not create a second video/PiP playback path.
+video.disablePictureInPicture = !legacyMode;
 
 const message = document.getElementById('message');
 
@@ -72,11 +72,18 @@ const setMessage = (str) => {
 // WEBSOCKET - WIZARD CONNECTION
 // =============================================================================
 
+let rigKey = '';
+try { rigKey = sessionStorage.getItem('wozway-rig-key') || ''; } catch { /* Memory-only when storage is unavailable. */ }
 const sensorWs = new ReconnectingWebSocket(
-    `${sensorServerUrl}/?stream=${wsStreamPath}&type=wizard`,  // Use wsStreamPath
+    () => {
+        const url = new URL(sensorServerUrl);
+        url.searchParams.set('stream', wsStreamPath); url.searchParams.set('type', 'wizard');
+        if (rigKey) url.searchParams.set('key', rigKey); // Browser WS cannot set an Authorization header.
+        return url.toString();
+    },
     [],
     {
-        maxRetries: 10,
+        maxRetries: Infinity, // Bounded delay, not a permanently wedged UI after a missing/wrong key.
         reconnectionDelayGrowFactor: 1.3,
         maxReconnectionDelay: 10000,
         minReconnectionDelay: 1000,
@@ -102,6 +109,20 @@ function sendCommand(action, options = {}) {
     return true;
 }
 
+const liveViewer = legacyMode ? null : createLiveViewer({ root: document.getElementById('live-panel'), video, stream: wsStreamPath });
+const libraryPanel = createLibraryPanel(document.getElementById('recordings-panel'), () => rigKey);
+void liveViewer?.setKey(rigKey);
+const cameraPanel = createCameraPanel(document.getElementById('device-panel'), () => deviceState);
+const managementPanel = createManagementPanel(document.getElementById('phone-management'), sendCommand, () => deviceState);
+const rigKeyInput = document.getElementById('rig-key');
+rigKeyInput.value = rigKey;
+document.getElementById('rig-key-connect').onclick = () => {
+    rigKey = rigKeyInput.value.trim();
+    try { sessionStorage.setItem('wozway-rig-key', rigKey); } catch { /* Memory-only. */ }
+    deviceState = emptyDeviceState(); cameraPanel.receive(null); updateDeviceStatusUI(); sensorWs.reconnect();
+    void liveViewer?.setKey(rigKey); libraryPanel.reset();
+};
+
 // Exported command functions
 window.wizardCommands = {
     connectCamera: () => sendCommand('connect_camera'),
@@ -120,11 +141,12 @@ sensorWs.onopen = () => {
 sensorWs.onclose = () => {
     console.log('Wizard WebSocket closed');
     deviceState = emptyDeviceState();
+    cameraPanel.receive(null);
     updateDeviceStatusUI();
 };
 
-sensorWs.onerror = (error) => {
-    console.error('Wizard WebSocket error:', error);
+sensorWs.onerror = () => {
+    console.error('Control connection failed; check server and rig key'); // Never log socket URLs containing the key.
 };
 
 sensorWs.onmessage = (event) => {
@@ -137,9 +159,18 @@ sensorWs.onmessage = (event) => {
 };
 
 function handleServerMessage(msg) {
+    liveViewer?.updateDevice(msg);
+    managementPanel.receive(msg);
     switch (msg.type) {
+        case 'management_result':
+        case 'diagnostics':
+            break;
         case 'connection_established':
             console.log('Connected to server as wizard, ID:', msg.connectionId);
+            break;
+
+        case 'camera_status':
+            cameraPanel.receive(msg);
             break;
 
         case 'device_connected':
@@ -147,6 +178,8 @@ function handleServerMessage(msg) {
         case 'device_state':
         case 'state_snapshot':
             deviceState = reduceDeviceState(deviceState, msg);
+            if (msg.type === 'state_snapshot') cameraPanel.receive(msg.deviceConnected ? msg.cameraStatus : null, msg.cameraStatusAgeMs);
+            else if (msg.type === 'device_connected' || msg.type === 'device_disconnected') cameraPanel.receive(null);
             updateDeviceStatusUI();
             if (msg.type === 'state_snapshot' && msg.deviceConnected && msg.sensor) handleSensorUpdate(msg.sensor);
             break;
@@ -157,6 +190,10 @@ function handleServerMessage(msg) {
 
         case 'error':
             console.error('Server error:', msg.message);
+            break;
+
+        case 'ping':
+            sensorWs.send(JSON.stringify({ type: 'ping', timestamp: Date.now() }));
             break;
 
         case 'pong':
@@ -232,8 +269,9 @@ function updateDeviceStatusUI() {
         startStreamBtn.disabled = !deviceState.connected || deviceState.camera !== 'connected' || deviceState.stream !== 'idle';
     }
     if (stopStreamBtn) {
-        stopStreamBtn.disabled = !deviceState.connected || deviceState.stream !== 'live';
+        stopStreamBtn.disabled = !deviceState.connected || !['live','starting'].includes(deviceState.stream);
     }
+    cameraPanel.render();
 }
 
 // =============================================================================
@@ -478,17 +516,22 @@ function updateGPSPosition(lng, lat, locationData) {
 // =============================================================================
 
 window.addEventListener('DOMContentLoaded', () => {
-    // Start receiving video/audio stream
-    new MediaMTXWebRTCReader({
-        url: new URL('whep', streamDomain + incomingStreamPath) + window.location.search,
-        onError: (err) => {
-            setMessage(err);
-        },
-        onTrack: (evt) => {
-            setMessage('');
-            video.srcObject = evt.streams[0];
-        },
-    });
+    // Explicit legacy only; never copy page query/key into media URLs.
+    if (legacyMode) {
+        document.getElementById('viewer-state').textContent = 'EXPLICIT LEGACY · MediaMTX';
+        document.getElementById('projection').hidden = true;
+        video.classList.remove('decoder-source'); video.controls = true;
+        for (const id of ['projection-controls','talk','join-viewer','leave-viewer']) document.getElementById(id).hidden = true;
+        document.getElementById('listen').onclick = () => video.play().catch(() => setMessage('Legacy playback blocked'));
+        const script = document.createElement('script'); script.src = '/reader.js';
+        script.onload = () => {
+            try { new MediaMTXWebRTCReader({ url: new URL('whep', streamDomain + incomingStreamPath).toString(),
+                onError: () => setMessage('Legacy preview unavailable; camera controls remain available.'),
+                onTrack: evt => { setMessage(''); video.srcObject = evt.streams[0]; },
+            }); } catch { setMessage('Legacy preview endpoint unavailable.'); }
+        };
+        script.onerror = () => setMessage('Legacy player unavailable.'); document.head.append(script);
+    }
 
     // Setup device control buttons
     document.getElementById('btn-connect-camera')?.addEventListener('click', () => {
@@ -514,12 +557,6 @@ window.addEventListener('DOMContentLoaded', () => {
     // Initialize UI state
     updateDeviceStatusUI();
 
-    document.addEventListener('click', (e) => {
-    const details = document.getElementById('device-details');
-    if (details.open && !details.contains(e.target)) {
-        details.open = false;
-    }
-});
 });
 
 // =============================================================================
@@ -705,3 +742,5 @@ setInterval(() => {
         sensorWs.send(JSON.stringify({ type: 'ping' }));
     }
 }, 10000);
+window.addEventListener('pagehide', () => { liveViewer?.dispose(); libraryPanel.dispose(); cameraPanel.dispose(); managementPanel.dispose(); sensorWs.close(); });
+window.addEventListener('pageshow', event => { if (event.persisted) window.location.reload(); });

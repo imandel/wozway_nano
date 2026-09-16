@@ -1,0 +1,29 @@
+# Review alongside the existing Caddy config, never automatically replace it.
+# Caddy 2.10.2 reference. DNS A/AAAA must point to this host; open TCP80/443.
+rig.{$WOZ_DOMAIN} {
+	@ws {
+		header Connection *Upgrade*
+		header Upgrade websocket
+	}
+	handle @ws {
+		reverse_proxy 127.0.0.1:3003
+	}
+	@backend path /api/* /health /status /hooks/livekit
+	handle @backend {
+		reverse_proxy 127.0.0.1:3003
+	}
+	@private path /recordings /recordings/* /playback /playback/* /hooks/* /live/* /*/whep /*/whip
+	handle @private {
+		respond "Not Found" 404
+	}
+	handle {
+		root * /srv/wozway-preview/server/dist
+		try_files {path} /index.html
+		file_server
+	}
+	# No access logging: browser WS upgrade still uses the legacy key query. If enabling
+	# logs later, strip all query strings and Authorization/Cookie fields first.
+}
+media.{$WOZ_DOMAIN} {
+	reverse_proxy 127.0.0.1:7880
+}

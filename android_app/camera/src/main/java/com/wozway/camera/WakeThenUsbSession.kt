@@ -56,6 +56,8 @@ class WakeThenUsbSession(
         return session.connect()
     }
 
+    override val controls: CameraControls get() = checkNotNull(usb).controls
+
     override suspend fun openPreview(sink: PreviewSink): PreviewStream = checkNotNull(usb).openPreview(sink)
 
     override suspend fun checkCanShutdown(expectedSerial: String): CameraInfo = checkNotNull(usb).checkCanShutdown(expectedSerial)

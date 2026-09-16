@@ -1,4 +1,4 @@
-import { createHmac } from 'node:crypto';
+import { AccessToken, TrackSource } from 'livekit-server-sdk';
 
 /**
  * LiveKit access tokens (HS256 JWT, https://docs.livekit.io/home/get-started/authentication/).
@@ -15,27 +15,12 @@ export interface TokenGrant {
     ttlSeconds?: number;
 }
 
-const b64url = (v: Buffer | string) => Buffer.from(v).toString('base64url');
-
-export function mintToken(config: LiveKitConfig, grant: TokenGrant, now = Date.now()): string {
-    const issued = Math.floor(now / 1000);
-    const payload = {
-        iss: config.apiKey,
-        sub: grant.identity,
-        nbf: issued - 10,
-        exp: issued + (grant.ttlSeconds ?? 15 * 60),
-        name: grant.identity,
-        video: {
-            room: grant.room,
-            roomJoin: true,
-            canSubscribe: true,
-            canPublish: grant.publish.length > 0,
-            canPublishSources: grant.publish,
-            canPublishData: false,
-        },
-    };
-    const signing = `${b64url(JSON.stringify({ alg: 'HS256', typ: 'JWT' }))}.${b64url(JSON.stringify(payload))}`;
-    return `${signing}.${b64url(createHmac('sha256', config.apiSecret).update(signing).digest())}`;
+export async function mintToken(config: LiveKitConfig, grant: TokenGrant): Promise<string> {
+    const token = new AccessToken(config.apiKey, config.apiSecret, { identity: grant.identity, name: grant.identity, ttl: grant.ttlSeconds ?? 900 });
+    token.addGrant({ room: grant.room, roomJoin: true, canSubscribe: true,
+        canPublish: grant.publish.length > 0, canPublishData: false,
+        canPublishSources: grant.publish.map(s => s === 'camera' ? TrackSource.CAMERA : TrackSource.MICROPHONE) });
+    return token.toJwt();
 }
 
 export function liveKitFromEnv(env: Record<string, string | undefined>): LiveKitConfig | null {

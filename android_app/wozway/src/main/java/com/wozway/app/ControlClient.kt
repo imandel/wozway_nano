@@ -92,13 +92,13 @@ class ControlClient(
                 val json = try { JSONObject(text) } catch (_: Exception) { return }
                 when (json.optString("type")) {
                     "ping" -> webSocket.send(JSONObject().put("type", "pong").put("timestamp", System.currentTimeMillis()).toString())
-                    "command" -> Command.parse(json)?.let(onCommand) ?: Log.w(TAG, "unknown command ${json.optString("action")}")
-                    "error" -> Log.w(TAG, "server error: ${json.optString("message")}")
+                    "command" -> Command.parse(json)?.let(onCommand) ?: Log.w(TAG, "invalid command")
+                    "error" -> Log.w(TAG, "server reported error")
                     else -> {}
                 }
             }
-            override fun onClosed(webSocket: WebSocket, code: Int, reason: String) = ended(webSocket, "closed $code $reason")
-            override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) = ended(webSocket, "failure ${t.message}")
+            override fun onClosed(webSocket: WebSocket, code: Int, reason: String) = ended(webSocket, "closed")
+            override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) = ended(webSocket, "failure")
             private fun ended(webSocket: WebSocket, why: String) {
                 synchronized(lock) {
                     if (gen != generation) return

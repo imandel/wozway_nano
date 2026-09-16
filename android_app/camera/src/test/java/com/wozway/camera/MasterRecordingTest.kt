@@ -1,0 +1,176 @@
+package com.wozway.camera
+
+import kotlinx.coroutines.*
+import kotlinx.coroutines.test.*
+import org.junit.Assert.*
+import org.junit.Test
+
+internal class MemoryRecords : RecordingStore {
+    val records = mutableMapOf<String, MasterRecording>()
+    val events = mutableListOf<String>()
+    var failPhase: String? = null
+    override fun all() = records.values.toList()
+    override fun save(record: MasterRecording) {
+        events += "save:${record.phase}"
+        check(record.phase != failPhase) { "Disk failure" }
+        records[record.id] = record
+    }
+}
+internal class FakeControls : CameraControls {
+    override val captureGeneration: Long get() = h.captureGeneration
+    var h = CameraHealth("test-camera", "test-fw", "connection", CaptureState.IDLE, 0, 0, 1000,
+        80, false, "PASS", 20_000_000_000, "MIDDLE", RecordingProfile.MASTER_8K30, 100)
+    var paths = listOf("/DCIM/old.insv")
+    var starts = 0; var stops = 0; var profilesApplied = 0
+    var healthAction: suspend () -> Unit = {}
+    var startAction: suspend () -> Unit = {}
+    var stopAction: suspend () -> Unit = {}
+    var filesAction: suspend () -> Unit = {}
+    override suspend fun health(): CameraHealth { healthAction(); return h }
+    override suspend fun clock() = ClockAnchor(1000, 1001, 9007199254740993L)
+    override suspend fun files(): List<String> { filesAction(); return paths }
+    override suspend fun profiles() = RecordingProfile.entries.toList()
+    override suspend fun applyProfile(profile: RecordingProfile) { profilesApplied++; h = h.copy(profile = profile) }
+    override suspend fun startRecording(): CameraHealth {
+        starts++; h = h.copy(capture = CaptureState.RECORDING, captureGeneration = h.captureGeneration + 1, captureTime = 1)
+        startAction(); return h
+    }
+    override suspend fun stopRecording(generation: Long) {
+        check(generation == h.captureGeneration); stops++; stopAction()
+        h = h.copy(capture = CaptureState.IDLE, captureGeneration = h.captureGeneration + 1)
+        paths += listOf("/DCIM/new_00.insv", "/DCIM/new_10.insv", "/DCIM/LRV_new.mp4")
+    }
+    override fun fileUrl(path: String) = "http://127.0.0.1:9099$path"
+}
+@OptIn(ExperimentalCoroutinesApi::class)
+class MasterRecordingTest {
+    private suspend fun refuses(action: suspend () -> Unit) { assertTrue(runCatching { action() }.isFailure) }
+    @Test fun durableIntentPrecedesStartAndOnlyNewMastersAreFinalized() = runTest {
+        val store = MemoryRecords(); val camera = FakeControls(); val b = MasterRecordingController(store, "test-camera")
+        camera.startAction = { assertEquals("preparing", store.all().single().phase); assertEquals(camera.paths, store.all().single().beforeFiles) }
+        b.start(camera, "live/rig", 1234)
+        assertNotNull(b.state.value.ownedId); assertEquals("recording", store.all().single().phase)
+        b.stop(camera)
+        val r = store.all().single()
+        assertEquals("finalized", r.phase); assertEquals(listOf("/DCIM/new_00.insv", "/DCIM/new_10.insv"), r.files)
+        assertTrue(r.beforeFiles.isEmpty()); assertEquals(1234L, r.publicationStartMs); assertNotNull(r.stop)
+        assertNull(b.state.value.ownedId); assertEquals(1, camera.stops)
+    }
+    @Test fun refusesExternalAndUnknownCaptureWithoutMutation() = runTest {
+        for (state in listOf(CaptureState.RECORDING, CaptureState.SAVING, CaptureState.UNKNOWN, CaptureState.BUSY)) {
+            val c = FakeControls(); c.h = c.h.copy(capture = state)
+            val b = MasterRecordingController(MemoryRecords(), "test-camera")
+            refuses { b.start(c, "live/rig", null) }; refuses { b.stop(c) }
+            assertEquals(0, c.starts); assertEquals(0, c.stops)
+        }
+    }
+    @Test fun identityStorageBatteryAndThermalGatesAreNonMutating() = runTest {
+        val initial = FakeControls().h
+        for (h in listOf(initial.copy(serial = "other"), initial.copy(storageState = null), initial.copy(freeBytes = 100),
+            initial.copy(batteryPercent = 5), initial.copy(temperature = "HIGH"), initial.copy(profile = null))) {
+            val c = FakeControls(); c.h = h
+            refuses { MasterRecordingController(MemoryRecords(), "test-camera").start(c, "live/rig", null) }
+            assertEquals(0, c.starts)
+        }
+        val c = FakeControls(); refuses { MasterRecordingController(MemoryRecords(), null).start(c, "live/rig", null) }; assertEquals(0, c.starts)
+    }
+    @Test fun journalFailureBeforeStartDoesNotStart() = runTest {
+        val store = MemoryRecords().apply { failPhase = "preparing" }; val c = FakeControls()
+        refuses { MasterRecordingController(store, "test-camera").start(c, "live/rig", null) }
+        assertEquals(0, c.starts)
+    }
+    @Test fun acknowledgementOrPostStartJournalFailureNeverStopsAsCleanup() = runTest {
+        for (storageFailure in listOf(false, true)) {
+            val store = MemoryRecords(); if (storageFailure) store.failPhase = "recording"
+            val c = FakeControls(); if (!storageFailure) c.startAction = { error("acknowledgement lost") }
+            val b = MasterRecordingController(store, "test-camera")
+            refuses { b.start(c, "live/rig", null) }
+            assertEquals(1, c.starts); assertEquals(0, c.stops); assertEquals("uncertain", store.all().single().phase); assertNull(b.state.value.ownedId)
+            refuses { b.stop(c) }
+        }
+    }
+    @Test fun cancellationDuringStartLeavesPotentialCaptureUnownedAndRunning() = runTest {
+        val store = MemoryRecords(); val c = FakeControls().apply { startAction = { awaitCancellation() } }; val b = MasterRecordingController(store, "test-camera")
+        val job = launch { b.start(c, "live/rig", null) }; runCurrent(); job.cancelAndJoin()
+        assertEquals("uncertain", store.all().single().phase); assertEquals(CaptureState.RECORDING, c.h.capture); assertEquals(0, c.stops)
+    }
+    @Test fun restartAndReconnectNeverAdoptPersistedOwnership() = runTest {
+        val store = MemoryRecords(); val c = FakeControls(); val b = MasterRecordingController(store, "test-camera")
+        b.start(c, "live/rig", null); b.disconnected(); refuses { b.stop(c) }
+        val recovered = MasterRecordingController(store, "test-camera"); recovered.refresh(c)
+        assertNull(recovered.state.value.ownedId); assertEquals("uncertain", store.all().single().phase)
+        refuses { recovered.stop(c) }; assertEquals(0, c.stops)
+    }
+    @Test fun generationConnectionAndClockResetRevokeStopAuthority() = runTest {
+        for (change in 0..2) {
+            val c = FakeControls(); val b = MasterRecordingController(MemoryRecords(), "test-camera"); b.start(c, "live/rig", null)
+            c.h = when (change) { 0 -> c.h.copy(captureGeneration = 99); 1 -> c.h.copy(connectionId = "new"); else -> c.h.copy(captureTime = 0) }
+            b.refresh(c); assertNull(b.state.value.ownedId); refuses { b.stop(c) }; assertEquals(0, c.stops)
+        }
+    }
+    @Test fun failedFreshStatusRevokesAuthority() = runTest {
+        val c = FakeControls(); val b = MasterRecordingController(MemoryRecords(), "test-camera"); b.start(c, "live/rig", null)
+        c.healthAction = { error("query failed") }; refuses { b.refresh(c) }
+        assertNull(b.state.value.ownedId); assertNull(b.state.value.health)
+        c.healthAction = {}; refuses { b.stop(c) }; assertEquals(0, c.stops)
+    }
+    @Test fun failedStopIntentDoesNotStopAndFailedStopAckNeverRetries() = runTest {
+        val store = MemoryRecords(); val c = FakeControls(); val b = MasterRecordingController(store, "test-camera")
+        b.start(c, "live/rig", null); store.failPhase = "stopping"
+        refuses { b.stop(c) }; assertEquals(0, c.stops)
+        store.failPhase = null; c.stopAction = { error("stop ack lost") }
+        refuses { b.stop(c) }; assertEquals("uncertain", store.all().single().phase)
+        refuses { b.stop(c) }; assertEquals(1, c.stops)
+    }
+    @Test fun externalCaptureDuringPreparationIsNotAdopted() = runTest {
+        val c = FakeControls(); c.filesAction = { c.h = c.h.copy(captureGeneration = 9) }
+        val b = MasterRecordingController(MemoryRecords(), "test-camera")
+        refuses { b.start(c, "live/rig", null) }; assertEquals(0, c.starts)
+    }
+    @Test fun externalCaptureDuringFinalizationRefusesAttribution() = runTest {
+        val c = FakeControls(); val b = MasterRecordingController(MemoryRecords(), "test-camera"); b.start(c, "live/rig", null)
+        c.filesAction = { c.h = c.h.copy(captureGeneration = c.h.captureGeneration + 1) }
+        refuses { b.stop(c) }; assertEquals("uncertain", b.state.value.recordings.single().phase)
+        refuses { b.finalized(b.state.value.recordings.single().id) }
+    }
+    @Test fun profileRequiresExplicitIdle() = runTest {
+        val c = FakeControls(); val b = MasterRecordingController(MemoryRecords(), "test-camera")
+        c.h = c.h.copy(capture = CaptureState.UNKNOWN); refuses { b.profile(c, RecordingProfile.MASTER_57K30) }; assertEquals(0, c.profilesApplied)
+        c.h = c.h.copy(capture = CaptureState.IDLE); b.profile(c, RecordingProfile.MASTER_57K30); assertEquals(RecordingProfile.MASTER_57K30, b.state.value.health?.profile)
+    }
+    @Test fun journalRoundTripKeepsNativeClockPrecisionAndPublicManifestOmitsBaseline() = runTest {
+        val store = MemoryRecords(); val c = FakeControls(); val b = MasterRecordingController(store, "test-camera"); b.start(c, "live/rig", null)
+        val r = store.all().single(); assertEquals(r, RecordingJson.decode(RecordingJson.encode(r)))
+        val public = RecordingJson.encode(r, false); assertFalse(public.contains("beforeFiles")); assertTrue(public.contains("\"cameraMediaTime\":\"9007199254740993\""))
+        assertTrue(runCatching { RecordingJson.decode(RecordingJson.encode(r).replace("\"version\":1", "\"version\":99")) }.isFailure)
+    }
+    @Test fun sessionPreparationConfirmsSdAndResumeDoesNotCreateAnotherMaster() = runTest {
+        val c = FakeControls(); val store = MemoryRecords(); val b = MasterRecordingController(store, "test-camera")
+        b.prepareSession(c, RecordingProfile.MASTER_57K30, "live/rig")
+        val id = b.state.value.ownedId
+        assertEquals(RecordingProfile.MASTER_57K30, c.h.profile); assertEquals(1, c.starts)
+        assertTrue(b.recordingConfirmed(c, 1001))
+        b.prepareSession(c, RecordingProfile.MASTER_8K30, "live/rig")
+        assertEquals(id, b.state.value.ownedId); assertEquals(1, c.starts)
+        assertEquals(RecordingProfile.MASTER_57K30, c.h.profile) // New preference is NEXT session only.
+        b.endSession(c); assertEquals("finalized", store.all().single().phase)
+    }
+    @Test fun changedNativeCallbackOrStaleHealthImmediatelyBlocksPublication() = runTest {
+        val c = FakeControls(); val b = MasterRecordingController(MemoryRecords(), "test-camera")
+        b.start(c, "live/rig", null); assertTrue(b.recordingConfirmed(c, 1001))
+        assertFalse(b.recordingConfirmed(c, 16000))
+        c.h = c.h.copy(captureGeneration = 9); assertFalse(b.recordingConfirmed(c, 1001))
+    }
+    @Test fun endSessionNeverStopsExternalCapture() = runTest {
+        val c = FakeControls(); val b = MasterRecordingController(MemoryRecords(), "test-camera")
+        b.endSession(c); assertEquals(0, c.stops)
+        c.h = c.h.copy(capture = CaptureState.RECORDING)
+        refuses { b.endSession(c) }; refuses { b.prepareSession(c, RecordingProfile.MASTER_8K30, "live/rig") }
+        assertEquals(0, c.stops); assertEquals(0, c.starts)
+    }
+
+    @Test fun unsafeSdkFilePathsAreRejected() {
+        for (path in listOf("/DCIM/../secret", "/%2e%2e/secret", "/file.mp4?x=1", "/a\\b.mp4", "/")) assertTrue(runCatching { InstaCameraControls.sourcePath(path) }.isFailure)
+        assertEquals("/DCIM/VID.insv", InstaCameraControls.sourcePath("http://127.0.0.1:9099/DCIM/VID.insv"))
+    }
+}

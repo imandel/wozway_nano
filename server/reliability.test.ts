@@ -205,3 +205,17 @@ test('thin-app media state validates mic route and camera anchor; stop_service i
     expect(validateDeviceState({ ...state, cameraTimestampMs: -1 })).toBe(false);
     expect(validateCommand({ type: 'command', action: 'stop_service' })).toBe(true);
 });
+
+test('preview completion after session rollover/restart logs only to the exact durable owner',async()=>{
+    const root=await fixture(),store=new Sessions(root),old=store.getOrCreate('preview-owner');
+    await appendSessionLog(old,{type:'stream_lifecycle',event:'live',server_timestamp:1,stream_start_time:123});
+    store.end(old,'new_stream_start');const next=store.getOrCreate('preview-owner');
+    await appendSessionLog(next,{type:'stream_lifecycle',event:'live',server_timestamp:2,stream_start_time:456});await store.flush();
+    const restart=new Sessions(root);
+    await restart.notePreview('preview-owner',old.sessionId,{type:'preview_capture',server_timestamp:3,preview_id:'preview-id',status:'complete'});
+    expect((await rows(old.logFilePath)).at(-1).status).toBe('complete');
+    expect((await rows(next.logFilePath)).some(row=>row.type==='preview_capture')).toBe(false);
+    expect(restart.active.size).toBe(0);
+    const restored=await restart.restore('preview-owner',next.sessionId,456);expect(restored?.streamStartTime).toBe(456);
+    await expect(restart.notePreview('other-stream',old.sessionId,{type:'preview_capture',server_timestamp:4})).rejects.toThrow('unavailable');
+});

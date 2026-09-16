@@ -1,0 +1,20 @@
+# Private rendered copy only; official Egress v1.14.1 track composite.
+api_key: REPLACE_API_KEY
+api_secret: REPLACE_API_SECRET_MIN_32_RANDOM_CHARS
+ws_url: ws://127.0.0.1:7880
+redis:
+  address: 127.0.0.1:16379
+  password: REPLACE_REDIS_PASSWORD
+logging:
+  level: info
+# SDK track composite does not launch Chrome. Never enable packet/raw track debug on the rig.
+disallow_local_storage: false
+session_limits:
+  file_output_max_duration: 6h
+  file_output_max_size: 12000000000
+cpu_cost:
+  track_composite_cpu_cost: 1
+  max_cpu_utilization: 0.8
+  max_memory: 2.5
+  memory_cost: 0.5
+  memory_source: cgroup

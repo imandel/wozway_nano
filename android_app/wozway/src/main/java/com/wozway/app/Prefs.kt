@@ -1,6 +1,8 @@
 package com.wozway.app
 
 import android.content.Context
+import com.wozway.camera.RecordingProfile
+import com.wozway.camera.MasterTransfer
 
 /**
  * Reads the legacy app's default SharedPreferences (same application ID, same file), so
@@ -20,9 +22,30 @@ object Prefs {
     fun autoStart(context: Context) = prefs(context).getBoolean(AUTO_START, false)
     fun setAutoStart(context: Context, enabled: Boolean) = prefs(context).edit().putBoolean(AUTO_START, enabled).apply()
     fun serverUrl(context: Context): String = prefs(context).getString(SERVER_URL, "") ?: ""
-    fun setServerUrl(context: Context, url: String) = prefs(context).edit().putString(SERVER_URL, url).apply()
     fun streamPath(context: Context): String = prefs(context).getString(STREAM_PATH, "live/stream") ?: "live/stream"
-    fun setStreamPath(context: Context, path: String) = prefs(context).edit().putString(STREAM_PATH, path).apply()
+
+    fun recordingProfile(context: Context) = RecordingProfile.parse(prefs(context).getString("pref_master_profile", null)) ?: RecordingProfile.MASTER_8K30
+    fun setRecordingProfile(context: Context, profile: RecordingProfile) {
+        check(prefs(context).edit().putString("pref_master_profile", profile.id).commit()) { "Could not save SD quality" }
+    }
+    private fun receiptKey(base: String) = "pref_synced_masters_" + MasterTransfer.sha256(base.trimEnd('/').toByteArray())
+    fun masterSynced(context: Context, base: String, id: String) = prefs(context).getStringSet(receiptKey(base), emptySet())!!.contains(id)
+    fun markMasterSynced(context: Context, base: String, id: String) {
+        val key = receiptKey(base)
+        val ids = prefs(context).getStringSet(key, emptySet())!!.toMutableSet().apply { add(id) }
+        check(prefs(context).edit().putStringSet(key, ids).commit()) { "Archive verified but receipt could not be saved; retry is safe" }
+    }
+
+    fun saveConfiguration(context: Context, config: RigConfiguration) {
+        check(prefs(context).edit().putString(SERVER_URL, config.serverUrl).putString(SHARED_SECRET, config.rigKey)
+            .putString(CAMERA_SERIAL, config.serial).putString(STREAM_PATH, config.streamPath).commit()) { "Configuration could not be saved" }
+    }
+
+    fun audioRoute(context: Context) = prefs(context).getString("pref_audio_route", "auto") ?: "auto"
+    fun setAudioRoute(context: Context, route: String) {
+        require(route in listOf("auto", "phone", "bluetooth"))
+        check(prefs(context).edit().putString("pref_audio_route", route).commit()) { "Route could not be saved" }
+    }
 
     /** HTTP(S) base of the control server, derived from the same preference as [controlUrl]. */
     fun httpBase(context: Context): String? {
@@ -36,7 +59,6 @@ object Prefs {
     }
 
     fun sharedSecret(context: Context): String? = prefs(context).getString(SHARED_SECRET, null)?.takeIf { it.isNotBlank() }
-    fun setSharedSecret(context: Context, secret: String?) = prefs(context).edit().putString(SHARED_SECRET, secret).apply()
 
     /** Control WebSocket URL; bare legacy hosts assume WSS, explicit schemes allow a local Bun port. */
     fun controlUrl(context: Context): String? {
@@ -57,5 +79,4 @@ object Prefs {
 
     /** Expected camera identity; null accepts any single Insta360 camera. Set once the rig is known. */
     fun expectedCameraSerial(context: Context): String? = prefs(context).getString(CAMERA_SERIAL, null)?.takeIf { it.isNotBlank() }
-    fun setExpectedCameraSerial(context: Context, serial: String?) = prefs(context).edit().putString(CAMERA_SERIAL, serial).apply()
 }

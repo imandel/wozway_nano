@@ -1,6 +1,6 @@
 # /// script
 # requires-python = ">=3.11"
-# dependencies = ["websockets"]
+# dependencies = ["websockets>=15,<16"]
 # ///
 """
 gps_narrator.py — Speak messages as the user passes through GPS waypoints.
@@ -21,6 +21,7 @@ import argparse
 import asyncio
 import csv
 import math
+
 from wozway import WizardClient
 
 
@@ -68,8 +69,12 @@ async def main():
             dist = haversine_m(loc["lat"], loc["lng"], wp["lat"], wp["lng"])
 
             if dist <= wp["radius"]:
-                await client.speak(wp["message"])
+                # Consume before sending: an interrupted send may have arrived.
                 current += 1
+                try:
+                    await client.speak(wp["message"])
+                except ConnectionError:
+                    print("Waypoint speech dropped/uncertain; not replaying")
                 if current >= len(waypoints):
                     print("All waypoints reached.")
 

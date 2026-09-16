@@ -1,0 +1,26 @@
+# Copy privately; replace every REPLACE_* value. Secrets are not shell-expanded here.
+port: 7880
+bind_addresses: [127.0.0.1]
+log_level: info
+rtc:
+  tcp_port: 7881
+  port_range_start: 50000
+  port_range_end: 50100
+  use_external_ip: true
+redis:
+  address: 127.0.0.1:16379
+  password: REPLACE_REDIS_PASSWORD
+keys:
+  REPLACE_API_KEY: REPLACE_API_SECRET_MIN_32_RANDOM_CHARS
+webhook:
+  api_key: REPLACE_API_KEY
+  urls:
+    - http://127.0.0.1:3003/hooks/livekit
+turn:
+  enabled: true
+  domain: turn.REPLACE_DOMAIN
+  tls_port: 5349
+  udp_port: 3478
+  external_tls: false
+  cert_file: /etc/turn-certs/fullchain.pem
+  key_file: /etc/turn-certs/privkey.pem

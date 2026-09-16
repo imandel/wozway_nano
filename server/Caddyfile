@@ -1,5 +1,6 @@
+# Dashboard/control boundary only. Opt-in SFU/TURN/Egress deployment: deploy/livekit/.
+# WIZARD_SHARED_SECRET must be configured in the backend. Never serve storage directly.
 {$DOMAIN} {
-	# WebSocket (wizard + device connections)
 	@websocket {
 		header Connection *Upgrade*
 		header Upgrade websocket
@@ -7,53 +8,15 @@
 	handle @websocket {
 		reverse_proxy localhost:{$WIZARD_SERVER_PORT:3002}
 	}
-
-	# Wizard server API
-	handle /health {
+	@backend path /api/* /health /status /hooks/livekit
+	handle @backend {
 		reverse_proxy localhost:{$WIZARD_SERVER_PORT:3002}
 	}
-	handle /status {
-		reverse_proxy localhost:{$WIZARD_SERVER_PORT:3002}
+	# Legacy hooks remain loopback-only and require Bearer in Bun. No raw media bypass.
+	@private path /recordings /recordings/* /playback /playback/* /hooks/* /live/* /*/whep /*/whip
+	handle @private {
+		respond "Not Found" 404
 	}
-
-	# WebRTC signaling
-	@whep {
-		path_regexp /.+/whep
-	}
-	handle @whep {
-		reverse_proxy localhost:{$MEDIAMTX_WEBRTC_PORT:8889}
-	}
-	@whip {
-		path_regexp /.+/whip
-	}
-	handle @whip {
-		reverse_proxy localhost:{$MEDIAMTX_WEBRTC_PORT:8889}
-	}
-
-	# HLS
-	handle /live/* {
-		reverse_proxy localhost:{$MEDIAMTX_HLS_PORT:8888}
-	}
-
-	# Playback API (MediaMTX)
-	handle /playback/* {
-		uri strip_prefix /playback
-		reverse_proxy localhost:{$MEDIAMTX_PLAYBACK_PORT:9996}
-	}
-
-	# Recordings (static MP4 files)
-	handle /recordings/* {
-		root * {$RECORDINGS_PATH:./recordings}
-		uri strip_prefix /recordings
-		file_server
-	}
-
-	# Session API
-	handle /api/* {
-		reverse_proxy localhost:{$WIZARD_SERVER_PORT:3002}
-	}
-
-	# Static frontend (catch-all, must be last)
 	handle {
 		root * {$FRONTEND_DIST_PATH:./dist}
 		try_files {path} /index.html

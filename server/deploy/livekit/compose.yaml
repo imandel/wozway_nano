@@ -1,0 +1,49 @@
+# OPT-IN, isolated project only. Copy templates to a PRIVATE directory and review first.
+# Linux host networking is required; these are not drop-in Docker Desktop/macOS settings.
+name: wozway-preview
+services:
+  redis:
+    profiles: [migration]
+    image: redis:7.4.6-alpine
+    network_mode: host
+    command: [redis-server, /usr/local/etc/redis/redis.conf]
+    volumes:
+      - ${WOZ_PRIVATE_CONFIG:?Set private config directory}/redis.conf:/usr/local/etc/redis/redis.conf:ro
+      - ${WOZ_REDIS_DATA:?Set separate Redis data directory}:/data
+    restart: unless-stopped
+    cpus: 0.5
+    mem_limit: 384m
+    pids_limit: 128
+    logging: { driver: json-file, options: { max-size: 10m, max-file: '3' } }
+  livekit:
+    profiles: [migration]
+    image: livekit/livekit-server:v1.13.7
+    network_mode: host
+    command: [--config, /etc/livekit.yaml]
+    volumes:
+      - ${WOZ_PRIVATE_CONFIG:?}/livekit.yaml:/etc/livekit.yaml:ro
+      - ${WOZ_TURN_CERTS:?Set private TURN cert directory}:/etc/turn-certs:ro
+    depends_on: [redis]
+    restart: unless-stopped
+    cpus: 2
+    mem_limit: 1g
+    pids_limit: 256
+    logging: { driver: json-file, options: { max-size: 10m, max-file: '3' } }
+  egress:
+    profiles: [migration]
+    image: livekit/egress:v1.14.1
+    # No SYS_ADMIN, browser layout, privileged mode or host devices required for track composite.
+    network_mode: host
+    environment:
+      EGRESS_CONFIG_FILE: /etc/egress.yaml
+    volumes:
+      - ${WOZ_PRIVATE_CONFIG:?}/egress.yaml:/etc/egress.yaml:ro
+      - ${WOZ_PREVIEW_DATA:?Set dedicated preview data directory}:/out
+    depends_on: [redis, livekit]
+    restart: unless-stopped
+    cpus: 2
+    mem_limit: 3g
+    pids_limit: 512
+    shm_size: 256m
+    stop_grace_period: 2m
+    logging: { driver: json-file, options: { max-size: 10m, max-file: '3' } }

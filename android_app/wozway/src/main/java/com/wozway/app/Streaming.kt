@@ -14,6 +14,7 @@ import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -32,6 +33,7 @@ class Streaming(
     private val publisherFactory: () -> Publisher,
     private val requireMicrophone: () -> Unit,
     private val startupTimeoutMs: Long = 45_000,
+    private val recordingConfirmed: () -> Boolean,
 ) {
     data class State(val stream: String, val error: String? = null, val startedAt: Long? = null, val firstFrameCameraMs: Long? = null, val micRoute: String? = null)
     private class Attempt {
@@ -47,6 +49,8 @@ class Streaming(
     private val mutableState = MutableStateFlow(State("idle"))
     val state = mutableState.asStateFlow()
 
+    private fun hasConfirmedRecording(): Boolean = try { recordingConfirmed() } catch (_: Exception) { false }
+
     fun start(): Boolean = synchronized(lock) {
         if (active != null || !scope.isActive) return false
         val session = connectedSession()
@@ -55,6 +59,7 @@ class Streaming(
             mutableState.value = State("error", e.message ?: "microphone unavailable")
             return false
         }
+        if (!hasConfirmedRecording()) { mutableState.value = State("error", "SD recording is not confirmed"); return false }
         val attempt = Attempt()
         active = attempt
         mutableState.value = State("starting")
@@ -85,10 +90,15 @@ class Streaming(
 
     suspend fun stopAndJoin() { stop()?.join() }
 
+    /** Read-only barrier for profile/ingest: never implicitly stop a running preview. */
+    fun requireReleased() = synchronized(lock) {
+        check(active == null) { "Stop preview and resolve any media cleanup failure first" }
+    }
+
     /** Power-off must not proceed merely because a failed teardown job finished. */
     suspend fun stopAndRequireReleased() {
         stopAndJoin()
-        synchronized(lock) { check(active == null) { "Media cleanup unresolved; camera shutdown refused" } }
+        synchronized(lock) { check(active == null) { "Media cleanup unresolved; SD finalization or camera shutdown refused" } }
     }
 
     private fun fail(attempt: Attempt, error: Throwable) = synchronized(lock) {
@@ -102,6 +112,12 @@ class Streaming(
 
     private suspend fun runAttempt(attempt: Attempt, session: CameraSession) {
         var observer: Job? = null
+        val masterGuard = scope.launch {
+            while (isActive) {
+                if (!hasConfirmedRecording()) { fail(attempt, IllegalStateException("SD recording lost or unknown; publication stopped")); break }
+                delay(250) // Memory-only guard; SDK health polling stays on the camera owner.
+            }
+        }
         try {
             withTimeout(startupTimeoutMs) {
                 val credential = credentials()
@@ -126,7 +142,10 @@ class Streaming(
                     }
                 }
                 val preview = session.openPreview(object : PreviewSink {
-                    override fun onFrame(frame: PreviewFrame) { pub.onVideoFrame(frame) }
+                    override fun onFrame(frame: PreviewFrame) {
+                        if (hasConfirmedRecording()) pub.onVideoFrame(frame)
+                        else fail(attempt, IllegalStateException("SD recording lost; publication stopped"))
+                    }
                     override fun onEnded(error: Throwable?) { fail(attempt, error ?: IllegalStateException("camera preview ended")) }
                 }).also { attempt.preview = it }
                 currentCoroutineContext().ensureActive()
@@ -142,6 +161,7 @@ class Streaming(
         } finally {
             synchronized(lock) { attempt.stopping = true }
             withContext(NonCancellable) {
+                masterGuard.cancel(); masterGuard.join()
                 observer?.cancel(); observer?.join()
                 // Always try both releases, even if the first fails.
                 suspend fun release(action: suspend () -> Unit) {
