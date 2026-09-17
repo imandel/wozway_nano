@@ -26,7 +26,14 @@ class MasterRecordingController(private val store: RecordingStore, private val e
     data class State(val health: CameraHealth? = null, val ownedId: String? = null,
         val recordings: List<MasterRecording> = emptyList(), val error: String? = null)
     private data class Lease(val id: String, val connection: String, val generation: Long, val time: Long, val profile: RecordingProfile)
+    /**
+     * What this process durably intended, before it asked the camera to record. A start that is
+     * cancelled or interrupted can leave the camera recording with no lease; this is the proof that
+     * lets the same connection take its own capture back instead of stranding it.
+     */
+    private data class Intent(val id: String, val connection: String, val generation: Long, val profile: RecordingProfile, val at: Long)
     @Volatile private var lease: Lease? = null
+    @Volatile private var intent: Intent? = null
     private val records = store.all().also { items -> check(items.size <= 1000 && items.distinctBy { it.id }.size == items.size) { "Invalid/oversized recording journal" } }
         .map { r -> if (r.phase in listOf("preparing", "recording", "stopping")) r.copy(phase = "uncertain", error = "Recovered journal; no continuous capture ownership").also(store::save) else r }
         .associateBy { it.id }.toMutableMap()
@@ -45,10 +52,11 @@ class MasterRecordingController(private val store: RecordingStore, private val e
         h.capture == CaptureState.RECORDING && h.captureTime >= l.time && h.profile == l.profile
 
     /** Called on connection loss; never stop SD capture or adopt a recording after reconnect. */
-    fun disconnected() { lease = null; mutable.value = mutable.value.copy(health = null, ownedId = null) }
+    fun disconnected() { lease = null; intent = null; mutable.value = mutable.value.copy(health = null, ownedId = null) }
 
     suspend fun refresh(camera: CameraControls) {
         try {
+            if (lease == null && reclaim(camera)) return
             if (lease == null) records.values.filter { it.phase in listOf("preparing", "recording", "stopping") }.toList().forEach {
                 save(it.copy(phase = "uncertain", error = "Capture ownership lost; manual reconciliation required"))
             }
@@ -63,6 +71,26 @@ class MasterRecordingController(private val store: RecordingStore, private val e
             mutable.value = mutable.value.copy(health = null, ownedId = null, error = "Camera status unknown: ${e.message}")
             throw e
         }
+    }
+
+    /**
+     * Takes back a capture this connection demonstrably started: same camera, same connection, a
+     * generation at or after the recorded intent, and within [RECLAIM_WINDOW_MS]. This is not
+     * adoption of a foreign or recovered recording; a process restart clears the intent, and no
+     * other capture may have intervened.
+     */
+    private suspend fun reclaim(camera: CameraControls): Boolean {
+        val pending = intent ?: return false
+        val record = records[pending.id]?.takeIf { it.phase in listOf("preparing", "recording", "uncertain") } ?: return false
+        if (System.currentTimeMillis() - pending.at > RECLAIM_WINDOW_MS) return false
+        val h = camera.health(); identity(h)
+        if (h.capture != CaptureState.RECORDING || h.connectionId != pending.connection ||
+            h.captureGeneration < pending.generation || h.profile != pending.profile) return false
+        lease = Lease(record.id, h.connectionId, h.captureGeneration, h.captureTime, pending.profile)
+        intent = null
+        save(record.copy(phase = "recording", error = "Reclaimed after an interrupted start on the same connection"))
+        publish(h)
+        return true
     }
 
     /** Fast, fail-closed publication gate. Native callbacks revoke it without waiting for polling. */
@@ -111,6 +139,8 @@ class MasterRecordingController(private val store: RecordingStore, private val e
         val record = MasterRecording(UUID.randomUUID().toString(), h.serial, h.firmware, streamId, profile.id,
             "preparing", before, start = camera.clock(), publicationStartMs = publicationStartMs)
         save(record)
+        // Recorded before the camera is asked to record, so an interrupted start stays reclaimable.
+        intent = Intent(record.id, h.connectionId, h.captureGeneration, profile, System.currentTimeMillis())
         try {
             val ready = camera.health(); idle(ready)
             check(ready.connectionId == h.connectionId && ready.captureGeneration == h.captureGeneration) { "Capture changed during start preparation" }
@@ -120,6 +150,7 @@ class MasterRecordingController(private val store: RecordingStore, private val e
             currentCoroutineContext().ensureActive()
             save(record.copy(phase = "recording"))
             lease = Lease(record.id, started.connectionId, started.captureGeneration, started.captureTime, profile)
+            intent = null
             publish(started)
         } catch (e: Exception) {
             lease = null
@@ -211,6 +242,9 @@ class MasterRecordingController(private val store: RecordingStore, private val e
     companion object {
         fun isMasterFile(path: String) = !path.substringAfterLast('/').startsWith("LRV", true) &&
             (path.endsWith(".insv", true) || path.endsWith(".mp4", true))
+
+        /** An interrupted start is reclaimable only briefly, on the same connection. */
+        const val RECLAIM_WINDOW_MS = 120_000L
 
         private val NAME = Regex("^(?:VID|LRV)_(\\d{8}_\\d{6})_\\d{2}_(\\d{3,6})\\.[A-Za-z0-9]{2,5}$")
         private fun clip(path: String): String? = NAME.find(path.substringAfterLast('/'))

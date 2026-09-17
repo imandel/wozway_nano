@@ -199,3 +199,24 @@ test('relayed commands carry their own parameters and nothing else',async()=>{
     await viewer.wait(m=>m.type==='error'&&m.message==='Invalid command');
     expect(device.messages.some(m=>m.action==='stop_stream')).toBe(false);
 });
+
+test('diagnostics relay forwards machine phases and journal shape, dropping anything unvetted',async()=>{
+    const device=await client('diag','device'),viewer=await client('diag','wizard');
+    device.send({type:'diagnostics',diagnostics:{versionCode:61,deviceOwner:true,cameraPhase:'CONNECTED',mediaPhase:'idle',sessionPhase:'idle',
+        configurationBoundaryHeld:true,cameraError:'Timed out waiting for 30000 ms',mediaError:null,
+        journal:{available:true,records:3,owned:false,uncertain:1,unfinalized:0,pendingSync:2,captureState:'RECORDING',paths:['/DCIM/secret.insv']},
+        secret:'never relay',events:[{at:1,event:'discontinuity_capture_unowned'}]}});
+    const report=await viewer.wait(m=>m.type==='diagnostics');
+    expect(report.diagnostics.configurationBoundaryHeld).toBe(true);
+    expect(report.diagnostics.cameraError).toBe('Timed out waiting for 30000 ms');
+    expect(report.diagnostics.journal).toEqual({available:true,records:3,owned:false,uncertain:1,unfinalized:0,pendingSync:2,captureState:'RECORDING'});
+    expect(report.diagnostics.events[0].event).toBe('discontinuity_capture_unowned');
+    // Journal file paths, unknown keys and absent errors never reach a dashboard.
+    expect(JSON.stringify(report)).not.toContain('secret');
+    expect(JSON.stringify(report)).not.toContain('DCIM');
+    expect('mediaError' in report.diagnostics).toBe(false);
+    device.send({type:'diagnostics',diagnostics:{versionCode:61,deviceOwner:true,cameraPhase:'CONNECTED',mediaPhase:'idle',sessionPhase:'idle',
+        journal:{available:true,records:-1,owned:false,uncertain:0,unfinalized:0,pendingSync:0,captureState:'IDLE'},events:[]}});
+    const second=await viewer.wait(m=>m.type==='diagnostics'&&m.diagnostics.events.length===0);
+    expect('journal' in second.diagnostics).toBe(false);
+});

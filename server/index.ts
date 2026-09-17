@@ -138,6 +138,16 @@ function getOrCreateSession(streamId: string): StreamSession {
     return session;
 }
 
+/** Diagnostics may report journal shape, never its contents. */
+function safeJournal(j: any) {
+    if (!j || typeof j !== 'object' || j.available !== true) return null;
+    const counts = ['records','uncertain','unfinalized','pendingSync'] as const;
+    if (!counts.every(k => Number.isSafeInteger(j[k]) && j[k] >= 0 && j[k] <= 100000)) return null;
+    if (typeof j.owned !== 'boolean' || typeof j.captureState !== 'string' || !/^[A-Z_]{1,20}$/.test(j.captureState)) return null;
+    return { available: true, records: j.records, owned: j.owned, uncertain: j.uncertain,
+        unfinalized: j.unfinalized, pendingSync: j.pendingSync, captureState: j.captureState };
+}
+
 function writeLogEntry(session: StreamSession, entry: LogEntry): Promise<void> {
     return appendSessionLog(session, entry).catch(error => console.error('Session log write failed:', error));
 }
@@ -228,6 +238,12 @@ async function handleDeviceMessage(ws: any, connInfo: ConnectionInfo, data: any)
                 safe = { type: data.type, diagnostics: { versionCode:d.versionCode, deviceOwner:d.deviceOwner, cameraPhase:d.cameraPhase, mediaPhase:d.mediaPhase, sessionPhase:d.sessionPhase,
                     ...(['phone','bluetooth','wired','unknown'].includes(d.micRoute) ? {micRoute:d.micRoute} : {}),
                     ...(['auto','phone','bluetooth'].includes(d.configuredAudioRoute) ? {configuredAudioRoute:d.configuredAudioRoute} : {}),
+                    ...(typeof d.configurationBoundaryHeld === 'boolean' ? {configurationBoundaryHeld:d.configurationBoundaryHeld} : {}),
+                    // Bounded, identifier-free: counts and phases only, never paths or ids.
+                    ...(safeJournal(d.journal) ? {journal:safeJournal(d.journal)} : {}),
+                    ...Object.fromEntries((['cameraError','mediaError','sessionError'] as const)
+                        .filter(k => typeof d[k] === 'string' && d[k].length <= 200)
+                        .map(k => [k, String(d[k]).replace(/[\u0000-\u001f]/g, ' ').slice(0, 200)])),
                     events:d.events.map((e:any)=>({at:e.at,event:e.event})) } };
         }
         if (!safe) { sendMessage(ws,{type:'error',message:'Invalid management event',timestamp:Date.now()}); return; }

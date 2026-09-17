@@ -57,7 +57,8 @@ class SessionWorkflowTest {
         } }
         val s = r.workflow(backgroundScope); s.start(); runCurrent(); s.end(); runCurrent()
         assertTrue(r.sd); assertFalse(r.events.contains("finalize-sd"))
-        advanceTimeBy(101); runCurrent()
+        // The start window is uninterruptible; a start that never resolves is cancelled on a bound.
+        advanceTimeBy(100_101); runCurrent()
         assertFalse(r.events.contains("publish")); assertFalse(r.sd)
         assertTrue(r.events.indexOf("start-cleaned") < r.events.indexOf("finalize-sd"))
     }
@@ -120,6 +121,34 @@ class SessionWorkflowTest {
         val after = r.events.count { it == "publish" }
         advanceTimeBy(120_000); runCurrent()
         assertEquals(after, r.events.count { it == "publish" })
+        assertEquals("idle", s.state.value.phase)
+    }
+
+    /** End during the SD-start window waits for it instead of cancelling into an orphan. */
+    @Test fun endDuringStartWaitsForTheStartToResolveThenFinalizes() = runTest {
+        val r = Rig(); val gate = CompletableDeferred<Unit>()
+        r.prepare = { gate.await(); if (!r.sd) { r.starts++; r.sd = true }; r.events += "sd-confirmed" }
+        val s = r.workflow(backgroundScope)
+        s.start(); runCurrent()
+        assertEquals("starting", s.state.value.phase)
+        s.end(); runCurrent()
+        assertEquals("ending", s.state.value.phase)
+        assertFalse(r.events.contains("finalize-sd"))   // nothing finalized while the start is open
+        gate.complete(Unit); runCurrent()
+        // The master was started and then finalized; no publication is created while ending.
+        assertFalse(r.events.contains("publish"))
+        assertEquals(listOf("sd-confirmed", "media-released", "finalize-sd"), r.events.takeLast(3))
+        assertFalse(r.sd); assertFalse(r.media)
+        assertEquals("idle", s.state.value.phase)
+    }
+
+    @Test fun aStartThatNeverResolvesIsBoundedAndStillReleasesMedia() = runTest {
+        val r = Rig(); r.prepare = { kotlinx.coroutines.awaitCancellation() }
+        val s = r.workflow(backgroundScope)
+        s.start(); runCurrent()
+        s.end()
+        advanceTimeBy(101_000); runCurrent()
+        assertTrue(r.events.contains("media-released"))
         assertEquals("idle", s.state.value.phase)
     }
 }

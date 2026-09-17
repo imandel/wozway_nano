@@ -17,6 +17,8 @@ import com.wozway.camera.CameraConnectionOwner
 import com.wozway.camera.InstaUsbSession
 import com.wozway.media.LiveKitPublisher
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
@@ -94,7 +96,12 @@ class WozwayService : Service() {
 
         /** Delivers a command through the service, starting it if necessary. */
         fun send(context: Context, command: Command, source: CommandSource) {
-            if (instance?.shuttingDown == true || (instance == null && configurationBoundary.isHeld())) return
+            if (instance == null && configurationBoundary.isHeld()) {
+                diagnostics.add("discontinuity_start_boundary_held")
+                Log.w(TAG, "Command ${command.action} refused: previous cleanup never verified; restart the app process")
+                return
+            }
+            if (instance?.shuttingDown == true) return
             val intent = Intent(context, WozwayService::class.java).setAction(ACTION_COMMAND)
                 .putExtra(EXTRA_ACTION, command.action).putExtra(EXTRA_SOURCE, source.name)
             if (command is Command.Speak) intent.putExtra(EXTRA_TEXT, command.text)
@@ -167,6 +174,7 @@ class WozwayService : Service() {
         startControl()
         speech = Speech(this, ::sendToControl)
         sensors = Sensors(this, ::sendToControl)
+        startDiscontinuityWatch()
     }
 
     private fun sendToControl(message: JSONObject) { control?.send(message) }
@@ -349,6 +357,53 @@ class WozwayService : Service() {
             releaseWakeLock()
         })
 
+    /** Observes only initialized machines; started after they exist, never from onCreate. */
+    private fun startDiscontinuityWatch() {
+        // Name the gaps the rig discovers rather than transitions through, so an operator can see
+        // why state jumped: an unclean previous run, a camera that vanished, capture it cannot own.
+        scope.launch {
+            var lastCamera = owner.state.value.phase
+            var lastStream = streaming.state.value.stream
+            var sawUnowned = false
+            while (isActive) {
+                delay(2_000)
+                val camera = owner.state.value.phase
+                if (lastCamera == CameraConnectionOwner.Phase.CONNECTED && camera != CameraConnectionOwner.Phase.CONNECTED &&
+                    camera != CameraConnectionOwner.Phase.SHUTTING_DOWN) diagnostics.add("discontinuity_camera_lost")
+                lastCamera = camera
+                val stream = streaming.state.value.stream
+                if (lastStream == "live" && stream == "error") diagnostics.add("discontinuity_publication_lost")
+                lastStream = stream
+                val journal = journalSummary()
+                val unowned = journal.optString("captureState") == "RECORDING" && !journal.optBoolean("owned")
+                if (unowned && !sawUnowned) diagnostics.add("discontinuity_capture_unowned")
+                if (!unowned && sawUnowned) diagnostics.add("discontinuity_capture_reclaimed")
+                sawUnowned = unowned
+            }
+        }
+        scope.launch {
+            delay(8_000)
+            if (journalSummary().optInt("unfinalized") > 0 || journalSummary().optInt("uncertain") > 0)
+                diagnostics.add("discontinuity_unclean_restart")
+        }
+    }
+
+    /** Bounded, identifier-free view of the journal: counts, ownership and reclaimability. */
+    private fun journalSummary(): JSONObject {
+        val state = runCatching { JSONObject(operations.state.value) }.getOrNull() ?: return JSONObject().put("available", false)
+        val phases = runCatching {
+            val array = state.optJSONArray("recordings") ?: org.json.JSONArray()
+            (0 until array.length()).map { array.getJSONObject(it).optString("phase") }
+        }.getOrDefault(emptyList())
+        return JSONObject().put("available", true)
+            .put("records", state.optInt("recordTotal"))
+            .put("owned", state.opt("ownedId") != null && state.opt("ownedId") != JSONObject.NULL)
+            .put("uncertain", phases.count { it == "uncertain" })
+            .put("unfinalized", phases.count { it in listOf("preparing", "recording", "stopping") })
+            .put("pendingSync", state.optInt("pendingSync"))
+            .put("captureState", runCatching { state.getJSONObject("health").optString("capture") }.getOrDefault("unknown"))
+    }
+
     private fun manage(command: Command) {
         if (!management.enter()) return
         managementJob = scope.launch(start = kotlinx.coroutines.CoroutineStart.LAZY) {
@@ -360,6 +415,11 @@ class WozwayService : Service() {
                         .put("sessionPhase", workflow.state.value.phase).put("deviceOwner", DeviceAdmin.isDeviceOwner(this@WozwayService))
                         .put("micRoute", streaming.state.value.micRoute?.takeIf { it in listOf("phone", "bluetooth", "wired") } ?: "unknown")
                         .put("configuredAudioRoute", Prefs.audioRoute(this@WozwayService).takeIf { it in listOf("auto", "phone", "bluetooth") } ?: "auto")
+                        .put("configurationBoundaryHeld", configurationBoundary.isHeld())
+                        .put("cameraError", owner.state.value.error?.take(200) ?: JSONObject.NULL)
+                        .put("mediaError", streaming.state.value.error?.take(200) ?: JSONObject.NULL)
+                        .put("sessionError", workflow.state.value.error?.take(200) ?: JSONObject.NULL)
+                        .put("journal", journalSummary())
                         .put("events", JSONArray(diagnostics.snapshot().map { JSONObject().put("at", it.at).put("event", it.event) }))
                     val message = JSONObject().put("type", "diagnostics").put("diagnostics", info)
                     check(message.toString().toByteArray(Charsets.UTF_8).size <= 64 * 1024)

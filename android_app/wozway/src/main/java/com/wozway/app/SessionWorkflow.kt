@@ -32,6 +32,9 @@ class SessionWorkflow(
                 preflight() // Microphone/FGS and media-cleanup checks before SD mutation.
                 withTimeout(90_000) { prepareMaster() }
                 currentCoroutineContext().ensureActive()
+                // An End that arrived during the start window must not be followed by a brief
+                // publication: the master is started, and End finalizes it.
+                if (synchronized(this@SessionWorkflow) { ending }) return@launch
                 check(startMedia()) { "Publishing could not start; SD retained until End session" }
                 synchronized(this@SessionWorkflow) { if (!ending) mutable.value = State("active") }
                 republish()
@@ -45,14 +48,20 @@ class SessionWorkflow(
 
     @Synchronized fun end(): Boolean {
         if (!scope.isActive || ending) return false
+        // Only the SD-start window is uninterruptible; an active session stops at once.
+        val startInFlight = mutable.value.phase == "starting"
         ending = true
         mutable.value = State("ending")
         val starting = job
-        starting?.cancel()
+        if (!startInFlight) starting?.cancel()
+        // Never cancel an in-flight SD start: a cancelled start can leave the camera recording with
+        // no owner. Let it resolve, then stop media and finalize the master it produced.
         stopMediaNow()
         job = scope.launch(start = CoroutineStart.LAZY) {
             try {
-                starting?.join() // Also waits any in-flight SD-start command's cancellation barrier.
+                // Bounded: a start that never resolves must not block finalization forever.
+                if (startInFlight) withTimeoutOrNull(START_RESOLVE_TIMEOUT_MS) { starting?.join() } ?: starting?.cancelAndJoin()
+                else starting?.join()
                 stopMedia() // Failed media cleanup must not create a live-without-SD interval.
                 withTimeout(110_000) { finishMaster() }
                 mutable.value = State()
@@ -62,6 +71,8 @@ class SessionWorkflow(
         }.also { it.start() }
         return true
     }
+
+    private companion object { const val START_RESOLVE_TIMEOUT_MS = 100_000L }
 
     /**
      * A network handover drops the publication but never the SD master. Retry the rig's own

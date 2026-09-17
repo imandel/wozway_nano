@@ -127,3 +127,18 @@ test('card maintenance is offered only for a settled, owned, idle camera', async
     for (const id of ['btn-sync-recordings', 'btn-delete-archived', 'btn-format-storage', 'format-confirm'])
         expect(html.slice(html.indexOf('<details id="device-details"'), html.indexOf('<main'))).toContain(`id="${id}"`);
 });
+test('diagnostics render every machine phase, the journal and a held setup boundary', async () => {
+    const { rigPhases } = await import('../frontend/management.js');
+    const healthy = rigPhases({ cameraPhase: 'CONNECTED', mediaPhase: 'live', sessionPhase: 'active',
+        journal: { available: true, records: 3, owned: true, uncertain: 0, pendingSync: 2, captureState: 'RECORDING' } });
+    expect(healthy).toBe('camera CONNECTED · media live · session active · capture RECORDING · 3 records · owned · 0 uncertain · 2 unarchived');
+    // The state that made a refusing service look like a dead app must be impossible to miss.
+    const stuck = rigPhases({ cameraPhase: 'IDLE', mediaPhase: 'idle', sessionPhase: 'idle', configurationBoundaryHeld: true,
+        journal: { available: true, records: 1, owned: false, uncertain: 1, pendingSync: 1, captureState: 'RECORDING' } });
+    expect(stuck).toContain('SETUP BOUNDARY HELD');
+    expect(stuck).toContain('unowned');
+    expect(stuck).toContain('1 uncertain');
+    expect(rigPhases({ cameraPhase: 'FAILED', mediaPhase: 'error', sessionPhase: 'error', mediaError: 'Microphone capture stopped' }))
+        .toContain('media error: Microphone capture stopped');
+    expect(rigPhases(null)).toBe('');
+});

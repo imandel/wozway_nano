@@ -49,8 +49,19 @@ class ExclusiveBoundary {
 class DiagnosticRing {
     data class Entry(val at: Long, val event: String)
     private val events = ArrayDeque<Entry>()
+    companion object {
+        /**
+         * Named discontinuities: moments the rig did not transition through but discovered
+         * afterwards. They exist so an operator can see why state jumped, instead of inferring it.
+         */
+        val DISCONTINUITIES = setOf("discontinuity_unclean_restart", "discontinuity_camera_lost",
+            "discontinuity_capture_unowned", "discontinuity_capture_reclaimed", "discontinuity_publication_lost",
+            "discontinuity_start_boundary_held")
+        val ALLOWED = setOf("service_started", "service_stopped", "management_accepted", "management_refused",
+            "management_failed", "management_completed", "configuration_saved") + DISCONTINUITIES
+    }
     @Synchronized fun add(event: String) {
-        if (event !in setOf("service_started", "service_stopped", "management_accepted", "management_refused", "management_failed", "management_completed", "configuration_saved")) return
+        if (event !in ALLOWED) return
         if (events.size == 128) events.removeFirst()
         events.addLast(Entry(System.currentTimeMillis(), event))
     }
