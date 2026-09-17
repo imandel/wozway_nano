@@ -24,10 +24,13 @@ internal class InstaCameraControls(private val device: CameraDevice, private val
     private val generation = AtomicLong()
     override val captureGeneration: Long get() = generation.get()
     @Volatile private var temperature: String? = null
+    @Volatile private var temperatureAt: Long? = null
     @Volatile private var working: CompletableDeferred<Unit>? = null
     @Volatile private var finished: CompletableDeferred<Unit>? = null
     private val temperatureListener = object : TemperatureListener {
-        override fun onTemperatureUpdate(state: TempState) { temperature = state.name }
+        override fun onTemperatureUpdate(state: TempState) {
+            temperature = state.name; temperatureAt = System.currentTimeMillis()
+        }
     }
     private val captureListener = object : CaptureStatusListener {
         override fun onCaptureStarting(functionMode: FunctionMode) { generation.incrementAndGet() }
@@ -82,7 +85,7 @@ internal class InstaCameraControls(private val device: CameraDevice, private val
             status.capture_time.toLong(), System.currentTimeMillis(), battery?.let { InstaUsbSession.verifiedBatteryPercent(it.level, it.scale) },
             battery?.isCharging, storage?.state?.name, storage?.free, temperature,
             if (normal) RecordingProfile.entries.firstOrNull { it.width == resolution?.width && it.height == resolution.height && it.fps == resolution.fps } else null,
-            remaining)
+            remaining, temperatureAt)
     }
     override suspend fun clock(): ClockAnchor {
         check(!released())

@@ -173,3 +173,7 @@ pre { font: 12px/1.5 'SFMono-Regular', Consolas, monospace; white-space: pre-wra
 .preview-compatibility [data-compat-status] { overflow-wrap: anywhere; }
 @media (max-width: 1050px) { .rig-vitals { gap: 8px; } #plot-panel { --label-width: 180px; } #phrase-panels { grid-template-columns: 1fr 1fr; } }
 @media (prefers-reduced-motion: reduce) { *, *::before, *::after { scroll-behavior: auto !important; animation: none !important; transition: none !important; } }
+
+/* Reception faults are the ones an operator cannot see any other way. */
+.viewer-receive { font: 11px/1.5 ui-monospace, SFMono-Regular, Menlo, monospace; color: var(--view-muted); min-height: 1.5em; }
+.viewer-receive[data-fault='yes'] { color: var(--amber); font-weight: 600; }

@@ -86,3 +86,15 @@ class StorageMaintenanceTest {
         assertEquals(1, store.all().size)
     }
 }
+
+class ThermalReportingTest {
+    /** The SDK reports thermal changes only; absence must never be read as "cool". */
+    @Test fun thermalStateCarriesItsOwnTimestampSoSilenceIsVisible() {
+        val never = CameraHealth("S", null, "c", CaptureState.IDLE, 1, 0, 100, null, null, null, null, null, null)
+        assertNull(never.temperature)
+        assertNull(never.temperatureAt)
+        val reported = never.copy(temperature = "HIGH", temperatureAt = 9_000)
+        assertEquals("HIGH", reported.temperature)
+        assertEquals(9_000L, reported.temperatureAt)
+    }
+}

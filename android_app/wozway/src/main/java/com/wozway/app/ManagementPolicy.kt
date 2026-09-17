@@ -54,7 +54,7 @@ class DiagnosticRing {
          * Named discontinuities: moments the rig did not transition through but discovered
          * afterwards. They exist so an operator can see why state jumped, instead of inferring it.
          */
-        val DISCONTINUITIES = setOf("discontinuity_unclean_restart", "discontinuity_camera_lost",
+        val DISCONTINUITIES = setOf("discontinuity_camera_hot", "discontinuity_protection_missing", "discontinuity_unclean_restart", "discontinuity_camera_lost",
             "discontinuity_capture_unowned", "discontinuity_capture_reclaimed", "discontinuity_publication_lost",
             "discontinuity_start_boundary_held")
         val ALLOWED = setOf("service_started", "service_stopped", "management_accepted", "management_refused",

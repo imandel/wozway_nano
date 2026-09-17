@@ -153,10 +153,16 @@ test('camera status rejects invented capture states and oversized catalog pages'
     expect(validCameraStatus({ ...status, inventory: { total: 51, offset: 0, paths: Array(51).fill(path) } })).toBe(false);
 });
 
-test('dashboard offers session start/end, not independent SD, quality or sync controls', async () => {
+test('dashboard offers session start/end and quality, never independent SD or ingest controls', async () => {
     const html = await Bun.file(new URL('./frontend/index.html', import.meta.url)).text();
-    for (const id of ['sd-start', 'sd-stop', 'profile-apply', 'recording-profile', 'master-ingest', 'ingest-cancel', 'master-recording'])
+    for (const id of ['sd-start', 'sd-stop', 'profile-apply', 'master-ingest', 'ingest-cancel', 'master-recording'])
         expect(html.includes(`id="${id}"`)).toBe(false);
+    // Recording quality is selectable, but only from Setup and only when the camera is idle.
+    expect(html.includes('id="recording-profile"')).toBe(true);
+    const [, setup] = html.split('<summary>Setup</summary>');
+    expect(setup).toContain('id="recording-profile"');
+    expect(await Bun.file(new URL('./frontend/camera-panel.js', import.meta.url)).text())
+        .toContain("h?.capture === 'IDLE' && !status?.ownedId");
     expect(html).toContain('id="btn-start-stream"'); expect(html).toContain('End session');
     expect(html).toContain('Android app');
     for (const action of ['start_recording', 'stop_recording', 'ingest_masters']) expect(validateCommand({ type: 'command', action })).toBe(false);

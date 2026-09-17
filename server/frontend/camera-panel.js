@@ -53,7 +53,15 @@ export function createCameraPanel(root, device, controlHint = () => null, send =
         el('sd-state').dataset.recording = String(h?.capture === 'RECORDING');
         if (el('sd-free')) el('sd-free').textContent = cardRemaining(h);
         if (el('sd-profile')) el('sd-profile').textContent = h?.profile?.toUpperCase() || '—';
-        el('camera-health').textContent = h ? `SD ${h.freeBytes == null ? 'unknown' : `${(h.freeBytes / 1024 ** 3).toFixed(2)} GiB free`}\nBattery ${h.batteryPercent == null ? 'unknown' : `${h.batteryPercent}%`}${h.charging ? ' + charging' : ''}\nCurrent SD profile: ${h.profile ?? 'unknown'}` : 'Camera health unknown.';
+        const quality = el('recording-profile');
+        if (quality) {
+            const idle = d?.connected === true && h?.capture === 'IDLE' && !status?.ownedId;
+            // Never yank the control out from under an operator mid-selection.
+            if (typeof document === 'undefined' || document.activeElement !== quality) quality.value = status?.configuredProfile ?? h?.profile ?? '';
+            quality.disabled = !idle;
+            quality.title = idle ? 'Applies to the next session' : 'Change quality only while the camera is idle';
+        }
+        el('camera-health').textContent = h ? `SD ${h.freeBytes == null ? 'unknown' : `${(h.freeBytes / 1024 ** 3).toFixed(2)} GiB free`}\nBattery ${h.batteryPercent == null ? 'unknown' : `${h.batteryPercent}%`}${h.charging ? ' + charging' : ''}\nQuality ${h.profile ?? 'unknown'}${status?.configuredProfile && status.configuredProfile !== h.profile ? ` · next session ${status.configuredProfile}` : ''}\nTemperature ${h.temperature ?? 'not reported'}${h.temperatureAgeMs == null ? '' : ` · ${Math.round(h.temperatureAgeMs / 1000)}s ago`}` : 'Camera health unknown.';
         const noteworthy = ['sync_recordings', 'delete_archived_recordings', 'format_storage', 'start_session', 'end_session', 'shutdown_camera'];
         announce('camera-operation', d.connected && d.session === 'unknown' ? 'Update Android before starting an SD-backed session.'
             : noteworthy.includes(status?.operation) ? `${status.operation.replaceAll('_', ' ')}…` : '');
@@ -74,6 +82,13 @@ export function createCameraPanel(root, device, controlHint = () => null, send =
             el('btn-delete-archived').textContent = storage.archived ? `Delete ${storage.archived} archived` : 'Delete archived';
             el('btn-format-storage').disabled = !storage.canFormat;
         }
+    }
+    if (send && el('recording-profile')) {
+        // 8K is the reason a long recording runs hot; the operator chooses, the camera must be idle.
+        el('recording-profile').onchange = event => {
+            const profile = event.target.value;
+            if (profile) send('set_recording_profile', { profile });
+        };
     }
     if (send && el('btn-sync-recordings')) {
         el('btn-sync-recordings').onclick = () => send('sync_recordings');

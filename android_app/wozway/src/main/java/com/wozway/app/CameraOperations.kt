@@ -70,10 +70,20 @@ class CameraOperations(private val context: Context, private val scope: Coroutin
         val camera = owner.connectedSession()?.controls ?: return false
         return book?.recordingConfirmed(camera) == true
     }
-    /** Operator-facing reason the SD guard refused, distinguishing unverified from stopped. */
-    fun recordingFailure(): String {
+    /** Raw thermal state as last reported by the camera, or null if it never has. */
+    fun cameraThermalState(): String? = book?.state?.value?.health?.temperature
+
+    /** Camera thermal state for failure messages: an X5 that throttles explains a dead preview. */
+    fun thermalNote(): String? = book?.state?.value?.health?.let { h ->
+        val state = h.temperature ?: return@let null
+        if (state.uppercase() in listOf("LOW", "NORMAL")) null else "camera temperature $state"
+    }
+
+    /** Null when SD capture is confirmed; otherwise why, distinguishing unverified from stopped. */
+    fun recordingFailure(): String? {
         val camera = owner.connectedSession()?.controls ?: return "SD state unverified: camera not connected"
-        return book?.confirmationFailure(camera) ?: "SD recording unconfirmed"
+        val journal = book ?: return "SD state unverified: recording journal not ready"
+        return journal.confirmationFailure(camera)
     }
     suspend fun prepareSession() {
         val b = checkNotNull(book) { "Recording journal not ready" }
@@ -171,7 +181,10 @@ class CameraOperations(private val context: Context, private val scope: Coroutin
         val health = h?.let { JSONObject().put("serial", it.serial).put("firmware", it.firmware)
             .put("capture", it.capture.name).put("sampledAt", it.sampledAt).put("batteryPercent", it.batteryPercent)
             .put("charging", it.charging).put("storageState", it.storageState).put("freeBytes", it.freeBytes)
-            .put("temperature", it.temperature).put("profile", it.profile?.id).put("remainingSeconds", it.remainingSeconds) }
+            // "not reported" is the truth when the camera has sent no thermal update on this connection.
+            .put("temperature", it.temperature ?: "not reported")
+            .put("temperatureAgeMs", it.temperatureAt?.let { at -> System.currentTimeMillis() - at } ?: JSONObject.NULL)
+            .put("profile", it.profile?.id).put("remainingSeconds", it.remainingSeconds) }
         val records = b?.recordings.orEmpty().drop(recordOffset).take(20)
         val summaries = JSONArray(records.map { JSONObject().put("id", it.id).put("phase", it.phase).put("profile", it.profile)
             .put("startedAt", it.start.phoneBeforeMs).put("fileCount", it.files.size) })
@@ -180,6 +193,7 @@ class CameraOperations(private val context: Context, private val scope: Coroutin
             .put("health", health ?: JSONObject.NULL).put("ownedId", b?.ownedId ?: JSONObject.NULL)
             .put("operation", owner.state.value.operation ?: JSONObject.NULL).put("recordings", summaries)
             .put("recordOffset", recordOffset).put("recordTotal", b?.recordings?.size ?: 0)
+            .put("configuredProfile", Prefs.recordingProfile(context).id)
             .put("selectedProfile", Prefs.recordingProfile(context).id).put("pendingSync", pending().size)
             .put("inventory", inventory ?: JSONObject.NULL).put("clock", clock ?: JSONObject.NULL)
             .put("error", (owner.state.value.error ?: error ?: b?.error)?.take(1500) ?: JSONObject.NULL)

@@ -1,29 +1,55 @@
 import { Room, RoomEvent, Track, ConnectionState, createLocalAudioTrack, setLogLevel } from 'livekit-client';
-import { createPackedViewer, bindProjectionControls, projectionControls, calibrationInputs } from './packed-viewer.js';
+import { createPackedViewer, bindProjectionControls, projectionControls } from './packed-viewer.js';
 import { createHoldToTalk, bindHoldToTalk } from './hold-to-talk.js';
 
 // Do not let SDK transport diagnostics write credential-bearing URLs to the console.
 setLogLevel('silent');
-export function previewMessage({ key, connected, phonePresent, age }) {
+/**
+ * Turn two receiver stat samples into something an operator can act on.
+ * Returns null when nothing is wrong, so a healthy rig stays quiet.
+ */
+export function receiveFault(previous, current) {
+    if (!previous || !current) return null;
+    if (previous.hidden || current.hidden) return null;   // paused rendering is not a stream fault
+    const seconds = (current.at - previous.at) / 1000;
+    if (!(seconds > 0.5)) return null;
+    const fps = (current.framesReceived - previous.framesReceived) / seconds;
+    const frozen = (current.totalFreezesDuration ?? 0) - (previous.totalFreezesDuration ?? 0);
+    const packets = (current.packetsReceived ?? 0) - (previous.packetsReceived ?? 0);
+    const lost = (current.packetsLost ?? 0) - (previous.packetsLost ?? 0);
+    const loss = packets + lost > 0 ? (100 * lost) / (packets + lost) : 0;
+    if (frozen > seconds + 0.5) return null;              // impossible: the baseline predates this window
+    if (frozen >= 0.5) return `Video froze ${frozen.toFixed(1)}s of the last ${Math.round(seconds)}s · SD unaffected`;
+    if (packets === 0) return `No video arriving for ${Math.round(seconds)}s · SD unaffected`;
+    if (fps < 5) return `Video at ${fps.toFixed(1)} fps · SD unaffected`;
+    if (loss >= 3) return `Losing ${loss.toFixed(1)}% of video packets · SD unaffected`;
+    if (fps < 15) return `Video slow: ${fps.toFixed(0)} fps · SD unaffected`;
+    return null;
+}
+
+export function previewMessage({ key, connected, phonePresent, age, hidden = false }) {
     if (!key) return 'No video · key required';
     if (!connected) return 'Viewer offline · SD unchanged';
     if (!phonePresent) return 'No phone upload';
+    if (hidden) return 'Rendering paused · this tab is hidden';
     if (age === null) return 'Awaiting video';
     if (age >= 2) return `Video stale · ${Math.floor(age)}s · SD independent`;
     return '';
 }
 export function createLiveViewer({ root, auxiliaryRoot = root, video, stream = 'live/stream', RoomClass = Room, acquireMicrophone = createLocalAudioTrack, renderer = createPackedViewer }) {
+    // Disposal can run after the page is gone; never throw while tearing down.
+    const tabHidden = () => typeof document !== 'undefined' && document.hidden === true;
     const el = id => root.querySelector(`#${id}`) || auxiliaryRoot.querySelector(`#${id}`);
     el('projection-controls').innerHTML = projectionControls({ zoom: false, calibration: false });
-    el('view-adjustments').innerHTML = calibrationInputs();
     let room = null, generation = 0, abort = null, key = '', disposed = false, selectedVideo = null;
     let lastFrame = null, frameCount = 0, audioBytes = 0, audioRoute = 'not reported';
+    let health = null, lastStat = null; const receiveFaults = [];
     let mediaReady = false, phonePresent = false, viewPhase = 'idle';
     // User mute is independent from temporary PTT ducking and browser autoplay permission.
     let userMuted = false, talking = false, playbackBlocked = false, videoBlocked = false, unlockPending = false, playbackError = '';
     // A locked microphone survives a hidden tab; a momentary hold does not.
     const canTalk = (ignoreHidden = false) => !!room && room.state === ConnectionState.Connected && mediaReady && phonePresent &&
-        room.remoteParticipants?.has('phone') === true && (ignoreHidden || !document.hidden) && !disposed;
+        room.remoteParticipants?.has('phone') === true && (ignoreHidden || !tabHidden()) && !disposed;
     let projection = null, unbindProjection = () => {}, retirement = Promise.resolve(), connectionPending = null;
     const audios = new Map(), events = new AbortController();
     let releaseTalk = () => {};
@@ -52,9 +78,11 @@ export function createLiveViewer({ root, auxiliaryRoot = root, video, stream = '
     function paintPresence() {
         const age = lastFrame === null ? null : (performance.now() - lastFrame) / 1000;
         const connected = !!room && room.state === ConnectionState.Connected && mediaReady;
-        const text = previewMessage({ key, connected, phonePresent, age });
-        el('viewer-state').dataset.freshness = connected && age !== null && age >= 2 ? 'stale' : '';
-        if (connected && phonePresent && age !== null) el('viewer-state').textContent = age >= 2 ? 'Video stale' : 'Live';
+        const hidden = tabHidden();
+        const text = previewMessage({ key, connected, phonePresent, age, hidden });
+        el('viewer-state').dataset.freshness = !hidden && connected && age !== null && age >= 2 ? 'stale' : '';
+        if (connected && phonePresent && age !== null)
+            el('viewer-state').textContent = hidden ? 'Rendering paused' : age >= 2 ? 'Video stale' : 'Live';
         if (el('message') && el('message').textContent !== text) el('message').textContent = text;
         const toggle = el('viewer-toggle');
         toggle.disabled = viewPhase === 'leaving' || (!key && viewPhase === 'idle');
@@ -63,6 +91,55 @@ export function createLiveViewer({ root, auxiliaryRoot = root, video, stream = '
         el('viewer-summary').textContent = `${video.videoWidth}×${video.videoHeight} · ${age === null ? '—' : `${age.toFixed(1)}s`}`;
         paintAudio();
     }
+    /** Rendering can pause with the tab hidden; reception cannot, so this keeps running either way. */
+    function watchReceive(track) {
+        if (health) clearInterval(health);
+        lastStat = null;
+        health = setInterval(async () => {
+            const receiver = track?.receiver ?? track?.mediaStreamTrack?.receiver;
+            if (!receiver?.getStats || selectedVideo !== track) return;
+            let inbound = null;
+            try { (await receiver.getStats()).forEach(r => { if (r.type === 'inbound-rtp' && r.kind === 'video') inbound = r; }); }
+            catch { return; }
+            if (!inbound) return;
+            const current = { at: Date.now(), hidden: tabHidden(), framesReceived: inbound.framesReceived ?? 0,
+                totalFreezesDuration: inbound.totalFreezesDuration ?? 0,
+                packetsReceived: inbound.packetsReceived ?? 0, packetsLost: inbound.packetsLost ?? 0,
+                jitter: inbound.jitter ?? 0, nackCount: inbound.nackCount ?? 0 };
+            const fault = receiveFault(lastStat, current);
+            lastStat = current;
+            if (fault) {
+                const jitterMs = Math.round(1000 * (current.jitter ?? 0));
+                const nacks = (current.nackCount ?? 0) - (lastStat?.nackCount ?? current.nackCount ?? 0);
+                receiveFaults.unshift({ at: current.at, fault, detail: `jitter ${jitterMs}ms · ${nacks} retransmits` });
+                receiveFaults.length = Math.min(receiveFaults.length, 40);
+                paintFaultLog();
+                // Report it so the fault outlives this tab and can be lined up with the session.
+                fetch('/api/viewer-faults', { method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${key}` },
+                    body: JSON.stringify({ fault, detail: `jitter ${jitterMs}ms · ${nacks} retransmits`, stream }) }).catch(() => {});
+            }
+            paintReceive(fault);
+        }, 3000);
+    }
+
+    /** The record an operator can scroll back through; memory only, cleared when the viewer leaves. */
+    function paintFaultLog() {
+        const log = el('viewer-fault-log');
+        if (!log) return;
+        log.textContent = receiveFaults.length
+            ? receiveFaults.map(f => `${new Date(f.at).toLocaleTimeString()}  ${f.fault.replace(' · SD unaffected', '')}  (${f.detail})`).join('\n')
+            : 'No reception faults this session.';
+    }
+
+    function paintReceive(fault, absent = null) {
+        const node = el('viewer-receive');
+        if (!node) return;
+        node.dataset.fault = fault || absent ? 'yes' : '';
+        node.textContent = absent ? `${absent} · SD unaffected` : fault ? fault
+            : receiveFaults.length ? `receiving normally · last fault ${new Date(receiveFaults[0].at).toLocaleTimeString()}: ${receiveFaults[0].fault.split(' · ')[0]}`
+            : 'receiving normally';
+    }
+
     const status = text => { el('viewer-state').textContent = text; paintPresence(); };
     const error = text => { el('viewer-error').textContent = text; if (text) releaseTalk(); };
     const blockedPlayback = (videoFailure = false) => {
@@ -79,8 +156,7 @@ export function createLiveViewer({ root, auxiliaryRoot = root, video, stream = '
                 if (el('message')?.textContent) paintPresence();
             }, onError: error });
             const unbindModes = bindProjectionControls(el('projection-controls'), projection);
-            const unbindCalibration = bindProjectionControls(el('view-adjustments'), projection);
-            unbindProjection = () => { unbindModes(); unbindCalibration(); };
+            unbindProjection = unbindModes;
         } catch { error('WebGL unavailable. Viewer cannot project video; camera recording is unaffected.'); }
     }
     setupProjection();
@@ -112,6 +188,10 @@ export function createLiveViewer({ root, auxiliaryRoot = root, video, stream = '
     function clearMedia() {
         mediaReady = false; phonePresent = false;
         talk.halt(); el('talk').disabled = true;
+        if (health) { clearInterval(health); health = null; }
+        lastStat = null; receiveFaults.length = 0; paintReceive(null, null); paintFaultLog();
+        const receiveNode = el('viewer-receive');
+        if (receiveNode) { receiveNode.textContent = ''; receiveNode.dataset.fault = ''; }
         if (selectedVideo) { selectedVideo.detach(video); selectedVideo = null; }
         video.pause(); video.srcObject = null; video.removeAttribute('src'); video.load();
         audios.forEach((audio, track) => { track.detach(audio); audio.pause(); audio.srcObject = null; audio.remove(); }); audios.clear();
@@ -154,6 +234,7 @@ export function createLiveViewer({ root, auxiliaryRoot = root, video, stream = '
                 if (track.kind === Track.Kind.Video) {
                     if (selectedVideo) selectedVideo.detach(video);
                     selectedVideo = track; track.attach(video); video.muted = true;
+                    watchReceive(track);
                     video.play().catch(() => { if (active() && selectedVideo === track) blockedPlayback(true); });
                 } else if (track.kind === Track.Kind.Audio && !audios.has(track)) {
                     const audio = document.createElement('audio'); audio.autoplay = true; audio.controls = false;
@@ -164,7 +245,11 @@ export function createLiveViewer({ root, auxiliaryRoot = root, video, stream = '
             });
             joining.on(RoomEvent.TrackUnsubscribed, track => {
                 if (!active()) return;
-                if (track === selectedVideo) { track.detach(video); selectedVideo = null; video.srcObject = null; video.load(); lastFrame = null; }
+                if (track === selectedVideo) {
+                    track.detach(video); selectedVideo = null; video.srcObject = null; video.load(); lastFrame = null;
+                    if (health) { clearInterval(health); health = null; }
+                    lastStat = null; paintReceive(null, 'no video track');
+                }
                 const audio = audios.get(track); if (audio) { track.detach(audio); audio.srcObject = null; audio.remove(); audios.delete(track); }
                 updateTalkAvailability();
             });
@@ -220,7 +305,7 @@ export function createLiveViewer({ root, auxiliaryRoot = root, video, stream = '
         const current = generation, activeRoom = room;
         paintPresence();
         const age = lastFrame === null ? null : (performance.now() - lastFrame) / 1000;
-        el('viewer-stats').textContent = `${video.videoWidth}×${video.videoHeight} · ${frameCount} frames · ${age === null ? 'no video' : `${age >= 2 ? 'STALE ' : ''}${age.toFixed(1)}s`} · audio ${audios.size} trk / ${audioBytes} B`;
+        el('viewer-stats').textContent = `${video.videoWidth}×${video.videoHeight} · ${frameCount} frames · ${tabHidden() ? 'rendering paused (tab hidden)' : age === null ? 'no video' : `${age >= 2 ? 'STALE ' : ''}${age.toFixed(1)}s`} · audio ${audios.size} trk / ${audioBytes} B`;
         el('audio-route').textContent = `Mic selected: ${audioRoute} · output: system`;
         if (!activeRoom || statsPending) return;
         statsPending = true;

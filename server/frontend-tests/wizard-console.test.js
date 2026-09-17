@@ -71,11 +71,11 @@ test('sensor strips share a time window despite different stream rates or stale 
     expect(sensorWindow([], [{time:50000}])).toEqual([30000,50000]);
     expect(sensorWindow([{time:60000}], [])).toEqual([40000,60000]);
 });
-test('calibration, unit choice, phrase editing and cumulative counters reside in Setup', async () => {
+test('recording quality, unit choice, phrase editing and cumulative counters reside in Setup', async () => {
     const html=await Bun.file(new URL('../frontend/index.html',import.meta.url)).text();
     const setup=html.slice(html.indexOf('<details id="device-details"'),html.indexOf('<main'));
     const main=html.slice(html.indexOf('<main'),html.indexOf('</main>'));
-    for(const id of ['view-adjustments','units-toggle','phrases-textarea','sayings','viewer-stats','audio-route']){
+    for(const id of ['recording-profile','units-toggle','phrases-textarea','sayings','viewer-stats','audio-route']){
         expect(setup).toContain(`id="${id}"`);expect(main).not.toContain(`id="${id}"`);
     }
     // Landmarks keep accessible names, but the working area shows data instead of restating each region.
@@ -168,4 +168,90 @@ test('the stacked view is offered and drives its own projection mode', async () 
     const css = await Bun.file(new URL('../frontend/wizard.css', import.meta.url)).text();
     // Status lines keep their space so appearing text cannot shove the console down.
     expect(css).toMatch(/#camera-operation, #camera-ops-error \{[^}]*min-height/);
+});
+test('a hidden tab reports paused rendering rather than stale video', async () => {
+    const { previewMessage } = await import('../frontend/live-viewer.js');
+    const live = { key: 'k', connected: true, phonePresent: true, age: 9 };
+    expect(previewMessage(live)).toContain('Video stale');
+    // Rendering stops by design when the tab is hidden; that is not a fault to chase.
+    expect(previewMessage({ ...live, hidden: true })).toBe('Rendering paused · this tab is hidden');
+    expect(previewMessage({ ...live, age: null, hidden: true })).toBe('Rendering paused · this tab is hidden');
+    // A hidden tab never masks a real disconnection.
+    expect(previewMessage({ ...live, connected: false, hidden: true })).toContain('SD unchanged');
+    expect(previewMessage({ ...live, phonePresent: false, hidden: true })).toBe('No phone upload');
+});
+test('the viewer names reception faults the operator cannot otherwise see', async () => {
+    const { receiveFault } = await import('../frontend/live-viewer.js');
+    const at = 1_000_000;
+    const base = { at, framesReceived: 0, totalFreezesDuration: 0, packetsReceived: 0, packetsLost: 0 };
+    const after = (s, over = 3) => ({ ...base, at: at + over * 1000, ...s });
+
+    // Healthy reception stays quiet: 30 fps, no freeze, no loss.
+    expect(receiveFault(base, after({ framesReceived: 90, packetsReceived: 3000 }))).toBeNull();
+    // A freeze is reported in seconds, because that is what was watched.
+    expect(receiveFault(base, after({ framesReceived: 40, totalFreezesDuration: 1.4, packetsReceived: 2000 })))
+        .toBe('Video froze 1.4s of the last 3s · SD unaffected');
+    // Nothing arriving at all is distinct from arriving slowly.
+    expect(receiveFault(base, after({}))).toBe('No video arriving for 3s · SD unaffected');
+    expect(receiveFault(base, after({ framesReceived: 9, packetsReceived: 400 }))).toBe('Video at 3.0 fps · SD unaffected');
+    expect(receiveFault(base, after({ framesReceived: 60, packetsReceived: 1800, packetsLost: 120 })))
+        .toBe('Losing 6.3% of video packets · SD unaffected');
+    expect(receiveFault(base, after({ framesReceived: 30, packetsReceived: 1500 }))).toBe('Video slow: 10 fps · SD unaffected');
+    // Every message says SD is unaffected: video trouble must never read as lost recording.
+    for (const s of [{ totalFreezesDuration: 2 }, {}, { framesReceived: 9, packetsReceived: 400 }])
+        expect(receiveFault(base, after(s))).toContain('SD unaffected');
+    // Missing or too-close samples are not evidence.
+    expect(receiveFault(null, after({}))).toBeNull();
+    expect(receiveFault(base, { ...base, at: at + 200 })).toBeNull();
+});
+test('the reception line never outlives the stream it describes', async () => {
+    const { createLiveViewer } = await import('../frontend/live-viewer.js');
+    const nodes = {};
+    const doc = { hidden: false, getElementById: id => nodes[id] ??= { textContent: '', dataset: {}, style: {}, classList: { toggle() {}, add() {}, remove() {} }, addEventListener() {}, removeEventListener() {}, querySelector: () => null, appendChild() {}, children: [] } };
+    expect(typeof createLiveViewer).toBe('function');
+    // The line is cleared on teardown, so a stale "receiving normally" cannot survive a lost track.
+    const source = await Bun.file(new URL('../frontend/live-viewer.js', import.meta.url)).text();
+    expect(source).toContain("paintReceive(null, 'no video track')");
+    expect(source).toMatch(/receiveNode\.textContent = ''/);
+    // Absence is reported as a fault, and still says SD is unaffected.
+    expect(source).toContain('`${absent} · SD unaffected`');
+    void doc;
+});
+test('camera thermal state is reported, and silence reads as never reported', async () => {
+    const panel = await Bun.file(new URL('../frontend/camera-panel.js', import.meta.url)).text();
+    // The SDK only notifies on change; a blank must never be shown as if it meant "cool".
+    expect(panel).toContain("h.temperature ?? 'not reported'");
+    expect(panel).toContain('temperatureAgeMs');
+    const status = await Bun.file(new URL('../camera-status.ts', import.meta.url)).text();
+    expect(status).toContain('temperatureAgeMs');
+});
+test('every element the console addresses exists in the page', async () => {
+    // A removed section once left main.js writing innerHTML to null, which killed the whole console
+    // while every other test still passed. Ids are a contract between markup and modules.
+    const dir = new URL('../frontend/', import.meta.url);
+    const html = await Bun.file(new URL('index.html', dir)).text();
+    const present = new Set([...html.matchAll(/id="([^"]+)"/g)].map(m => m[1]));
+    const created = new Set();   // ids built at runtime by modules that own their own markup
+    const missing = [];
+    for (const file of ['main.js', 'live-viewer.js', 'camera-panel.js', 'management.js', 'speech-panel.js', 'sensors.js', 'recordings.js', 'device-state.js', 'hold-to-talk.js', 'packed-viewer.js']) {
+        const source = await Bun.file(new URL(file, dir)).text();
+        for (const m of source.matchAll(/id="([a-z0-9-]+)"/g)) created.add(m[1]);
+        for (const m of source.matchAll(/(?:getElementById|\bel)\(\s*'([a-z0-9-]+)'\s*\)/g))
+            if (!present.has(m[1]) && !created.has(m[1])) missing.push(`${file}: #${m[1]}`);
+    }
+    expect(missing).toEqual([]);
+});
+test('paused rendering and stale baselines never masquerade as freezes', async () => {
+    const { receiveFault } = await import('../frontend/live-viewer.js');
+    const at = 5_000_000;
+    const base = { at, hidden: false, framesReceived: 0, totalFreezesDuration: 0, packetsReceived: 0, packetsLost: 0 };
+    // Observed on the rig: "Video froze 19.9s of the last 3s" - freeze time accrued while the tab
+    // was hidden and rendering was paused by design. A freeze cannot exceed the window that saw it.
+    expect(receiveFault(base, { ...base, at: at + 3000, totalFreezesDuration: 19.9, packetsReceived: 3000 })).toBeNull();
+    // A hidden sample at either end is not evidence about the stream.
+    expect(receiveFault({ ...base, hidden: true }, { ...base, at: at + 3000, totalFreezesDuration: 2, packetsReceived: 100 })).toBeNull();
+    expect(receiveFault(base, { ...base, at: at + 3000, hidden: true, totalFreezesDuration: 2, packetsReceived: 100 })).toBeNull();
+    // A real freeze inside a visible window is still reported, exactly as measured.
+    expect(receiveFault(base, { ...base, at: at + 3000, totalFreezesDuration: 1.2, framesReceived: 40, packetsReceived: 2000 }))
+        .toBe('Video froze 1.2s of the last 3s · SD unaffected');
 });

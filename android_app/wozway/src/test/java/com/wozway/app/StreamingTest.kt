@@ -40,17 +40,17 @@ class StreamingTest {
         override suspend fun stop() { stops++; stopAction(); state.value = PublishState(PublishPhase.IDLE) }
     }
     private fun TestScope.controller(camera: Camera, pub: Pub, credentials: suspend () -> PublishCredentials = { credential }, mic: () -> Unit = {}) =
-        Streaming(backgroundScope, { camera }, credentials, { pub }, mic, startupTimeoutMs = 1000, recordingConfirmed = { true })
+        Streaming(backgroundScope, { camera }, credentials, { pub }, mic, startupTimeoutMs = 1000, recordingFailure = { null })
 
     @Test fun sdNotConfirmedRefusesPublicationBeforeCredentialsOrPreview() = runTest {
         val c = Camera(); val p = Pub(); var fetched = false
-        val s = Streaming(backgroundScope, { c }, { fetched = true; credential }, { p }, {}, recordingConfirmed = { false })
+        val s = Streaming(backgroundScope, { c }, { fetched = true; credential }, { p }, {}, recordingFailure = { "SD recording stopped on the camera" })
         assertFalse(s.start()); runCurrent(); assertFalse(fetched); assertEquals(0, c.opens); assertEquals(0, p.starts)
     }
 
     @Test fun lostSdConfirmationStopsPublicationWithoutWaitingForAnotherVideoFrame() = runTest {
         val c = Camera(); val p = Pub(); var confirmed = true
-        val s = Streaming(backgroundScope, { c }, { credential }, { p }, {}, recordingConfirmed = { confirmed })
+        val s = Streaming(backgroundScope, { c }, { credential }, { p }, {}, recordingFailure = { if (confirmed) null else "SD recording stopped on the camera" })
         s.start(); runCurrent(); assertEquals("live", s.state.value.stream)
         confirmed = false; advanceTimeBy(251); runCurrent()
         assertEquals(1, p.stops); assertEquals(1, c.closes); assertEquals("error", s.state.value.stream)
@@ -58,7 +58,7 @@ class StreamingTest {
 
     @Test fun throwingSdConfirmationIsUnknownNotAnUnsupervisedGuardFailure() = runTest {
         val c = Camera(); val p = Pub(); var failed = false
-        val s = Streaming(backgroundScope, { c }, { credential }, { p }, {}, recordingConfirmed = { if (failed) error("released SDK handle") else true })
+        val s = Streaming(backgroundScope, { c }, { credential }, { p }, {}, recordingFailure = { if (failed) error("released SDK handle") else null })
         s.start(); runCurrent(); failed = true; advanceTimeBy(251); runCurrent()
         assertEquals("error", s.state.value.stream); assertEquals(1, p.stops); assertFalse(s.start())
     }
@@ -173,7 +173,7 @@ class StreamingTest {
     @Test fun parentCancellationReleasesLiveResources() = runTest {
         val parent = CoroutineScope(SupervisorJob() + StandardTestDispatcher(testScheduler))
         val camera = Camera(); val pub = Pub()
-        val s = Streaming(parent, { camera }, { credential }, { pub }, {}, recordingConfirmed = { true })
+        val s = Streaming(parent, { camera }, { credential }, { pub }, {}, recordingFailure = { null })
         s.start(); runCurrent(); parent.cancel(); runCurrent()
         assertEquals(1, pub.stops); assertEquals(1, camera.closes); assertFalse(s.start())
     }
@@ -185,5 +185,15 @@ class StreamingTest {
         assertEquals("starting", s.state.value.stream); assertEquals(200L, s.state.value.startedAt)
         pub.live(); runCurrent(); assertEquals(200L, s.state.value.startedAt)
         s.stop(); runCurrent()
+    }
+
+    /** The reason an operator reads must be the one that tripped the guard, not a later re-check. */
+    @Test fun refusalKeepsTheReasonThatTrippedItEvenIfSdConfirmsAgain() = runTest {
+        val c = Camera(); val p = Pub(); var reads = 0
+        val s = Streaming(backgroundScope, { c }, { credential }, { p }, {},
+            recordingFailure = { reads++; if (reads == 1) "SD state unverified: camera health is 21s old" else null })
+        assertFalse(s.start())
+        assertEquals("SD state unverified: camera health is 21s old", s.state.value.error)
+        assertEquals(1, reads)   // one evaluation decides and explains
     }
 }

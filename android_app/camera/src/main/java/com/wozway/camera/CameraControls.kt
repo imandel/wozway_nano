@@ -13,6 +13,8 @@ data class CameraHealth(
     val sampledAt: Long, val batteryPercent: Int?, val charging: Boolean?,
     val storageState: String?, val freeBytes: Long?, val temperature: String?,
     val profile: RecordingProfile?, val remainingSeconds: Int? = null,
+    /** When the camera last reported a thermal state; null means it never has on this connection. */
+    val temperatureAt: Long? = null,
 )
 interface CameraControls {
     /** Callback generation, read without SDK I/O; changes revoke a live capture lease. */

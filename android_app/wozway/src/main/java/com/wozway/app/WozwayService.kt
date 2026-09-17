@@ -11,6 +11,10 @@ import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.IBinder
 import android.os.BatteryManager
+import android.app.usage.UsageStatsManager
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
+import android.net.wifi.WifiManager
 import android.os.PowerManager
 import android.util.Log
 import com.wozway.camera.CameraConnectionOwner
@@ -124,6 +128,7 @@ class WozwayService : Service() {
     private var ownsConfigurationBoundary = false
     private lateinit var owner: CameraConnectionOwner
     private var wakeLock: PowerManager.WakeLock? = null
+    private var wifiLock: WifiManager.WifiLock? = null
     private var control: ControlClient? = null
     private lateinit var streaming: Streaming
     private lateinit var operations: CameraOperations
@@ -155,7 +160,6 @@ class WozwayService : Service() {
             startupTimeoutMs = 75_000) // 30 s wake/enumeration within a bounded total wake + USB startup.
         streaming = Streaming(scope, owner::connectedSession, PublishCredentialsClient(this)::fetch,
             { LiveKitPublisher(applicationContext, scope, Prefs.audioRoute(this)) }, ::enterMicrophoneForeground,
-            recordingConfirmed = { operations.recordingConfirmed() },
             recordingFailure = { operations.recordingFailure() })
         scope.launch { owner.state.collect {
             if (it.phase == CameraConnectionOwner.Phase.SHUTDOWN) releasedIdle = true
@@ -366,8 +370,24 @@ class WozwayService : Service() {
             var lastCamera = owner.state.value.phase
             var lastStream = streaming.state.value.stream
             var sawUnowned = false
+            var lastProtection: String? = null
+            var lastThermal: String? = null
             while (isActive) {
                 delay(2_000)
+                // A protection the system quietly removed reads as a rig fault unless it is named.
+                val thermal = operations.cameraThermalState()
+                if (thermal != lastThermal) {
+                    if (thermal != null && thermal.uppercase() in HOT_CAMERA) {
+                        Log.w(TAG, "Camera thermal state: $thermal")
+                        diagnostics.add("discontinuity_camera_hot")
+                    }
+                    lastThermal = thermal
+                }
+                val missing = protections().warnings().firstOrNull()
+                if (missing != lastProtection) {
+                    if (missing != null) { Log.w(TAG, "Protection missing: $missing"); diagnostics.add("discontinuity_protection_missing") }
+                    lastProtection = missing
+                }
                 val camera = owner.state.value.phase
                 if (lastCamera == CameraConnectionOwner.Phase.CONNECTED && camera != CameraConnectionOwner.Phase.CONNECTED &&
                     camera != CameraConnectionOwner.Phase.SHUTTING_DOWN) diagnostics.add("discontinuity_camera_lost")
@@ -417,6 +437,13 @@ class WozwayService : Service() {
                         .put("micRoute", streaming.state.value.micRoute?.takeIf { it in listOf("phone", "bluetooth", "wired") } ?: "unknown")
                         .put("configuredAudioRoute", Prefs.audioRoute(this@WozwayService).takeIf { it in listOf("auto", "phone", "bluetooth") } ?: "auto")
                         .put("configurationBoundaryHeld", configurationBoundary.isHeld())
+                        .put("protections", protections().let { p ->
+                            JSONObject().put("wakeLock", p.wakeLockHeld).put("wifiLock", p.wifiLockHeld)
+                                .put("onWifi", p.onWifi).put("batteryOptimizationExempt", p.batteryOptimizationExempt)
+                                .put("backgroundDataRestricted", p.backgroundDataRestricted)
+                                .put("standbyBucket", p.standbyBucket).put("thermal", p.thermal)
+                                .put("warnings", JSONArray(p.warnings().take(6)))
+                        })
                         .put("cameraError", owner.state.value.error?.take(200) ?: JSONObject.NULL)
                         .put("mediaError", streaming.state.value.error?.take(200) ?: JSONObject.NULL)
                         .put("sessionError", workflow.state.value.error?.take(200) ?: JSONObject.NULL)
@@ -517,7 +544,11 @@ class WozwayService : Service() {
         stream.startedAt?.let { message.put("streamStartTime", it) }
         stream.firstFrameCameraMs?.let { message.put("cameraTimestampMs", it) }
         stream.micRoute?.let { message.put("micRoute", it) }
-        (camera.error ?: mutableSession.value.error ?: stream.error)?.let { message.put("error", it) }
+        (camera.error ?: mutableSession.value.error ?: stream.error)?.let { error ->
+            // A dead publication with a hot camera is a cause, not a coincidence: say both.
+            val thermal = if (::operations.isInitialized) operations.thermalNote() else null
+            message.put("error", if (thermal != null && stream.stream == "error") "$error · $thermal" else error)
+        }
         client.send(message)
     }
 
@@ -571,14 +602,54 @@ class WozwayService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 
     private fun acquireWakeLock() {
-        if (wakeLock?.isHeld == true) return
-        val pm = getSystemService(PowerManager::class.java)
-        wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "wozway:camera").apply { acquire() }
+        if (wakeLock?.isHeld != true) {
+            val pm = getSystemService(PowerManager::class.java)
+            wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "wozway:camera").apply { acquire() }
+        }
+        acquireWifiLock()
+    }
+
+    private val HOT_CAMERA = setOf("ALERT", "HIGH", "HIGH_SHUTDOWN")
+
+    /** What the system is currently doing to us, asked fresh rather than remembered. */
+    private fun protections(): RuntimeProtections {
+        val wifi = getSystemService(WifiManager::class.java)
+        val power = getSystemService(PowerManager::class.java)
+        val connectivity = getSystemService(ConnectivityManager::class.java)
+        val onWifi = runCatching {
+            connectivity?.getNetworkCapabilities(connectivity.activeNetwork)
+                ?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true
+        }.getOrDefault(false)
+        return RuntimeProtections(
+            wakeLockHeld = wakeLock?.isHeld == true,
+            wifiLockHeld = wifiLock?.isHeld == true,
+            onWifi = onWifi,
+            batteryOptimizationExempt = runCatching { power?.isIgnoringBatteryOptimizations(packageName) == true }.getOrDefault(false),
+            backgroundDataRestricted = runCatching {
+                connectivity?.restrictBackgroundStatus == ConnectivityManager.RESTRICT_BACKGROUND_STATUS_ENABLED
+            }.getOrDefault(false),
+            standbyBucket = runCatching {
+                RuntimeProtections.bucketName(getSystemService(UsageStatsManager::class.java).appStandbyBucket)
+            }.getOrDefault("UNKNOWN"),
+            thermal = runCatching { RuntimeProtections.thermalName(power?.currentThermalStatus ?: -1) }.getOrDefault("UNKNOWN"),
+        )
+    }
+
+    /** Keeps the radio out of power save while publishing; cellular sessions simply see no Wi-Fi. */
+    private fun acquireWifiLock() {
+        if (wifiLock?.isHeld == true) return
+        val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+        else @Suppress("DEPRECATION") WifiManager.WIFI_MODE_FULL_HIGH_PERF
+        wifiLock = runCatching {
+            getSystemService(WifiManager::class.java)?.createWifiLock(mode, "wozway:stream")?.apply { acquire() }
+        }.getOrNull()
     }
 
     private fun releaseWakeLock() {
         wakeLock?.let { if (it.isHeld) it.release() }
         wakeLock = null
+        wifiLock?.let { if (it.isHeld) it.release() }
+        wifiLock = null
     }
 
     private fun updateNotification(state: CameraConnectionOwner.State) {

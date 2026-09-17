@@ -45,6 +45,8 @@ const streamSessions = sessions.active;
 const deviceStates = new Map<string, { state: DeviceState; receivedAt: number }>();
 const latestSensors = new Map<string, OutgoingMessage>();
 const cameraStatuses = new Map<string, { data: any; receivedAt: number }>();
+/** Recent viewer reception faults, newest first. Bounded, memory only, never written to disk. */
+const viewerFaults: Array<{ at: number; fault: string; kind: string; detail: string; stream: string }> = [];
 const masterArchive = new MasterArchive(Bun.env.MASTER_RECORDINGS_PATH ?? join(config.recordingsPath, 'masters'));
 let connectionCounter = 0;
 
@@ -499,6 +501,27 @@ const server = Bun.serve<WebSocketData, {}>({
         // reverse proxy is not authentication. Library cookies authorize no administrative route.
         const privateRoute = url.pathname.startsWith('/api/') || url.pathname.startsWith('/hooks/') || url.pathname === '/status';
         if (privateRoute && !sharedSecretOk(req,sharedSecret)) return new Response('Unauthorized',{status:401,headers:{'Cache-Control':'no-store'}});
+
+        // Viewer-side reception faults: bounded, identifier-free, memory only. The console is the
+        // only witness to what an operator saw, and a tab reload used to erase it.
+        if (url.pathname === '/api/viewer-faults') {
+            if (req.method === 'GET') return Response.json({ faults: viewerFaults });
+            if (req.method !== 'POST') return new Response('Method Not Allowed', { status: 405 });
+            return (async () => {
+                const body = await req.json().catch(() => null) as any;
+                const fault = typeof body?.fault === 'string' ? body.fault.slice(0, 200) : null;
+                if (!fault) return new Response('Bad Request', { status: 400 });
+                viewerFaults.unshift({
+                    at: Date.now(), fault,
+                    // 'script' is the console failing at its own job; 'reception' is the stream.
+                    kind: body?.kind === 'script' ? 'script' : 'reception',
+                    detail: typeof body?.detail === 'string' ? body.detail.slice(0, 120) : '',
+                    stream: typeof body?.stream === 'string' ? body.stream.slice(0, 64) : '',
+                });
+                viewerFaults.length = Math.min(viewerFaults.length, 500);
+                return Response.json({ stored: viewerFaults.length });
+            })();
+        }
 
         if (url.pathname.startsWith('/api/masters/')) {
             // Whole-file verification can exceed the ordinary HTTP idle timeout for large masters.

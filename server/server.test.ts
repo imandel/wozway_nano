@@ -220,3 +220,32 @@ test('diagnostics relay forwards machine phases and journal shape, dropping anyt
     const second=await viewer.wait(m=>m.type==='diagnostics'&&m.diagnostics.events.length===0);
     expect('journal' in second.diagnostics).toBe(false);
 });
+
+test('viewer reception faults are recorded server-side, bounded and authenticated', async () => {
+    const post = (body: unknown, key = 's3cret') => fetch(base + '/api/viewer-faults', {
+        method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${key}` }, body: JSON.stringify(body) });
+    {
+        // A fault an operator saw must outlive their tab.
+        expect((await post({ fault: 'Video froze 1.2s of the last 3s · SD unaffected', detail: 'jitter 30ms · 14 retransmits', stream: 'live/stream' })).status).toBe(200);
+        const read = await fetch(base + '/api/viewer-faults', { headers: { Authorization: 'Bearer s3cret' } });
+        const { faults } = await read.json() as any;
+        expect(faults[0].fault).toContain('Video froze');
+        expect(faults[0].detail).toContain('retransmits');
+        expect(Number.isSafeInteger(faults[0].at)).toBe(true);
+        // Unauthenticated reports are refused, and junk never reaches the record.
+        expect((await post({ fault: 'x' }, 'wrong-key-wrong-key-wrong')).status).toBe(401);
+        expect((await post({ detail: 'no fault text' })).status).toBe(400);
+        // Oversized text is truncated rather than stored whole.
+        await post({ fault: 'F'.repeat(5000), detail: 'D'.repeat(5000), stream: 'S'.repeat(500) });
+        const after = await (await fetch(base + '/api/viewer-faults', { headers: { Authorization: 'Bearer s3cret' } })).json() as any;
+        expect(after.faults[0].fault.length).toBe(200);
+        expect(after.faults[0].detail.length).toBe(120);
+        expect(after.faults[0].stream.length).toBe(64);
+        // A console that breaks on load must report that too: this page once died silently.
+        await post({ kind: "script", fault: "TypeError: Cannot set properties of null (setting innerHTML)", detail: "live-viewer.js:42" });
+        const scripts = await (await fetch(base + "/api/viewer-faults", { headers: { Authorization: "Bearer s3cret" } })).json() as any;
+        expect(scripts.faults[0].kind).toBe("script");
+        expect(scripts.faults[0].fault).toContain("innerHTML");
+        expect(scripts.faults.find((f: any) => f.fault.includes("Video froze")).kind).toBe("reception");
+    }
+});

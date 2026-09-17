@@ -85,15 +85,24 @@ class SessionWorkflowTest {
         assertTrue(r.sd); assertFalse(r.events.contains("finalize-sd"))
         s.end(); runCurrent(); assertEquals("idle", s.state.value.phase)
     }
-    @Test fun republishingIsBoundedAndEndAlwaysWins() = runTest {
+    /**
+     * Publication is best effort and must keep trying: a fixed retry budget left an operator
+     * watching a frozen picture that one manual Start restored immediately.
+     */
+    @Test fun republishingContinuesForAsLongAsTheSessionIsActiveAndEndAlwaysWins() = runTest {
         val r = Rig(); val s = r.workflow(backgroundScope)
         s.start(); runCurrent()
         r.publish = false; r.media = false; r.failed = true
         advanceTimeBy(120_000); runCurrent()
-        val attempts = r.events.count { it == "publish" }
-        assertTrue("bounded retries, got $attempts", attempts in 2..4)
+        val early = r.events.count { it == "publish" }
+        assertTrue("retries in the first two minutes, got $early", early in 2..6)
+        // An hour later it is still trying, and still says so without claiming the SD master is lost.
+        advanceTimeBy(60 * 60_000); runCurrent()
+        val later = r.events.count { it == "publish" }
+        assertTrue("still retrying after an hour, got $later", later > early + 30)
         assertEquals("active", s.state.value.phase)
-        assertNotNull(s.state.value.error)
+        assertTrue(s.state.value.error!!, s.state.value.error!!.contains("retrying"))
+        assertTrue(s.state.value.error!!, s.state.value.error!!.contains("SD recording continues"))
         assertTrue(r.sd)                                        // the master is still owned and untouched
         s.end(); runCurrent()
         assertEquals("idle", s.state.value.phase); assertFalse(r.sd)

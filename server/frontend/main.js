@@ -16,6 +16,21 @@ import { initSensorPanel, destroySensorPanel, pushSpeed, pushAcceleration } from
 // =============================================================================
 
 const sensorServerUrl = import.meta.env.VITE_SENSOR_SERVER_URL || window.location.origin.replace(/^http/, 'ws');
+// The console once died on load and reported nothing; a page that breaks must say so out loud.
+{
+    const seen = new Set();
+    const report = (fault, detail) => {
+        const line = String(fault).slice(0, 200);
+        if (seen.has(line) || seen.size > 20) return;
+        seen.add(line);
+        const key = (() => { try { return sessionStorage.getItem('wozway-rig-key') || ''; } catch { return ''; } })();
+        fetch('/api/viewer-faults', { method: 'POST', headers: { 'Content-Type': 'application/json', ...(key ? { Authorization: `Bearer ${key}` } : {}) },
+            body: JSON.stringify({ kind: 'script', fault: line, detail: String(detail ?? '').slice(0, 120) }) }).catch(() => {});
+    };
+    window.addEventListener('error', e => report(e.message || e.error, `${e.filename ?? ''}:${e.lineno ?? ''}`));
+    window.addEventListener('unhandledrejection', e => report(e.reason?.message ?? e.reason, 'unhandled rejection'));
+}
+
 const params = new URLSearchParams(window.location.search);
 const wsStreamPath = params.get('wsStream') || 'live/stream';
 const GPS_DISTANCE_THRESHOLD_METERS = 5;

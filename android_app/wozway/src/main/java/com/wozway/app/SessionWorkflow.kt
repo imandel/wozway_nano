@@ -72,15 +72,22 @@ class SessionWorkflow(
         return true
     }
 
-    private companion object { const val START_RESOLVE_TIMEOUT_MS = 100_000L }
+    private companion object {
+        const val START_RESOLVE_TIMEOUT_MS = 100_000L
+        /** Quick at first for handovers, then steady: an unattended rig should recover unaided. */
+        val BACKOFF_MS = listOf(5_000L, 15_000L, 30_000L, 60_000L)
+    }
 
     /**
-     * A network handover drops the publication but never the SD master. Retry the rig's own
-     * publication a bounded number of times inside the same active session; the master is
-     * untouched, each attempt re-checks confirmed SD recording, and End cancels this job.
+     * A network handover drops the publication but never the SD master. Publication is best effort,
+     * so retry it for as long as the session is active rather than a fixed number of times: giving
+     * up left an operator watching a frozen picture that one manual Start immediately restored.
+     * The master is untouched, each attempt re-checks confirmed SD recording, and End cancels this job.
      */
     private suspend fun republish() {
-        for (backoff in listOf(5_000L, 15_000L, 30_000L)) {
+        var attempts = 0
+        while (true) {
+            val backoff = BACKOFF_MS.getOrElse(attempts) { BACKOFF_MS.last() }
             while (!mediaFailed()) {
                 currentCoroutineContext().ensureActive()
                 if (synchronized(this@SessionWorkflow) { ending } || mutable.value.phase != "active") return
@@ -90,14 +97,17 @@ class SessionWorkflow(
             currentCoroutineContext().ensureActive()
             // Decide and publish under the workflow lock: End must never race a retry into a
             // publication that outlives the master it was checked against.
+            attempts++
             synchronized(this@SessionWorkflow) {
                 if (ending || mutable.value.phase != "active") return
                 if (!mediaFailed() || mediaBusy()) null else startMedia()
             } ?: continue
-        }
-        synchronized(this@SessionWorkflow) {
-            if (!ending && mutable.value.phase == "active")
-                mutable.value = State("active", "Publishing could not be restored; SD recording continues until End session")
+            // Still failing: say how long this has been going on, and that SD is unaffected.
+            synchronized(this@SessionWorkflow) {
+                if (!ending && mutable.value.phase == "active" && mediaFailed())
+                    mutable.value = State("active",
+                        "Publishing unavailable after $attempts attempts; retrying · SD recording continues")
+            }
         }
     }
 
