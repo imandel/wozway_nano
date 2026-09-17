@@ -13,7 +13,7 @@ export function sessionHint(device, flags, status) {
     if (device.session === 'unknown') return 'Legacy app · SD session unavailable';
     if (device.session === 'ending') return 'SD finalization';
     if (device.session === 'starting') return 'Starting SD → live';
-    if (status?.ownedId) return flags.fresh ? 'Owned' : 'SD unverified';
+    if (status?.ownedId) return flags.fresh ? 'Recording this session' : 'SD unverified';
     if (flags.fresh && status.health.capture === 'RECORDING') return 'External recording · read-only';
     if (['disconnected', 'shutdown'].includes(device.camera)) return `Camera ${device.camera}`;
     if (device.camera !== 'connected') return `Camera ${device.camera}`;
@@ -28,20 +28,35 @@ export function storageActions(status, device, flags) {
         canSync: settled && pending > 0, canDelete: settled && total - pending > 0, canFormat: settled,
         serial: flags.fresh ? status.health.serial : null };
 }
+/** Card headroom in recording time, which is what an operator actually plans against. */
+export function cardRemaining(health) {
+    const seconds = health?.remainingSeconds;
+    if (Number.isFinite(seconds) && seconds >= 0) {
+        if (seconds < 90) return `${Math.round(seconds)} s left`;
+        const minutes = Math.round(seconds / 60);
+        return minutes < 90 ? `${minutes} min left` : `${Math.floor(minutes / 60)} h ${minutes % 60} min left`;
+    }
+    // No camera estimate: fall back to the profile's own bitrate rather than showing raw bytes.
+    const perSecond = { '8k30': 15.6e6, '5.7k30': 10.4e6, '5.7k60': 15.6e6 }[health?.profile] ?? 15.6e6;
+    if (!Number.isFinite(health?.freeBytes)) return '—';
+    return `~${Math.round(health.freeBytes / perSecond / 60)} min left`;
+}
 export function createCameraPanel(root, device, controlHint = () => null, send = null) {
     const el = id => root.querySelector(`#${id}`);
     const announce = (id, text) => { const node = el(id); if (node.textContent !== text) node.textContent = text; };
     let status = null, receivedAt = 0;
     function render() {
         const d = device(), f = cameraFlags(status, d, receivedAt), h = f.fresh ? status.health : null;
-        el('sd-state').textContent = h ? h.capture === 'RECORDING' ? (status.ownedId ? 'SD recording' : 'SD recording · external') : h.capture === 'IDLE' ? 'SD idle' : `SD ${h.capture.toLowerCase()}` : 'SD unknown';
+        el('sd-state').textContent = h ? h.capture === 'RECORDING' ? (status.ownedId ? 'SD recording' : 'SD recording · another app') : h.capture === 'IDLE' ? 'SD idle' : `SD ${h.capture.toLowerCase()}` : 'SD unknown';
         const hint = el('session-hint');
         if (hint) hint.textContent = controlHint() || sessionHint(d, f, status);
         el('sd-state').dataset.recording = String(h?.capture === 'RECORDING');
-        if (el('sd-free')) el('sd-free').textContent = h?.freeBytes == null ? '—' : `${(h.freeBytes / 1024 ** 3).toFixed(1)} GiB free`;
+        if (el('sd-free')) el('sd-free').textContent = cardRemaining(h);
         if (el('sd-profile')) el('sd-profile').textContent = h?.profile?.toUpperCase() || '—';
         el('camera-health').textContent = h ? `SD ${h.freeBytes == null ? 'unknown' : `${(h.freeBytes / 1024 ** 3).toFixed(2)} GiB free`}\nBattery ${h.batteryPercent == null ? 'unknown' : `${h.batteryPercent}%`}${h.charging ? ' + charging' : ''}\nCurrent SD profile: ${h.profile ?? 'unknown'}` : 'Camera health unknown.';
-        announce('camera-operation', d.connected && d.session === 'unknown' ? 'Update Android before starting an SD-backed session.' : status?.operation ? `${status.operation.replaceAll('_', ' ')}…` : '');
+        const noteworthy = ['sync_recordings', 'delete_archived_recordings', 'format_storage', 'start_session', 'end_session', 'shutdown_camera'];
+        announce('camera-operation', d.connected && d.session === 'unknown' ? 'Update Android before starting an SD-backed session.'
+            : noteworthy.includes(status?.operation) ? `${status.operation.replaceAll('_', ' ')}…` : '');
         announce('camera-ops-error', d.error || status?.error || '');
         const starting = ['starting','ending'].includes(d.session);
         el('btn-start-stream').disabled = !d.connected || d.session === 'unknown' || d.camera !== 'connected' || !f.mediaIdle || starting || status?.operation === 'sync_recordings';

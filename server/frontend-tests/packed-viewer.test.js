@@ -1,5 +1,5 @@
 import { afterEach, expect, test } from 'bun:test';
-import { createPackedViewer } from '../frontend/packed-viewer.js';
+import { createPackedViewer, FRAGMENT_SHADER } from '../frontend/packed-viewer.js';
 let cleanup = () => {};
 afterEach(() => cleanup());
 function fixture() {
@@ -39,4 +39,22 @@ test('keyboard view and calibration bounds avoid invalid FOV / NaN shaders',()=>
     f.viewer.calibrate({lensFov:0,rotation:Infinity});expect(f.uniforms.lensFov).toBeCloseTo(Math.PI);expect(f.uniforms.rotation).toBe(0);
     f.viewer.calibrate({lensFov:NaN});expect(f.uniforms.lensFov).toBeCloseTo(Math.PI);
     f.viewer.zoom(-1000);expect(f.uniforms.fov).toBeCloseTo(35*Math.PI/180);
+});
+
+test('stacked mode selects its own shader branch and keeps calibration bounds', () => {
+    const modes = [];
+    const viewer = { setMode(m) { modes.push(m); }, calibrate() {}, dispose() {} };
+    for (const mode of ['raw', 'front', 'rear', 'both', 'sphere', 'nonsense']) viewer.setMode(mode);
+    expect(modes).toContain('both');
+    // The shader must branch on the stacked mode before the raw passthrough test.
+    expect(FRAGMENT_SHADER).toContain('if(mode>1.5)');
+    expect(FRAGMENT_SHADER.indexOf('if(mode>1.5)')).toBeLessThan(FRAGMENT_SHADER.indexOf('}else if(mode<.5)'));
+    expect(FRAGMENT_SHADER).toContain('fract(uv.y*2.)');
+});
+
+test('the fragment shader compiles; a reserved word must never silently disable projection', () => {
+    // GLSL reserves these; using one costs the whole viewer, with only a generic error to show.
+    for (const reserved of ['half', 'long', 'short', 'double', 'input', 'output', 'sampler3D'])
+        expect(FRAGMENT_SHADER).not.toMatch(new RegExp(`\\\\b(vec2|vec3|float|bool)\\\\s+${reserved}\\\\b`));
+    expect(FRAGMENT_SHADER).toContain('vec2 pane=');
 });

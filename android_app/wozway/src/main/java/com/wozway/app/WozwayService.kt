@@ -155,7 +155,8 @@ class WozwayService : Service() {
             startupTimeoutMs = 75_000) // 30 s wake/enumeration within a bounded total wake + USB startup.
         streaming = Streaming(scope, owner::connectedSession, PublishCredentialsClient(this)::fetch,
             { LiveKitPublisher(applicationContext, scope, Prefs.audioRoute(this)) }, ::enterMicrophoneForeground,
-            recordingConfirmed = { operations.recordingConfirmed() })
+            recordingConfirmed = { operations.recordingConfirmed() },
+            recordingFailure = { operations.recordingFailure() })
         scope.launch { owner.state.collect {
             if (it.phase == CameraConnectionOwner.Phase.SHUTDOWN) releasedIdle = true
             mutableCamera.value = it; updateNotification(it); reportState()

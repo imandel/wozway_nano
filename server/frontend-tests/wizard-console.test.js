@@ -142,3 +142,30 @@ test('diagnostics render every machine phase, the journal and a held setup bound
         .toContain('media error: Microphone capture stopped');
     expect(rigPhases(null)).toBe('');
 });
+test('card headroom reads as recording time and routine polling never claims the status line', async () => {
+    const { cardRemaining, createCameraPanel } = await import('../frontend/camera-panel.js');
+    expect(cardRemaining({ remainingSeconds: 1090 })).toBe('18 min left');
+    expect(cardRemaining({ remainingSeconds: 45 })).toBe('45 s left');
+    expect(cardRemaining({ remainingSeconds: 7500 })).toBe('2 h 5 min left');
+    expect(cardRemaining({ freeBytes: 13835960320, profile: '8k30' })).toBe('~15 min left');
+    expect(cardRemaining({})).toBe('—');
+    const nodes = new Map();
+    const root = { querySelector(id) { if (!nodes.has(id)) nodes.set(id, { dataset: {}, textContent: '', disabled: false }); return nodes.get(id); } };
+    const device = { connected: true, stateKnown: true, camera: 'connected', stream: 'idle', session: 'idle' };
+    const panel = createCameraPanel(root, () => device);
+    try {
+        const health = { sampledAt: Date.now(), capture: 'IDLE', remainingSeconds: 600, profile: '8k30' };
+        panel.receive({ timestamp: Date.now(), health, operation: 'refresh_camera' });
+        expect(root.querySelector('#camera-operation').textContent).toBe('');   // background polling stays quiet
+        expect(root.querySelector('#sd-free').textContent).toBe('10 min left');
+        panel.receive({ timestamp: Date.now(), health, operation: 'format_storage' });
+        expect(root.querySelector('#camera-operation').textContent).toBe('format storage…');
+    } finally { panel.dispose(); }
+});
+test('the stacked view is offered and drives its own projection mode', async () => {
+    const { projectionControls } = await import('../frontend/packed-viewer.js');
+    expect(projectionControls({ zoom: false, calibration: false })).toContain('data-view="both"');
+    const css = await Bun.file(new URL('../frontend/wizard.css', import.meta.url)).text();
+    // Status lines keep their space so appearing text cannot shove the console down.
+    expect(css).toMatch(/#camera-operation, #camera-ops-error \{[^}]*min-height/);
+});

@@ -34,6 +34,7 @@ class Streaming(
     private val requireMicrophone: () -> Unit,
     private val startupTimeoutMs: Long = 45_000,
     private val recordingConfirmed: () -> Boolean,
+    private val recordingFailure: () -> String = { "SD recording unconfirmed" },
 ) {
     data class State(val stream: String, val error: String? = null, val startedAt: Long? = null, val firstFrameCameraMs: Long? = null, val micRoute: String? = null)
     private class Attempt {
@@ -50,6 +51,7 @@ class Streaming(
     val state = mutableState.asStateFlow()
 
     private fun hasConfirmedRecording(): Boolean = try { recordingConfirmed() } catch (_: Exception) { false }
+    private fun recordingFailureReason(): String = try { recordingFailure() } catch (e: Exception) { "SD state unverified: ${e.message}" }
 
     fun start(): Boolean = synchronized(lock) {
         if (active != null || !scope.isActive) return false
@@ -114,7 +116,7 @@ class Streaming(
         var observer: Job? = null
         val masterGuard = scope.launch {
             while (isActive) {
-                if (!hasConfirmedRecording()) { fail(attempt, IllegalStateException("SD recording lost or unknown; publication stopped")); break }
+                if (!hasConfirmedRecording()) { fail(attempt, IllegalStateException("${recordingFailureReason()}; publication stopped")); break }
                 delay(250) // Memory-only guard; SDK health polling stays on the camera owner.
             }
         }
@@ -144,7 +146,7 @@ class Streaming(
                 val preview = session.openPreview(object : PreviewSink {
                     override fun onFrame(frame: PreviewFrame) {
                         if (hasConfirmedRecording()) pub.onVideoFrame(frame)
-                        else fail(attempt, IllegalStateException("SD recording lost; publication stopped"))
+                        else fail(attempt, IllegalStateException("${recordingFailureReason()}; publication stopped"))
                     }
                     override fun onEnded(error: Throwable?) { fail(attempt, error ?: IllegalStateException("camera preview ended")) }
                 }).also { attempt.preview = it }

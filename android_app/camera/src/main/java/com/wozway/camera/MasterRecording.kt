@@ -94,10 +94,19 @@ class MasterRecordingController(private val store: RecordingStore, private val e
     }
 
     /** Fast, fail-closed publication gate. Native callbacks revoke it without waiting for polling. */
-    fun recordingConfirmed(camera: CameraControls, nowMs: Long = System.currentTimeMillis()): Boolean {
-        val owned = lease ?: return false
-        val h = state.value.health ?: return false
-        return camera.captureGeneration == owned.generation && continuous(h, owned) && nowMs - h.sampledAt in 0..14_999
+    fun recordingConfirmed(camera: CameraControls, nowMs: Long = System.currentTimeMillis()): Boolean =
+        confirmationFailure(camera, nowMs) == null
+
+    /** Why SD capture cannot be confirmed right now, or null when it is. Wording reaches operators. */
+    fun confirmationFailure(camera: CameraControls, nowMs: Long = System.currentTimeMillis()): String? {
+        val owned = lease ?: return "no owned SD recording"
+        val h = state.value.health ?: return "SD state unverified: no camera health"
+        val age = nowMs - h.sampledAt
+        if (age !in 0..14_999) return "SD state unverified: camera health is ${age / 1000}s old"
+        if (camera.captureGeneration != owned.generation) return "SD capture changed on the camera"
+        if (h.capture != CaptureState.RECORDING) return "SD recording stopped on the camera"
+        if (!continuous(h, owned)) return "SD recording continuity lost"
+        return null
     }
 
     suspend fun prepareSession(camera: CameraControls, profile: RecordingProfile, streamId: String) {

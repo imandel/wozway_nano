@@ -7,7 +7,22 @@ uniform float mode; uniform float yaw; uniform float pitch; uniform float fov; u
 uniform float swapLens; uniform float mirrorLens; uniform float rotation;
 void main(){
  vec2 sampleUV=uv;
- if(mode<.5){
+ if(mode>1.5){
+  // Stacked: upper half looks forward, lower half looks back, each its own rectilinear view.
+  bool lower=uv.y<.5;
+  vec2 pane=vec2(uv.x,fract(uv.y*2.));
+  vec2 screen=(pane*2.-1.)*vec2((viewport.x/viewport.y)*.5,1.)*tan(fov*.5);
+  vec3 d=normalize(vec3(screen,1.));
+  d=vec3(d.x,d.y*cos(pitch)+d.z*sin(pitch),d.z*cos(pitch)-d.y*sin(pitch));
+  if(lower) d=vec3(-d.x,d.y,-d.z);
+  bool rear=d.z<0.; float theta=acos(clamp(abs(d.z),0.,1.)); float radius=theta/(lensFov*.5);
+  if(radius>1.){gl_FragColor=vec4(.08,.08,.08,1.);return;}
+  vec2 p=vec2(rear?-d.x:d.x,d.y); p=length(p)>.000001?normalize(p)*radius:vec2(0.);
+  p.x*=mirrorLens>.5?-1.:1.;
+  p=vec2(p.x*cos(rotation)-p.y*sin(rotation),p.x*sin(rotation)+p.y*cos(rotation));
+  bool right=rear!=(swapLens>.5);
+  sampleUV=vec2(right?.75:.25,.5)+p*vec2(.25,.5);
+ }else if(mode<.5){
   float scale=(viewport.x/viewport.y)/(sourceSize.x/sourceSize.y);
   sampleUV=vec2((uv.x-.5)*max(scale,1.)+.5,(uv.y-.5)*max(1./scale,1.)+.5);
   if(any(lessThan(sampleUV,vec2(0.)))||any(greaterThan(sampleUV,vec2(1.)))){gl_FragColor=vec4(.035,.045,.04,1.);return;}
@@ -64,7 +79,7 @@ export function createPackedViewer(video, canvas, { onFrame = () => {}, onError 
         gl.viewport(0, 0, canvas.width, canvas.height);
         gl.uniform1i(locations.source, 0); gl.uniform2f(locations.viewport, canvas.width, canvas.height);
         gl.uniform2f(locations.sourceSize, video.videoWidth || 2, video.videoHeight || 1);
-        for (const [key, value] of Object.entries({ mode: state.mode === 'raw' ? 0 : 1, yaw: radians(state.yaw), pitch: radians(state.pitch), fov: radians(state.fov), lensFov: radians(state.lensFov), swapLens: +state.swap, mirrorLens: +state.mirror, rotation: radians(state.rotation) })) gl.uniform1f(locations[key], value);
+        for (const [key, value] of Object.entries({ mode: state.mode === 'raw' ? 0 : state.mode === 'both' ? 2 : 1, yaw: radians(state.yaw), pitch: radians(state.pitch), fov: radians(state.fov), lensFov: radians(state.lensFov), swapLens: +state.swap, mirrorLens: +state.mirror, rotation: radians(state.rotation) })) gl.uniform1f(locations[key], value);
         gl.drawArrays(gl.TRIANGLES, 0, 6);
     }
     function resize() {
@@ -102,7 +117,7 @@ export function createPackedViewer(video, canvas, { onFrame = () => {}, onError 
     });
     const observer = new ResizeObserver(resize); observer.observe(canvas); resize(); schedule();
     return {
-        setMode(mode) { if (!['raw','front','rear','sphere'].includes(mode)) return; state.mode = mode; state.yaw = mode === 'rear' ? 180 : 0; state.pitch = 0; draw(); },
+        setMode(mode) { if (!['raw','front','rear','sphere','both'].includes(mode)) return; state.mode = mode; state.yaw = mode === 'rear' ? 180 : 0; state.pitch = 0; draw(); },
         zoom(delta) { state.fov = Math.max(35, Math.min(120, state.fov + delta)); draw(); },
         calibrate(value) {
             if (Number.isFinite(value.lensFov)) state.lensFov = Math.max(180, Math.min(240, value.lensFov));
@@ -126,9 +141,9 @@ export function bindProjectionControls(root, viewer) {
     return () => events.abort();
 }
 export function calibrationInputs() {
-    return `<p>Approximate projection · front = left lens · unstitched</p><label>Lens FOV <input data-calibration="lensFov" type="number" min="180" max="240" value="200" step="1">°</label><label><input data-calibration="swap" type="checkbox">Swap lenses</label><label><input data-calibration="mirror" type="checkbox">Mirror both lenses</label><label>Lens rotation <input data-calibration="rotation" type="number" min="-180" max="180" value="0" step="1">°</label>`;
+    return `<p>Approximate projection · front = left lens · unstitched · edges are rough near the seam</p><label>Lens FOV <input data-calibration="lensFov" type="number" min="180" max="240" value="200" step="1">°</label><label><input data-calibration="swap" type="checkbox">Swap lenses</label><label><input data-calibration="mirror" type="checkbox">Mirror both lenses</label><label>Lens rotation <input data-calibration="rotation" type="number" min="-180" max="180" value="0" step="1">°</label>`;
 }
 export function projectionControls({ zoom = true, calibration = true } = {}) {
-    return `<div class="projection-modes" role="group" aria-label="Video projection"><button data-view="raw" aria-pressed="true">Raw</button><button data-view="front" aria-pressed="false">Front</button><button data-view="rear" aria-pressed="false">Rear</button><button data-view="sphere" aria-pressed="false">Sphere</button>${zoom ? '<button data-zoom="-10" aria-label="Zoom in">+</button><button data-zoom="10" aria-label="Zoom out">−</button>' : ''}</div>
+    return `<div class="projection-modes" role="group" aria-label="Video projection"><button data-view="raw" aria-pressed="true">Raw</button><button data-view="front" aria-pressed="false">Front</button><button data-view="rear" aria-pressed="false">Rear</button><button data-view="both" aria-pressed="false" title="Front and rear unwrapped, stacked">Both</button><button data-view="sphere" aria-pressed="false">Sphere</button>${zoom ? '<button data-zoom="-10" aria-label="Zoom in">+</button><button data-zoom="10" aria-label="Zoom out">−</button>' : ''}</div>
     ${calibration ? '<details class="calibration"><summary>Adjust view</summary>' + calibrationInputs() + '</details>' : ''}`;
 }

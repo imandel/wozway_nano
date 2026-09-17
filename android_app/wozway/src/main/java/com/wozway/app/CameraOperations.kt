@@ -70,6 +70,11 @@ class CameraOperations(private val context: Context, private val scope: Coroutin
         val camera = owner.connectedSession()?.controls ?: return false
         return book?.recordingConfirmed(camera) == true
     }
+    /** Operator-facing reason the SD guard refused, distinguishing unverified from stopped. */
+    fun recordingFailure(): String {
+        val camera = owner.connectedSession()?.controls ?: return "SD state unverified: camera not connected"
+        return book?.confirmationFailure(camera) ?: "SD recording unconfirmed"
+    }
     suspend fun prepareSession() {
         val b = checkNotNull(book) { "Recording journal not ready" }
         val profile = Prefs.recordingProfile(context)

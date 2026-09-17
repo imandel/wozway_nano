@@ -232,4 +232,22 @@ class MasterRecordingTest {
         assertEquals(0, camera.stops)
         assertEquals(CaptureState.RECORDING, camera.h.capture)
     }
+
+    /** An outage makes health stale; that is not the same as a recording that stopped. */
+    @Test fun confirmationFailureDistinguishesStaleHealthFromAStoppedRecording() = runTest {
+        val store = MemoryRecords(); val camera = FakeControls()
+        val b = MasterRecordingController(store, "test-camera")
+        assertEquals("no owned SD recording", b.confirmationFailure(camera))
+        b.start(camera, "live/rig", null)
+        assertNull(b.confirmationFailure(camera, camera.h.sampledAt))
+        assertTrue(b.recordingConfirmed(camera, camera.h.sampledAt))
+        val stale = b.confirmationFailure(camera, camera.h.sampledAt + 20_000)
+        assertEquals("SD state unverified: camera health is 20s old", stale)
+        assertFalse(b.recordingConfirmed(camera, camera.h.sampledAt + 20_000))
+        // A camera that really stopped says so, and never borrows the stale wording.
+        camera.h = camera.h.copy(capture = CaptureState.IDLE, sampledAt = 1000)
+        b.refresh(camera)
+        val stopped = b.confirmationFailure(camera, 1000)
+        assertTrue("got: $stopped", stopped == "SD recording stopped on the camera" || stopped == "no owned SD recording")
+    }
 }

@@ -170,3 +170,39 @@ records what passed, what failed and what is still unmeasured.
 **Power finding**: with the camera drawing power over OTG, the phone discharged during sessions and
 lost its charger mid-testing. A deployed rig needs external power to the phone, not phone-to-camera
 power alone. Battery, not software, ended this session.
+
+## Console refinements (2026-09-17)
+
+Operator-facing vocabulary and layout, from rig feedback: "owned" is gone from the card readout
+(ownership is an internal invariant, not something an operator acts on), card headroom now reads as
+recording time rather than free bytes, routine `refresh_camera` polling no longer claims the status
+line, and the status rows reserve their space so appearing text cannot shove the console down. A new
+**Both** projection stacks the unwrapped front and rear hemispheres.
+
+**Open: unwrapping quality.** Edges near the limb and seam are rough in all projected modes. The
+shader uses a plain equidistant model with no per-lens centre, radius or distortion calibration.
+Tuning is deliberately deferred; the projected views remain operator awareness, not measurement.
+
+## Interruption, power-cycle and fault gates (2026-09-17)
+
+**Cancellation and refusal (passed).** Ending 400 ms and 3 s into a start both finalized the master
+with the camera idle; before the fix the 3 s case left the camera recording with no owner. A second
+start during an active session created no second master, and End while idle refused without stopping
+anything. Two pre-existing `uncertain` records from the earlier crash and orphan were left untouched.
+
+**Remote power cycle (passed, with a limit).** Guarded shutdown dropped USB in 4 s; Bluetooth wake
+reconnected the camera verified-idle in 11–17 s, including after a 70-second dark interval. Earlier
+wake failures were a flat camera battery, not a broken wake path: the SDK reports that as
+`lateinit property mInstaCameraStrategy has not been initialized`. A camera shut down while low
+cannot be woken remotely. Physical cable replug remains untested.
+
+**Fault injection (passed).** With a session live, killing the backend left SD recording, ownership
+and session state intact, and control reconnected to the same master. Killing the SFU dropped
+publication while SD continued; bounded republication restored live video **7 seconds** after the SFU
+returned, on the same master. Explicit End finalized normally in both cases.
+
+**Message accuracy.** The SD guard reported "SD recording lost; publication stopped" during an SFU
+outage, when the master was fine and only the health sample was stale. Failures now distinguish
+"SD state unverified: camera health is Ns old" from "SD recording stopped on the camera". The new
+wording is unit tested; the hardware rerun surfaced the microphone path instead, so the corrected SD
+text has not yet been observed on a device.
