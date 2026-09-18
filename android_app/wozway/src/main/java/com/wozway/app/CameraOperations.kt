@@ -18,6 +18,7 @@ class CameraOperations(private val context: Context, private val scope: Coroutin
     @Volatile private var inventory: JSONObject? = null
     @Volatile private var recordOffset = 0
     @Volatile private var clock: JSONObject? = null
+    @Volatile private var calibration: JSONObject? = null
     @Volatile private var error: String? = "Recording journal loading"
     private val sentRecords = mutableMapOf<String, String>()
     private val mutable = MutableStateFlow("{}")
@@ -121,6 +122,20 @@ class CameraOperations(private val context: Context, private val scope: Coroutin
             val camera = session.controls
             when (command) {
                 Command.RefreshCamera -> b.refresh(camera)
+                Command.ReadCameraCalibration -> {
+                    val c = camera.calibration()
+                    // Opaque to us: recorded verbatim so the browser's projection can stop guessing.
+                    calibration = JSONObject()
+                        .put("mediaOffset", c.mediaOffset ?: JSONObject.NULL)
+                        .put("mediaOffsetV2", c.mediaOffsetV2 ?: JSONObject.NULL)
+                        .put("mediaOffsetV3", c.mediaOffsetV3 ?: JSONObject.NULL)
+                        .put("mediaOffsetV6", c.mediaOffsetV6 ?: JSONObject.NULL)
+                        .put("originOffset", c.originOffset ?: JSONObject.NULL)
+                        .put("originOffsetV2", c.originOffsetV2 ?: JSONObject.NULL)
+                        .put("originOffsetV3", c.originOffsetV3 ?: JSONObject.NULL)
+                        .put("rollingShutterMs", c.rollingShutterMs ?: JSONObject.NULL)
+                    publish()
+                }
                 Command.ReadCameraClock -> {
                     b.refresh(camera)
                     val a = camera.clock()
@@ -194,6 +209,7 @@ class CameraOperations(private val context: Context, private val scope: Coroutin
             .put("operation", owner.state.value.operation ?: JSONObject.NULL).put("recordings", summaries)
             .put("recordOffset", recordOffset).put("recordTotal", b?.recordings?.size ?: 0)
             .put("configuredProfile", Prefs.recordingProfile(context).id)
+            .put("calibration", calibration ?: JSONObject.NULL)
             .put("selectedProfile", Prefs.recordingProfile(context).id).put("pendingSync", pending().size)
             .put("inventory", inventory ?: JSONObject.NULL).put("clock", clock ?: JSONObject.NULL)
             .put("error", (owner.state.value.error ?: error ?: b?.error)?.take(1500) ?: JSONObject.NULL)

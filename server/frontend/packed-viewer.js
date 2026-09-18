@@ -1,18 +1,34 @@
 import { DEFAULT_CALIBRATION, radians } from './projection-math.js';
 
+const HEADING_KEY = 'wozway-mount-heading';
+export function loadHeading(storage = globalThis.localStorage) {
+    try {
+        const raw = JSON.parse(storage?.getItem(HEADING_KEY) ?? 'null');
+        const yaw = Number(raw?.yaw), pitch = Number(raw?.pitch), roll = Number(raw?.roll ?? 0);
+        // A stored heading is only usable if it is a real angle; anything else means no heading.
+        if (!Number.isFinite(yaw) || !Number.isFinite(pitch) || !Number.isFinite(roll) || Math.abs(pitch) > 89) return { yaw: 0, pitch: 0, roll: 0 };
+        return { yaw: ((yaw % 360) + 360) % 360, pitch, roll: ((roll % 360) + 360) % 360 };
+    } catch { return { yaw: 0, pitch: 0, roll: 0 }; }
+}
+export function saveHeading(heading, storage = globalThis.localStorage) {
+    try { storage?.setItem(HEADING_KEY, JSON.stringify({ yaw: heading.yaw, pitch: heading.pitch, roll: heading.roll ?? 0 })); } catch { /* memory only */ }
+}
+
 export const VERTEX_SHADER = `attribute vec2 position; varying vec2 uv; void main(){uv=position*.5+.5;gl_Position=vec4(position,0.,1.);}`;
 export const FRAGMENT_SHADER = `precision highp float;
 varying vec2 uv; uniform sampler2D source; uniform vec2 viewport; uniform vec2 sourceSize;
-uniform float mode; uniform float yaw; uniform float pitch; uniform float fov; uniform float lensFov;
+uniform float mode; uniform float yaw; uniform float pitch; uniform float roll; uniform float fov; uniform float lensFov;
 uniform float swapLens; uniform float mirrorLens; uniform float rotation;
+uniform vec3 lensLeft; uniform vec3 lensRight;   // centre and radius as fractions of the packed frame
 void main(){
  vec2 sampleUV=uv;
  if(mode>1.5){
   // Stacked: upper half looks forward, lower half looks back, each its own rectilinear view.
   bool lower=uv.y<.5;
   vec2 pane=vec2(uv.x,fract(uv.y*2.));
-  vec2 screen=(pane*2.-1.)*vec2((viewport.x/viewport.y)*.5,1.)*tan(fov*.5);
+  vec2 screen=(pane*2.-1.)*vec2(viewport.x/(viewport.y*.5),1.)*tan(fov*.5);
   vec3 d=normalize(vec3(screen,1.));
+  d=vec3(d.x*cos(roll)-d.y*sin(roll),d.x*sin(roll)+d.y*cos(roll),d.z);
   d=vec3(d.x,d.y*cos(pitch)+d.z*sin(pitch),d.z*cos(pitch)-d.y*sin(pitch));
   if(lower) d=vec3(-d.x,d.y,-d.z);
   bool rear=d.z<0.; float theta=acos(clamp(abs(d.z),0.,1.)); float radius=theta/(lensFov*.5);
@@ -21,7 +37,8 @@ void main(){
   p.x*=mirrorLens>.5?-1.:1.;
   p=vec2(p.x*cos(rotation)-p.y*sin(rotation),p.x*sin(rotation)+p.y*cos(rotation));
   bool right=rear!=(swapLens>.5);
-  sampleUV=vec2(right?.75:.25,.5)+p*vec2(.25,.5);
+  vec3 lens=right?lensRight:lensLeft;
+  sampleUV=vec2(lens.x,lens.y)+p*lens.z*vec2(1.,sourceSize.x/sourceSize.y);
  }else if(mode<.5){
   float scale=(viewport.x/viewport.y)/(sourceSize.x/sourceSize.y);
   sampleUV=vec2((uv.x-.5)*max(scale,1.)+.5,(uv.y-.5)*max(1./scale,1.)+.5);
@@ -29,6 +46,7 @@ void main(){
  }else{
   vec2 screen=(uv*2.-1.)*vec2(viewport.x/viewport.y,1.)*tan(fov*.5);
   vec3 d=normalize(vec3(screen,1.));
+  d=vec3(d.x*cos(roll)-d.y*sin(roll),d.x*sin(roll)+d.y*cos(roll),d.z);
   d=vec3(d.x,d.y*cos(pitch)+d.z*sin(pitch),d.z*cos(pitch)-d.y*sin(pitch));
   d=vec3(d.x*cos(yaw)+d.z*sin(yaw),d.y,d.z*cos(yaw)-d.x*sin(yaw));
   bool rear=d.z<0.; float theta=acos(clamp(abs(d.z),0.,1.)); float radius=theta/(lensFov*.5);
@@ -37,9 +55,14 @@ void main(){
   p.x*=mirrorLens>.5?-1.:1.;
   p=vec2(p.x*cos(rotation)-p.y*sin(rotation),p.x*sin(rotation)+p.y*cos(rotation));
   bool right=rear!=(swapLens>.5);
-  sampleUV=vec2(right?.75:.25,.5)+p*vec2(.25,.5);
+  vec3 lens=right?lensRight:lensLeft;
+  sampleUV=vec2(lens.x,lens.y)+p*lens.z*vec2(1.,sourceSize.x/sourceSize.y);
  }
- gl_FragColor=texture2D(source,sampleUV);
+ vec2 texel=1./sourceSize;
+ gl_FragColor=.25*(texture2D(source,sampleUV+texel*vec2(.19,.43))
+                  +texture2D(source,sampleUV+texel*vec2(-.43,.19))
+                  +texture2D(source,sampleUV+texel*vec2(-.19,-.43))
+                  +texture2D(source,sampleUV+texel*vec2(.43,-.19)));
 }`;
 
 // One decoded source; no second video element, canvas copy, CPU projection or animation timer.
@@ -64,8 +87,9 @@ export function createPackedViewer(video, canvas, { onFrame = () => {}, onError 
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
     gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, true);
-    const locations = Object.fromEntries(['source','viewport','sourceSize','mode','yaw','pitch','fov','lensFov','swapLens','mirrorLens','rotation'].map(k => [k, gl.getUniformLocation(program, k)]));
-    const state = { mode: 'raw', yaw: 0, pitch: 0, fov: 90, ...DEFAULT_CALIBRATION };
+    const locations = Object.fromEntries(['source','viewport','sourceSize','mode','yaw','pitch','roll','fov','lensFov','swapLens','mirrorLens','rotation','lensLeft','lensRight'].map(k => [k, gl.getUniformLocation(program, k)]));
+    const heading = loadHeading();
+    const state = { mode: 'raw', yaw: 0, pitch: 0, roll: 0, fov: 90, ...DEFAULT_CALIBRATION };
     let disposed = false, callback = null, uploaded = false, dirty = true, drag = null, failed = false;
     const events = new AbortController();
     const listen = (target, name, fn, options = {}) => target.addEventListener(name, fn, { ...options, signal: events.signal });
@@ -79,7 +103,12 @@ export function createPackedViewer(video, canvas, { onFrame = () => {}, onError 
         gl.viewport(0, 0, canvas.width, canvas.height);
         gl.uniform1i(locations.source, 0); gl.uniform2f(locations.viewport, canvas.width, canvas.height);
         gl.uniform2f(locations.sourceSize, video.videoWidth || 2, video.videoHeight || 1);
-        for (const [key, value] of Object.entries({ mode: state.mode === 'raw' ? 0 : state.mode === 'both' ? 2 : 1, yaw: radians(state.yaw), pitch: radians(state.pitch), fov: radians(state.fov), lensFov: radians(state.lensFov), swapLens: +state.swap, mirrorLens: +state.mirror, rotation: radians(state.rotation) })) gl.uniform1f(locations[key], value);
+        // Default: circle centred in its half, radius a quarter of the packed width, as before.
+        const left = state.lensLeft ?? { cx: 0.25, cy: 0.5, radius: 0.25 };
+        const right = state.lensRight ?? { cx: 0.75, cy: 0.5, radius: 0.25 };
+        gl.uniform3f(locations.lensLeft, left.cx, left.cy, left.radius);
+        gl.uniform3f(locations.lensRight, right.cx, right.cy, right.radius);
+        for (const [key, value] of Object.entries({ mode: state.mode === 'raw' ? 0 : state.mode === 'both' ? 2 : 1, yaw: radians(state.yaw + heading.yaw), pitch: radians(state.pitch + heading.pitch), roll: radians(state.roll + heading.roll), fov: radians(state.fov), lensFov: radians(state.lensFov), swapLens: +state.swap, mirrorLens: +state.mirror, rotation: radians(state.rotation) })) gl.uniform1f(locations[key], value);
         gl.drawArrays(gl.TRIANGLES, 0, 6);
     }
     function resize() {
@@ -108,8 +137,9 @@ export function createPackedViewer(video, canvas, { onFrame = () => {}, onError 
     for (const name of ['pointerup','pointercancel','lostpointercapture']) listen(canvas, name, () => { drag = null; });
     listen(canvas, 'wheel', e => { if (state.mode === 'raw') return; e.preventDefault(); state.fov = Math.max(35, Math.min(120, state.fov + e.deltaY*.04)); draw(); }, { passive: false });
     listen(canvas, 'keydown', e => {
-        const keys = ['ArrowLeft','ArrowRight','ArrowUp','ArrowDown','+','=','-','Home']; if (!keys.includes(e.key)) return; e.preventDefault();
-        if (e.key === 'Home') { state.yaw = state.mode === 'rear' ? 180 : 0; state.pitch = 0; state.fov = 90; }
+        const keys = ['ArrowLeft','ArrowRight','ArrowUp','ArrowDown','+','=','-','Home','[',']']; if (!keys.includes(e.key)) return; e.preventDefault();
+        if (e.key === '[' || e.key === ']') { state.roll = (((state.roll + (e.key === ']' ? 5 : -5)) % 360) + 360) % 360; draw(); return; }
+        if (e.key === 'Home') { state.yaw = state.mode === 'rear' ? 180 : 0; state.pitch = 0; state.roll = 0; state.fov = 90; }
         else if (e.key === '+' || e.key === '=') state.fov = Math.max(35, state.fov-5);
         else if (e.key === '-') state.fov = Math.min(120, state.fov+5);
         else pan(e.key === 'ArrowRight' ? 5 : e.key === 'ArrowLeft' ? -5 : 0, e.key === 'ArrowUp' ? 5 : e.key === 'ArrowDown' ? -5 : 0);
@@ -118,7 +148,29 @@ export function createPackedViewer(video, canvas, { onFrame = () => {}, onError 
     const observer = new ResizeObserver(resize); observer.observe(canvas); resize(); schedule();
     return {
         setMode(mode) { if (!['raw','front','rear','sphere','both'].includes(mode)) return; state.mode = mode; state.yaw = mode === 'rear' ? 180 : 0; state.pitch = 0; draw(); },
+        /** Adopt the direction currently being looked at as forward; rear follows automatically. */
+        setForward() {
+            heading.yaw = (heading.yaw + state.yaw) % 360;
+            heading.pitch = Math.max(-89, Math.min(89, heading.pitch + state.pitch));
+            heading.roll = (((heading.roll + state.roll) % 360) + 360) % 360;
+            state.yaw = state.mode === 'rear' ? 180 : 0; state.pitch = 0; state.roll = 0;
+            saveHeading(heading); draw();
+            return { ...heading };
+        },
+        clearForward() { heading.yaw = 0; heading.pitch = 0; heading.roll = 0; saveHeading(heading); state.yaw = state.mode === 'rear' ? 180 : 0; state.pitch = 0; state.roll = 0; draw(); },
+        /** Level or invert the view before adopting it as forward; 180 is an upside-down mount. */
+        rollBy(degrees) { if (!Number.isFinite(degrees) || state.mode === 'raw') return; state.roll = (((state.roll + degrees) % 360) + 360) % 360; draw(); },
+        heading: () => ({ ...heading }),
         zoom(delta) { state.fov = Math.max(35, Math.min(120, state.fov + delta)); draw(); },
+        /** Adopt the camera's own circle geometry, in packed-preview pixels. */
+        setLensGeometry(geometry) {
+            if (!Array.isArray(geometry) || geometry.length !== 2) { state.lensLeft = state.lensRight = null; draw(); return false; }
+            const usable = geometry.every(l => Number.isFinite(l?.cx) && Number.isFinite(l?.cy) && l?.radius > 0);
+            if (!usable) return false;
+            [state.lensLeft, state.lensRight] = geometry;
+            draw();
+            return true;
+        },
         calibrate(value) {
             if (Number.isFinite(value.lensFov)) state.lensFov = Math.max(180, Math.min(240, value.lensFov));
             if (Number.isFinite(value.rotation)) state.rotation = Math.max(-180, Math.min(180, value.rotation));
@@ -137,6 +189,17 @@ export function bindProjectionControls(root, viewer) {
         root.querySelectorAll('[data-view]').forEach(b => b.setAttribute('aria-pressed', String(b === button)));
     }, { signal: events.signal }));
     root.querySelectorAll('[data-zoom]').forEach(button => button.addEventListener('click', () => viewer.zoom(Number(button.dataset.zoom)), { signal: events.signal }));
+    root.querySelectorAll('[data-roll]').forEach(button =>
+        button.addEventListener('click', () => viewer.rollBy(Number(button.dataset.roll)), { signal: events.signal }));
+    const forward = root.querySelector('[data-forward]');
+    if (forward) forward.addEventListener('click', () => {
+        // Shift-click clears it, so a wrong heading is never a trap.
+        const h = forward.dataset.armed === 'clear' ? (viewer.clearForward(), viewer.heading()) : viewer.setForward();
+        forward.title = h.yaw || h.pitch || h.roll
+            ? `Mount ${Math.round(h.yaw)}° yaw, ${Math.round(h.pitch)}° pitch, ${Math.round(h.roll)}° roll · shift-click to clear`
+            : 'Forward is the camera default';
+    }, { signal: events.signal });
+    if (forward) forward.addEventListener('pointerdown', e => { forward.dataset.armed = e.shiftKey ? 'clear' : ''; }, { signal: events.signal });
     root.querySelectorAll('[data-calibration]').forEach(input => input.addEventListener('input', () => viewer.calibrate({ [input.dataset.calibration]: input.type === 'checkbox' ? input.checked : Number(input.value) }), { signal: events.signal }));
     return () => events.abort();
 }
@@ -144,6 +207,6 @@ function calibrationInputs() {
     return `<p>Approximate projection · front = left lens · unstitched · edges are rough near the seam</p><label>Lens FOV <input data-calibration="lensFov" type="number" min="180" max="240" value="200" step="1">°</label><label><input data-calibration="swap" type="checkbox">Swap lenses</label><label><input data-calibration="mirror" type="checkbox">Mirror both lenses</label><label>Lens rotation <input data-calibration="rotation" type="number" min="-180" max="180" value="0" step="1">°</label>`;
 }
 export function projectionControls({ zoom = true, calibration = true } = {}) {
-    return `<div class="projection-modes" role="group" aria-label="Video projection"><button data-view="raw" aria-pressed="true">Raw</button><button data-view="front" aria-pressed="false">Front</button><button data-view="rear" aria-pressed="false">Rear</button><button data-view="both" aria-pressed="false" title="Front and rear unwrapped, stacked">Both</button><button data-view="sphere" aria-pressed="false">Sphere</button>${zoom ? '<button data-zoom="-10" aria-label="Zoom in">+</button><button data-zoom="10" aria-label="Zoom out">−</button>' : ''}</div>
+    return `<div class="projection-modes" role="group" aria-label="Video projection"><button data-view="raw" aria-pressed="true">Raw</button><button data-view="front" aria-pressed="false">Front</button><button data-view="rear" aria-pressed="false">Rear</button><button data-view="both" aria-pressed="false" title="Front and rear unwrapped, stacked">Both</button><button data-view="sphere" aria-pressed="false">Sphere</button><button data-roll="-15" aria-label="Roll view left">⟲</button><button data-roll="15" aria-label="Roll view right">⟳</button><button data-roll="180" title="Camera mounted upside down">Flip</button><button data-forward title="Aim the view the way the vehicle points, level it, then set this as forward">Set forward</button>${zoom ? '<button data-zoom="-10" aria-label="Zoom in">+</button><button data-zoom="10" aria-label="Zoom out">−</button>' : ''}</div>
     ${calibration ? '<details class="calibration"><summary>Adjust view</summary>' + calibrationInputs() + '</details>' : ''}`;
 }

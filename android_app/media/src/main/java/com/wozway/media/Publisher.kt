@@ -9,17 +9,23 @@ data class PublishCredentials(val url: String, val token: String)
 /** Our own configuration type; mapped into the transport SDK at the edge. */
 data class PublishConfig(
     /** Encoder output cap; both fisheyes stay in one packed frame. */
-    val maxWidth: Int = 1280,
-    val maxHeight: Int = 640,
+    val maxWidth: Int = 1920,
+    val maxHeight: Int = 960,
     val maxFps: Int = 30,
-    val maxBitrateBps: Int = 2_500_000,
-    /** Fisheye detail matters more than frame rate: hold resolution, drop fps under pressure. */
-    val preferResolution: Boolean = true,
+    val maxBitrateBps: Int = 12_000_000,
+    /**
+     * Cellular uplinks are the deployment case and they fluctuate. Holding resolution converts a
+     * bandwidth dip into a frame-rate collapse, which reads as a frozen picture; letting resolution
+     * fall keeps the wizard's sense of motion. Set true only for a stationary, well-connected rig.
+     */
+    val preferResolution: Boolean = false,
 ) {
     init {
         require(maxWidth >= 2 && maxHeight >= 2 && maxWidth % 2 == 0 && maxHeight % 2 == 0)
         val macroblocks = ((maxWidth.toLong() + 15) / 16) * ((maxHeight.toLong() + 15) / 16)
-        require(maxFps in 1..30 && macroblocks <= 3600 && macroblocks * maxFps <= 108_000) { "Exceeds H.264 level 3.1" }
+        // Level 4.2 rather than 3.1: the old ceiling was a conservative default, not a device limit,
+        // and it capped the packed dual-fisheye at 1280x640 no matter what the camera could send.
+        require(maxFps in 1..30 && macroblocks <= 8704 && macroblocks * maxFps <= 522_240) { "Exceeds H.264 level 4.2" }
         require(maxBitrateBps in 1..14_000_000)
     }
 }

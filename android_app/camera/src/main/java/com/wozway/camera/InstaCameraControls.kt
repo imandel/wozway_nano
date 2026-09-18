@@ -47,7 +47,11 @@ internal class InstaCameraControls(private val device: CameraDevice, private val
         }
         override fun onCaptureTimeChanged(functionMode: FunctionMode, captureTime: Long) {}
         override fun onCaptureCountChanged(functionMode: FunctionMode, captureCount: Int) {}
-        override fun onCaptureSubStatusChanged(functionMode: FunctionMode, subStatus: CameraCaptureStatus.SubStatus) { generation.incrementAndGet() }
+        /**
+         * Sub-status moves within one capture (buffering, file auto-split on long records). It is
+         * not a new capture, and counting it as one revoked ownership of a healthy recording.
+         */
+        override fun onCaptureSubStatusChanged(functionMode: FunctionMode, subStatus: CameraCaptureStatus.SubStatus) {}
     }
     init { device.capture.registerCaptureStatusListener(captureListener); device.system.registerTemperatureListener(temperatureListener) }
     fun close() {
@@ -87,6 +91,19 @@ internal class InstaCameraControls(private val device: CameraDevice, private val
             if (normal) RecordingProfile.entries.firstOrNull { it.width == resolution?.width && it.height == resolution.height && it.fps == resolution.fps } else null,
             remaining, temperatureAt)
     }
+    override suspend fun calibration(): CameraCalibration = withTimeout(15_000) {
+        check(!released())
+        CameraCalibration(
+            mediaOffset = device.system.fetchMediaOffset().getOrNull(),
+            mediaOffsetV2 = device.system.fetchMediaOffsetV2().getOrNull(),
+            mediaOffsetV3 = device.system.fetchMediaOffsetV3().getOrNull(),
+            mediaOffsetV6 = device.system.fetchMediaOffsetV6().getOrNull(),
+            originOffset = device.system.fetchOriginOffset().getOrNull(),
+            originOffsetV2 = device.system.fetchOriginOffsetV2().getOrNull(),
+            originOffsetV3 = device.system.fetchOriginOffsetV3().getOrNull(),
+            rollingShutterMs = device.system.fetchRollingShutterTime().getOrNull())
+    }
+
     override suspend fun clock(): ClockAnchor {
         check(!released())
         val before = System.currentTimeMillis()

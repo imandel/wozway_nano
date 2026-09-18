@@ -2,6 +2,7 @@ package com.wozway.app
 
 import com.wozway.camera.CameraSession
 import com.wozway.camera.PreviewFrame
+import com.wozway.camera.PreviewCalibration
 import com.wozway.camera.PreviewSink
 import com.wozway.camera.PreviewStream
 import com.wozway.media.PublishConfig
@@ -36,7 +37,9 @@ class Streaming(
     /** Null when SD capture is confirmed right now, otherwise the operator-facing reason. */
     private val recordingFailure: () -> String?,
 ) {
-    data class State(val stream: String, val error: String? = null, val startedAt: Long? = null, val firstFrameCameraMs: Long? = null, val micRoute: String? = null)
+    data class State(val stream: String, val error: String? = null, val startedAt: Long? = null, val firstFrameCameraMs: Long? = null, val micRoute: String? = null,
+        /** The camera's own lens calibration and sensor-to-preview crop, as reported for this stream. */
+        val calibration: PreviewCalibration? = null)
     private class Attempt {
         lateinit var job: Job
         var publisher: Publisher? = null
@@ -149,6 +152,9 @@ class Streaming(
                         val refusal = recordingFailureReason()
                         if (refusal == null) pub.onVideoFrame(frame)
                         else fail(attempt, IllegalStateException("$refusal; publication stopped"))
+                    }
+                    override fun onCalibration(calibration: PreviewCalibration) {
+                        mutableState.value = mutableState.value.copy(calibration = calibration)
                     }
                     override fun onEnded(error: Throwable?) { fail(attempt, error ?: IllegalStateException("camera preview ended")) }
                 }).also { attempt.preview = it }

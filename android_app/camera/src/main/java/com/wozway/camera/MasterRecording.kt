@@ -48,8 +48,18 @@ class MasterRecordingController(private val store: RecordingStore, private val e
         check(expectedSerial != null && h.serial == expectedSerial) { "Configure/verify the camera serial before SD operations" }
     }
     private fun idle(h: CameraHealth) { identity(h); check(h.capture == CaptureState.IDLE) { "Camera must be explicitly idle" } }
-    private fun continuous(h: CameraHealth, l: Lease) = h.connectionId == l.connection && h.captureGeneration == l.generation &&
-        h.capture == CaptureState.RECORDING && h.captureTime >= l.time && h.profile == l.profile
+    /**
+     * Positive evidence that the capture we own was replaced or stopped. An unreadable profile is
+     * unknown, not a contradiction: revoking on it marked healthy masters uncertain mid-session.
+     */
+    private fun changed(h: CameraHealth, l: Lease): String? = when {
+        h.connectionId != l.connection -> "connection changed"
+        h.captureGeneration != l.generation -> "capture restarted on the camera"
+        h.capture != CaptureState.RECORDING -> "camera reports ${h.capture.name.lowercase()}"
+        h.profile != null && h.profile != l.profile -> "recording quality changed"
+        else -> null
+    }
+    private fun continuous(h: CameraHealth, l: Lease) = changed(h, l) == null
 
     /** Called on connection loss; never stop SD capture or adopt a recording after reconnect. */
     fun disconnected() { lease = null; intent = null; mutable.value = mutable.value.copy(health = null, ownedId = null) }
@@ -62,8 +72,9 @@ class MasterRecordingController(private val store: RecordingStore, private val e
             }
             val h = camera.health(); identity(h)
             lease?.let {
-                if (!continuous(h, it)) { lease = null; save(records.getValue(it.id).copy(phase = "uncertain", error = "Capture continuity lost; stop authority revoked")) }
-                else lease = it.copy(time = h.captureTime)
+                val change = changed(h, it)
+                if (change != null) { lease = null; save(records.getValue(it.id).copy(phase = "uncertain", error = "Capture continuity lost ($change); stop authority revoked")) }
+                else lease = it.copy(time = h.captureTime)   // informational: it restarts per segment
             }
             publish(h)
         } catch (e: Exception) {
@@ -103,9 +114,9 @@ class MasterRecordingController(private val store: RecordingStore, private val e
         val h = state.value.health ?: return "SD state unverified: no camera health"
         val age = nowMs - h.sampledAt
         if (age !in 0..14_999) return "SD state unverified: camera health is ${age / 1000}s old"
+        // The live callback counter can move ahead of the last polled health sample.
         if (camera.captureGeneration != owned.generation) return "SD capture changed on the camera"
-        if (h.capture != CaptureState.RECORDING) return "SD recording stopped on the camera"
-        if (!continuous(h, owned)) return "SD recording continuity lost"
+        changed(h, owned)?.let { return if (h.capture != CaptureState.RECORDING) "SD recording stopped on the camera" else "SD recording continuity lost: $it" }
         return null
     }
 

@@ -7,13 +7,22 @@ export function cameraFlags(status, device, receivedAt, now = Date.now()) {
         stop: fresh && status.health.capture === 'RECORDING' && !!status.ownedId && !busy,
         mediaIdle: ['idle', 'error'].includes(device.stream) };
 }
+/** Below this the operator is told, because the camera will stop by itself when the card fills. */
+export const CARD_WARNING_SECONDS = 10 * 60;
+
 export function sessionHint(device, flags, status) {
     if (!device.connected) return 'Phone offline';
     if (!device.stateKnown) return 'State pending';
     if (device.session === 'unknown') return 'Legacy app · SD session unavailable';
     if (device.session === 'ending') return 'SD finalization';
     if (device.session === 'starting') return 'Starting SD → live';
-    if (status?.ownedId) return flags.fresh ? 'Recording this session' : 'SD unverified';
+    if (status?.ownedId) {
+        if (!flags.fresh) return 'SD unverified';
+        const left = status.health?.remainingSeconds;
+        if (Number.isFinite(left) && left < CARD_WARNING_SECONDS)
+            return `Recording · card full in ${Math.max(1, Math.round(left / 60))} min`;
+        return 'Recording this session';
+    }
     if (flags.fresh && status.health.capture === 'RECORDING') return 'External recording · read-only';
     if (['disconnected', 'shutdown'].includes(device.camera)) return `Camera ${device.camera}`;
     if (device.camera !== 'connected') return `Camera ${device.camera}`;
@@ -51,6 +60,7 @@ export function createCameraPanel(root, device, controlHint = () => null, send =
         const hint = el('session-hint');
         if (hint) hint.textContent = controlHint() || sessionHint(d, f, status);
         el('sd-state').dataset.recording = String(h?.capture === 'RECORDING');
+        el('sd-state').dataset.warning = String(!!status?.ownedId && Number.isFinite(h?.remainingSeconds) && h.remainingSeconds < CARD_WARNING_SECONDS);
         if (el('sd-free')) el('sd-free').textContent = cardRemaining(h);
         if (el('sd-profile')) el('sd-profile').textContent = h?.profile?.toUpperCase() || '—';
         const quality = el('recording-profile');
@@ -61,6 +71,10 @@ export function createCameraPanel(root, device, controlHint = () => null, send =
             quality.disabled = !idle;
             quality.title = idle ? 'Applies to the next session' : 'Change quality only while the camera is idle';
         }
+        const calibration = status?.calibration ?? device()?.calibration;
+        if (el('lens-report')) el('lens-report').textContent = calibration
+            ? Object.entries(calibration).map(([k, v]) => `${k}: ${v ?? '—'}`).join('\n')
+            : 'No lens calibration read yet.';
         el('camera-health').textContent = h ? `SD ${h.freeBytes == null ? 'unknown' : `${(h.freeBytes / 1024 ** 3).toFixed(2)} GiB free`}\nBattery ${h.batteryPercent == null ? 'unknown' : `${h.batteryPercent}%`}${h.charging ? ' + charging' : ''}\nQuality ${h.profile ?? 'unknown'}${status?.configuredProfile && status.configuredProfile !== h.profile ? ` · next session ${status.configuredProfile}` : ''}\nTemperature ${h.temperature ?? 'not reported'}${h.temperatureAgeMs == null ? '' : ` · ${Math.round(h.temperatureAgeMs / 1000)}s ago`}` : 'Camera health unknown.';
         const noteworthy = ['sync_recordings', 'delete_archived_recordings', 'format_storage', 'start_session', 'end_session', 'shutdown_camera'];
         announce('camera-operation', d.connected && d.session === 'unknown' ? 'Update Android before starting an SD-backed session.'

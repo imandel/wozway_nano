@@ -7,7 +7,7 @@ export const validStreamId = (v: any): v is string => text(v, 200) && v.split('/
 const battery = (v: any) => v == null || (finite(v) && v >= 0 && v <= 100);
 export function validateCommand(v: any): v is Command {
     if (!object(v) || v.type !== 'command' || !['connect_camera','disconnect_camera','start_stream','stop_stream','stop_service','shutdown_camera','speak',
-        'refresh_camera','read_camera_clock','list_camera_files','list_recordings','set_recording_profile','sync_recordings','cancel_ingest',
+        'refresh_camera','read_camera_clock','read_camera_calibration','list_camera_files','list_recordings','set_recording_profile','sync_recordings','cancel_ingest',
         'delete_archived_recordings','format_storage',
         'reboot_phone','collect_diagnostics','update_app','set_volume'].includes(v.action)) return false;
     // Formatting destroys the whole card, so the operator must retype the camera serial.
@@ -19,6 +19,17 @@ export function validateCommand(v: any): v is Command {
     if (v.recordingId !== undefined) return false;
     return ['list_camera_files','list_recordings'].includes(v.action) ? v.offset === undefined || Number.isInteger(v.offset) && v.offset >= 0 && v.offset < (v.action === 'list_recordings' ? 1000 : 10000) : v.offset === undefined;
 }
+/** Lens calibration reported by the camera: bounded strings and plain integers, or absent. */
+export function validCalibration(c: any): boolean {
+    if (c === undefined || c === null) return true;
+    if (!object(c)) return false;
+    for (const key of ['offsetV1', 'offsetV2', 'offsetV3', 'offsetV6'])
+        if (!(c[key] === null || c[key] === undefined || (typeof c[key] === 'string' && c[key].length <= 400 && /^[-_.,;: 0-9A-Za-z]*$/.test(c[key])))) return false;
+    for (const key of ['state', 'detectedType', 'srcWidth', 'srcHeight', 'dstWidth', 'dstHeight', 'cropOffsetX', 'cropOffsetY'])
+        if (!(c[key] === undefined || (Number.isSafeInteger(c[key]) && Math.abs(c[key]) <= 100_000))) return false;
+    return true;
+}
+
 export function validateDeviceState(v: any): v is DeviceState {
     return object(v) && v.type === 'device_state' &&
         ['disconnected','connecting','connected','waking_up','shutting_down','shutdown'].includes(v.camera) &&
@@ -26,6 +37,7 @@ export function validateDeviceState(v: any): v is DeviceState {
         (v.streamStartTime == null || (finite(v.streamStartTime) && v.streamStartTime > 0)) &&
         (v.cameraTimestampMs === undefined || (finite(v.cameraTimestampMs) && v.cameraTimestampMs >= 0)) &&
         (v.micRoute === undefined || ['phone', 'bluetooth', 'wired'].includes(v.micRoute)) &&
+        validCalibration(v.calibration) &&
         (v.session === undefined || ['idle','starting','active','ending','error'].includes(v.session)) &&
         (v.masterRecordingId === undefined || typeof v.masterRecordingId === 'string' && /^[a-f0-9-]{36}$/.test(v.masterRecordingId)) &&
         battery(v.cameraBattery) && battery(v.phoneBattery) && (v.error === undefined || typeof v.error === 'string');

@@ -84,6 +84,7 @@ pre { font: 12px/1.5 'SFMono-Regular', Consolas, monospace; white-space: pre-wra
 #talk-lock { white-space: nowrap; }
 #talk { touch-action: none; user-select: none; -webkit-user-select: none; min-width: 104px; font-weight: 600; }
 #talk[data-state=talking] { background: var(--amber); color: var(--ink); border-color: var(--amber); }
+#listen { min-width: 108px; }
 #listen[aria-pressed=true] { border-color: var(--amber); color: var(--amber); }
 #talk[data-state=requesting] { border-color: var(--amber); }
 #talk[data-locked=true] { background: #c2482f; border-color: #c2482f; color: #fff; }
@@ -95,7 +96,7 @@ pre { font: 12px/1.5 'SFMono-Regular', Consolas, monospace; white-space: pre-wra
 .calibration input[type=number] { width: 64px; }
 #viewer-summary { white-space: nowrap; }
 .telemetry { font: 11px/1.5 'SFMono-Regular', Consolas, monospace; color: var(--muted); overflow-wrap: anywhere; }
-#viewer-error { color: var(--danger); overflow-wrap: anywhere; }
+#viewer-error { color: var(--danger); overflow-wrap: anywhere; min-height: 1.5em; margin: 0; }
 #audio-sinks { height: 0; overflow: hidden; }
 #context-panel { grid-area: map; min-width: 0; min-height: 0; display: flex; flex-direction: column; }
 .map-content { position: relative; flex: 1; min-height: 200px; }
@@ -175,5 +176,8 @@ pre { font: 12px/1.5 'SFMono-Regular', Consolas, monospace; white-space: pre-wra
 @media (prefers-reduced-motion: reduce) { *, *::before, *::after { scroll-behavior: auto !important; animation: none !important; transition: none !important; } }
 
 /* Reception faults are the ones an operator cannot see any other way. */
-.viewer-receive { font: 11px/1.5 ui-monospace, SFMono-Regular, Menlo, monospace; color: var(--view-muted); min-height: 1.5em; }
+.viewer-receive { font: 11px/1.5 ui-monospace, SFMono-Regular, Menlo, monospace; color: var(--view-muted); min-height: 1.5em; margin: 0; }
 .viewer-receive[data-fault='yes'] { color: var(--amber); font-weight: 600; }
+
+/* The card is about to fill: the one thing the camera will do by itself, mid-drive. */
+#sd-state[data-warning='true'] { color: var(--amber); font-weight: 600; }

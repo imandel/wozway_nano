@@ -29,6 +29,7 @@ internal class FakeControls : CameraControls {
     var filesAction: suspend () -> Unit = {}
     override suspend fun health(): CameraHealth { healthAction(); return h }
     override suspend fun clock() = ClockAnchor(1000, 1001, 9007199254740993L)
+    override suspend fun calibration() = CameraCalibration(null, null, null, null, null, null, null, null)
     override suspend fun files(): List<String> { filesAction(); return paths }
     override suspend fun profiles() = RecordingProfile.entries.toList()
     override suspend fun applyProfile(profile: RecordingProfile) { profilesApplied++; h = h.copy(profile = profile) }
@@ -111,10 +112,14 @@ class MasterRecordingTest {
         assertNull(recovered.state.value.ownedId); assertEquals("uncertain", store.all().single().phase)
         refuses { recovered.stop(c) }; assertEquals(0, c.stops)
     }
-    @Test fun generationConnectionAndClockResetRevokeStopAuthority() = runTest {
+    @Test fun aNewCaptureOrConnectionRevokesStopAuthority() = runTest {
         for (change in 0..2) {
             val c = FakeControls(); val b = MasterRecordingController(MemoryRecords(), "test-camera"); b.start(c, "live/rig", null)
-            c.h = when (change) { 0 -> c.h.copy(captureGeneration = 99); 1 -> c.h.copy(connectionId = "new"); else -> c.h.copy(captureTime = 0) }
+            c.h = when (change) {
+                0 -> c.h.copy(captureGeneration = 99)
+                1 -> c.h.copy(connectionId = "new")
+                else -> c.h.copy(profile = RecordingProfile.MASTER_57K30)   // a different, readable quality
+            }
             b.refresh(c); assertNull(b.state.value.ownedId); refuses { b.stop(c) }; assertEquals(0, c.stops)
         }
     }
@@ -249,5 +254,43 @@ class MasterRecordingTest {
         b.refresh(camera)
         val stopped = b.confirmationFailure(camera, 1000)
         assertTrue("got: $stopped", stopped == "SD recording stopped on the camera" || stopped == "no owned SD recording")
+    }
+}
+class CaptureContinuityTest {
+    /**
+     * A long 8K record ticks sub-status and can momentarily fail to report its profile. Neither
+     * means the recording stopped, and treating them as loss killed publication mid-session.
+     */
+    @Test fun ownershipSurvivesUnreadableProfileButNotARealChange() = runTest {
+        val store = MemoryRecords(); val camera = FakeControls()
+        val book = MasterRecordingController(store, "test-camera")
+        book.start(camera, "live/rig", null)
+        assertNull(book.confirmationFailure(camera, camera.h.sampledAt))
+
+        // The camera cannot report its quality this poll: unknown, not a contradiction.
+        camera.h = camera.h.copy(profile = null)
+        book.refresh(camera)
+        assertNotNull(book.state.value.ownedId)
+        assertNull(book.confirmationFailure(camera, camera.h.sampledAt))
+
+        // The capture clock advancing is ordinary progress, not a restart.
+        camera.h = camera.h.copy(profile = RecordingProfile.MASTER_8K30, captureTime = camera.h.captureTime + 600)
+        book.refresh(camera)
+        assertNotNull(book.state.value.ownedId)
+
+        // Observed on an 8K cellular run: the clock restarts at each auto-split segment while the
+        // same recording continues. Only a new capture generation means a new capture.
+        camera.h = camera.h.copy(captureTime = 0)
+        book.refresh(camera)
+        assertNotNull(book.state.value.ownedId)
+        assertNull(book.confirmationFailure(camera, camera.h.sampledAt))
+
+        // A genuinely different capture is still refused, and says which evidence convicted it.
+        camera.h = camera.h.copy(captureGeneration = camera.h.captureGeneration + 1)
+        val why = book.confirmationFailure(camera, camera.h.sampledAt)
+        assertTrue(why!!, why.contains("changed on the camera") || why.contains("capture restarted"))
+        book.refresh(camera)
+        assertNull(book.state.value.ownedId)
+        assertEquals("uncertain", store.all().single().phase)
     }
 }

@@ -17,6 +17,7 @@ sealed class Command(val action: String) {
     data class Speak(val text: String) : Command("speak")
     object RefreshCamera : Command("refresh_camera")
     object ReadCameraClock : Command("read_camera_clock")
+    object ReadCameraCalibration : Command("read_camera_calibration")
     data class ListCameraFiles(val offset: Int = 0) : Command("list_camera_files")
     data class ListRecordings(val offset: Int = 0) : Command("list_recordings")
     data class SetRecordingProfile(val profile: RecordingProfile) : Command("set_recording_profile")
@@ -47,6 +48,7 @@ sealed class Command(val action: String) {
             "stop_service" -> StopService
             "refresh_camera" -> RefreshCamera
             "read_camera_clock" -> ReadCameraClock
+            "read_camera_calibration" -> ReadCameraCalibration
             "list_camera_files" -> offset.takeIf { it in 0..9999 }?.let { ListCameraFiles(it) }
             "list_recordings" -> offset.takeIf { it in 0..999 }?.let { ListRecordings(it) }
             "set_recording_profile" -> RecordingProfile.parse(profile)?.let { SetRecordingProfile(it) }

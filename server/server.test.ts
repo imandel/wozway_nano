@@ -249,3 +249,21 @@ test('viewer reception faults are recorded server-side, bounded and authenticate
         expect(scripts.faults.find((f: any) => f.fault.includes("Video froze")).kind).toBe("reception");
     }
 });
+
+test('camera-reported lens calibration is relayed, bounded and shape-checked', async () => {
+    const { validCalibration, validateDeviceState } = await import('./validation');
+    const good = { offsetV1: '2_1920.5_1080.2_1024.0', offsetV6: '3_1_2', state: 1, detectedType: 2,
+        srcWidth: 5760, srcHeight: 2880, dstWidth: 1280, dstHeight: 640, cropOffsetX: 0, cropOffsetY: 12 };
+    expect(validCalibration(good)).toBe(true);
+    expect(validCalibration(undefined)).toBe(true);           // absent until a stream reports it
+    // The camera's format is opaque to us, so accept only plain characters and bounded length.
+    expect(validCalibration({ ...good, offsetV1: 'x'.repeat(401) })).toBe(false);
+    expect(validCalibration({ ...good, offsetV1: '<script>' })).toBe(false);
+    expect(validCalibration({ ...good, srcWidth: 1e9 })).toBe(false);
+    expect(validCalibration({ ...good, srcWidth: 1.5 })).toBe(false);
+    // It travels on device_state, and bad calibration invalidates the whole message rather than
+    // being quietly dropped: the relay has silently discarded fields twice before.
+    const state = { type: 'device_state', camera: 'connected', stream: 'live', timestamp: Date.now() };
+    expect(validateDeviceState({ ...state, calibration: good })).toBe(true);
+    expect(validateDeviceState({ ...state, calibration: { srcWidth: 'wide' } })).toBe(false);
+});

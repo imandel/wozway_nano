@@ -1,5 +1,6 @@
 import { Room, RoomEvent, Track, ConnectionState, createLocalAudioTrack, setLogLevel } from 'livekit-client';
 import { createPackedViewer, bindProjectionControls, projectionControls } from './packed-viewer.js';
+import { lensGeometryForPreview } from './projection-math.js';
 import { createHoldToTalk, bindHoldToTalk } from './hold-to-talk.js';
 
 // Do not let SDK transport diagnostics write credential-bearing URLs to the console.
@@ -8,6 +9,10 @@ setLogLevel('silent');
  * Turn two receiver stat samples into something an operator can act on.
  * Returns null when nothing is wrong, so a healthy rig stays quiet.
  */
+/** How long a present phone may publish no video before the viewer rejoins, and how often it may. */
+export const VIDEO_MISSING_MS = 12_000;
+export const REJOIN_INTERVAL_MS = 30_000;
+
 export function receiveFault(previous, current) {
     if (!previous || !current) return null;
     if (previous.hidden || current.hidden) return null;   // paused rendering is not a stream fault
@@ -43,7 +48,8 @@ export function createLiveViewer({ root, auxiliaryRoot = root, video, stream = '
     el('projection-controls').innerHTML = projectionControls({ zoom: false, calibration: false });
     let room = null, generation = 0, abort = null, key = '', disposed = false, selectedVideo = null;
     let lastFrame = null, frameCount = 0, audioBytes = 0, audioRoute = 'not reported';
-    let health = null, lastStat = null; const receiveFaults = [];
+    let health = null, lastStat = null, lensOffset = null; const receiveFaults = [];
+    let videoWatch = null, videoMissingSince = null, lastRejoinAt = 0;
     let mediaReady = false, phonePresent = false, viewPhase = 'idle';
     // User mute is independent from temporary PTT ducking and browser autoplay permission.
     let userMuted = false, talking = false, playbackBlocked = false, videoBlocked = false, unlockPending = false, playbackError = '';
@@ -91,6 +97,24 @@ export function createLiveViewer({ root, auxiliaryRoot = root, video, stream = '
         el('viewer-summary').textContent = `${video.videoWidth}×${video.videoHeight} · ${age === null ? '—' : `${age.toFixed(1)}s`}`;
         paintAudio();
     }
+    /**
+     * A publication that restarts under us must not leave the operator staring at nothing. If the
+     * phone is present but no video track is attached for long enough, rejoin once, bounded.
+     */
+    function watchForMissingVideo() {
+        if (videoWatch) clearInterval(videoWatch);
+        videoWatch = setInterval(() => {
+            if (disposed || room?.state !== ConnectionState.Connected || !phonePresent) { videoMissingSince = null; return; }
+            if (selectedVideo) { videoMissingSince = null; return; }
+            videoMissingSince ??= Date.now();
+            const missingFor = Date.now() - videoMissingSince;
+            if (missingFor < VIDEO_MISSING_MS || Date.now() - lastRejoinAt < REJOIN_INTERVAL_MS) return;
+            lastRejoinAt = Date.now(); videoMissingSince = null;
+            paintReceive(null, `No video for ${Math.round(missingFor / 1000)}s · rejoining`);
+            join(key).catch(() => {});
+        }, 2000);
+    }
+
     /** Rendering can pause with the tab hidden; reception cannot, so this keeps running either way. */
     function watchReceive(track) {
         if (health) clearInterval(health);
@@ -189,6 +213,8 @@ export function createLiveViewer({ root, auxiliaryRoot = root, video, stream = '
         mediaReady = false; phonePresent = false;
         talk.halt(); el('talk').disabled = true;
         if (health) { clearInterval(health); health = null; }
+        if (videoWatch) { clearInterval(videoWatch); videoWatch = null; }
+        videoMissingSince = null;
         lastStat = null; receiveFaults.length = 0; paintReceive(null, null); paintFaultLog();
         const receiveNode = el('viewer-receive');
         if (receiveNode) { receiveNode.textContent = ''; receiveNode.dataset.fault = ''; }
@@ -265,7 +291,9 @@ export function createLiveViewer({ root, auxiliaryRoot = root, video, stream = '
             joining.on(RoomEvent.AudioPlaybackStatusChanged, () => { if (active()) { playbackBlocked = videoBlocked || joining.canPlaybackAudio === false; paintAudio(); } });
             joining.on(RoomEvent.MediaDevicesError, () => { if (active()) { talk.halt(); error('Media device failed. Talk released; check microphone permissions.'); } });
             status('Joining live view…');
-            connectionPending = joining.connect(credentials.url, credentials.token, { autoSubscribe: true });
+            watchForMissingVideo();
+            connectionPending = joining.connect(credentials.url, credentials.token, { autoSubscribe: true })
+                .then(() => { if (joining.remoteParticipants?.has('phone')) { phonePresent = true; updateTalkAvailability(); paintPresence(); } });
             await connectionPending;
             if (!active()) { await joining.disconnect(true); return; }
             if (joining.name !== credentials.room || joining.localParticipant.identity !== credentials.identity) throw new Error('room mismatch');
@@ -319,6 +347,12 @@ export function createLiveViewer({ root, auxiliaryRoot = root, video, stream = '
     return {
         setKey: value => join(value),
         updateDevice(message) { const d = message.type === 'state_snapshot' ? message.deviceState : message; if (d?.type === 'device_state') audioRoute = String(d.micRoute || d.audioRoute || d.audioInput || d.audioSource || 'not reported').slice(0, 160); },
+        /** Camera-reported lens geometry for the packed preview; ignored if it cannot be mapped. */
+        applyLensOffset(offset) {
+            const geometry = lensGeometryForPreview(offset);
+            lensOffset = offset;
+            return geometry ? projection?.setLensGeometry(geometry) === true : false;
+        },
         pauseTalk: () => talk.halt(),
         dispose() { disposed = true; void leave(); clearInterval(stats); events.abort(); unbindTalk(); unbindProjection(); projection?.dispose(); },
     };

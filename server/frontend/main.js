@@ -181,6 +181,8 @@ function handleServerMessage(msg) {
 
         case 'camera_status':
             cameraPanel.receive(msg);
+            // The camera knows where its lens circles are; stop guessing as soon as it says.
+            if (msg.calibration?.mediaOffset) liveViewer.applyLensOffset(msg.calibration.mediaOffset);
             break;
 
         case 'device_connected':

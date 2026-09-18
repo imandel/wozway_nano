@@ -544,6 +544,18 @@ class WozwayService : Service() {
         stream.startedAt?.let { message.put("streamStartTime", it) }
         stream.firstFrameCameraMs?.let { message.put("cameraTimestampMs", it) }
         stream.micRoute?.let { message.put("micRoute", it) }
+        // Bounded, and only what a projection needs: no identifiers, no free-form camera text.
+        stream.calibration?.let { c ->
+            message.put("calibration", JSONObject()
+                .put("offsetV1", c.offsetV1?.take(400) ?: JSONObject.NULL)
+                .put("offsetV2", c.offsetV2?.take(400) ?: JSONObject.NULL)
+                .put("offsetV3", c.offsetV3?.take(400) ?: JSONObject.NULL)
+                .put("offsetV6", c.offsetV6?.take(400) ?: JSONObject.NULL)
+                .put("state", c.state).put("detectedType", c.detectedType)
+                .put("srcWidth", c.srcWidth).put("srcHeight", c.srcHeight)
+                .put("dstWidth", c.dstWidth).put("dstHeight", c.dstHeight)
+                .put("cropOffsetX", c.cropOffsetX).put("cropOffsetY", c.cropOffsetY))
+        }
         (camera.error ?: mutableSession.value.error ?: stream.error)?.let { error ->
             // A dead publication with a hot camera is a cause, not a coincidence: say both.
             val thermal = if (::operations.isInitialized) operations.thermalNote() else null

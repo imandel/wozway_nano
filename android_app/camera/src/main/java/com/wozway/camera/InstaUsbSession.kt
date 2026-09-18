@@ -1,12 +1,14 @@
 package com.wozway.camera
 
 import android.app.Application
+import android.util.Log
 import android.hardware.usb.UsbManager
 import com.arashivision.sdk.camera.api.CameraDevice
 import com.arashivision.sdk.camera.api.param.listener.DisconnectListener
 import com.arashivision.sdk.camera.api.preview.CameraStreamListener
 import com.arashivision.sdk.camera.api.preview.PreviewStreamFrame
 import com.arashivision.sdk.camera.api.preview.PreviewStreamParamsUpdate
+import com.arashivision.sdk.camera.core.model.photography.StreamResolution
 import com.arashivision.sdk.camera.api.preview.PreviewStreamType
 import com.arashivision.sdk.camera.core.model.ConnectType
 import com.arashivision.sdk.camera.core.model.FunctionMode
@@ -29,6 +31,8 @@ class InstaUsbSession internal constructor(
     private val device: CameraDevice,
     private val application: Application? = null,
     private val sdkLease: AutoCloseable? = null,
+    /** Packed dual-fisheye preview size. Bigger frames cost phone decode/encode and uplink. */
+    private val previewResolution: StreamResolution = StreamResolution.STREAM_1920_960_30FPS,
 ) : CameraSession {
     private var disconnectListener: DisconnectListener? = null
     private var released = false
@@ -84,6 +88,15 @@ class InstaUsbSession internal constructor(
             device.preview.init(app)
             device.preview.registerCameraStreamListener(stream.listener)
             stream.registered = true
+            // Both fisheyes arrive packed in one frame, so the stream is 2:1. Falling back to the
+            // camera's default is fine; refusing to start because a resolution was rejected is not.
+            runCatching {
+                val params = device.preview.getPreviewParams().getOrNull()
+                if (params != null) {
+                    params.firstStream = previewResolution
+                    Log.i("InstaUsbSession", "Preview stream requested: $previewResolution")
+                }
+            }.onFailure { Log.w("InstaUsbSession", "Preview resolution not settable: ${it.message}") }
             device.preview.startStream()
             withTimeout(15_000) { stream.opened.await() }
             device.preview.requestStreamIframe()
@@ -111,6 +124,17 @@ class InstaUsbSession internal constructor(
             }
             override fun onParamsChanged(update: PreviewStreamParamsUpdate) {
                 sink.onParams(update.previewWidth, update.previewHeight, update.previewFps)
+                runCatching {
+                    val offsets = update.offsetData
+                    val crop = update.windowCropInfo
+                    sink.onCalibration(PreviewCalibration(
+                        offsetV1 = offsets?.offsetV1, offsetV2 = offsets?.offsetV2,
+                        offsetV3 = offsets?.offsetV3, offsetV6 = offsets?.offsetV6,
+                        state = offsets?.offsetState ?: -1, detectedType = offsets?.offsetDetectedType ?: -1,
+                        srcWidth = crop?.src_width ?: 0, srcHeight = crop?.src_height ?: 0,
+                        dstWidth = crop?.dst_width ?: 0, dstHeight = crop?.dst_height ?: 0,
+                        cropOffsetX = crop?.crop_offset_x ?: 0, cropOffsetY = crop?.crop_offset_y ?: 0))
+                }
             }
             override fun onStreamDataNotify(frame: PreviewStreamFrame) {
                 if (!open || closing.get()) return

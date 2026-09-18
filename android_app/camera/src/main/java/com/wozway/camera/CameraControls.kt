@@ -6,6 +6,12 @@ enum class RecordingProfile(val id: String, val width: Int, val height: Int, val
     MASTER_8K30("8k30", 7680, 3840, 30), MASTER_57K30("5.7k30", 5760, 2880, 30), MASTER_57K60("5.7k60", 5760, 2880, 60);
     companion object { fun parse(id: String?) = entries.firstOrNull { it.id == id } }
 }
+/** Per-lens calibration read from the camera itself, with the rolling-shutter line time. */
+data class CameraCalibration(
+    val mediaOffset: String?, val mediaOffsetV2: String?, val mediaOffsetV3: String?, val mediaOffsetV6: String?,
+    val originOffset: String?, val originOffsetV2: String?, val originOffsetV3: String?,
+    val rollingShutterMs: Double?,
+)
 data class ClockAnchor(val phoneBeforeMs: Long, val phoneAfterMs: Long, val cameraMediaTime: Long)
 data class CameraHealth(
     val serial: String, val firmware: String?, val connectionId: String,
@@ -21,6 +27,8 @@ interface CameraControls {
     val captureGeneration: Long
     suspend fun health(): CameraHealth
     suspend fun clock(): ClockAnchor
+    /** Factory lens calibration as the camera stores it; strings are opaque here and decoded upstream. */
+    suspend fun calibration(): CameraCalibration
     /** Complete, bounded file inventory; paths are camera-relative, not caller-supplied URLs. */
     suspend fun files(): List<String>
     suspend fun profiles(): List<RecordingProfile>

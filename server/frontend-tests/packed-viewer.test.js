@@ -58,3 +58,65 @@ test('the fragment shader compiles; a reserved word must never silently disable 
         expect(FRAGMENT_SHADER).not.toMatch(new RegExp(`\\\\b(vec2|vec3|float|bool)\\\\s+${reserved}\\\\b`));
     expect(FRAGMENT_SHADER).toContain('vec2 pane=');
 });
+
+test('each stacked pane is projected at its own aspect, not the whole viewport', () => {
+    // A pane half as tall as the canvas is twice as wide relative to its height. Using the
+    // viewport aspect (or half of it) squashes the picture; this was visible on the rig.
+    const shader = FRAGMENT_SHADER;
+    const stacked = shader.slice(shader.indexOf('mode>1.5'), shader.indexOf('}else if'));
+    expect(stacked).toContain('viewport.x/(viewport.y*.5)');
+    expect(stacked).not.toContain('(viewport.x/viewport.y)*.5');
+    // The full-frame projection keeps the plain viewport aspect.
+    expect(shader.slice(shader.indexOf('}else{'))).toContain('viewport.x/viewport.y');
+});
+
+test('forward is whatever the operator says it is, and survives a reload', async () => {
+    const { loadHeading, saveHeading } = await import('../frontend/packed-viewer.js');
+    const store = new Map();
+    const storage = { getItem: k => store.get(k) ?? null, setItem: (k, v) => store.set(k, v) };
+    // A camera mounted at an arbitrary angle has no meaningful default, so none is assumed.
+    expect(loadHeading(storage)).toEqual({ yaw: 0, pitch: 0, roll: 0 });
+    saveHeading({ yaw: 215, pitch: -12, roll: 0 }, storage);
+    expect(loadHeading(storage)).toEqual({ yaw: 215, pitch: -12, roll: 0 });
+    // Angles are normalised, because a heading is a direction and not an accumulated total.
+    saveHeading({ yaw: 400, pitch: 5 }, storage);
+    expect(loadHeading(storage).yaw).toBe(40);
+    saveHeading({ yaw: -30, pitch: 0 }, storage);
+    expect(loadHeading(storage).yaw).toBe(330);
+    // Nonsense in storage means no heading, never a tilted world the operator cannot explain.
+    for (const bad of ['{"yaw":"north"}', '{"pitch":120}', 'not json', 'null'])
+        expect(loadHeading({ getItem: () => bad, setItem() {} })).toEqual({ yaw: 0, pitch: 0, roll: 0 });
+    // Storage being unavailable is survivable: the viewer still runs, just without persistence.
+    expect(loadHeading({ getItem() { throw new Error('denied'); }, setItem() {} })).toEqual({ yaw: 0, pitch: 0, roll: 0 });
+    expect(() => saveHeading({ yaw: 1, pitch: 1 }, { setItem() { throw new Error('denied'); } })).not.toThrow();
+});
+
+test('an upside-down or tilted mount is expressible, and roll travels with forward', async () => {
+    const { loadHeading, saveHeading, FRAGMENT_SHADER } = await import('../frontend/packed-viewer.js');
+    const store = new Map();
+    const storage = { getItem: k => store.get(k) ?? null, setItem: (k, v) => store.set(k, v) };
+    // Yaw and pitch cannot express a camera bolted upside down; roll can, and it must persist.
+    saveHeading({ yaw: 10, pitch: -5, roll: 180 }, storage);
+    expect(loadHeading(storage)).toEqual({ yaw: 10, pitch: -5, roll: 180 });
+    // Older stored headings predate roll and must stay usable rather than throwing the view away.
+    expect(loadHeading({ getItem: () => '{"yaw":90,"pitch":0}', setItem() {} })).toEqual({ yaw: 90, pitch: 0, roll: 0 });
+    expect(loadHeading({ getItem: () => '{"yaw":0,"pitch":0,"roll":"upside"}', setItem() {} })).toEqual({ yaw: 0, pitch: 0, roll: 0 });
+    saveHeading({ yaw: 0, pitch: 0, roll: -90 }, storage);
+    expect(loadHeading(storage).roll).toBe(270);
+    // Roll is applied to the ray before pitch and yaw, in every projected view.
+    expect(FRAGMENT_SHADER).toContain('uniform float roll');
+    const rolls = FRAGMENT_SHADER.match(/d\.x\*cos\(roll\)-d\.y\*sin\(roll\)/g) ?? [];
+    expect(rolls.length).toBe(2);   // the stacked panes and the single projected view
+});
+
+test('projection supersamples, because a single tap aliases where it minifies', async () => {
+    const { FRAGMENT_SHADER } = await import('../frontend/packed-viewer.js');
+    const taps = FRAGMENT_SHADER.match(/texture2D\(source,sampleUV/g) ?? [];
+    expect(taps.length).toBe(4);
+    // Offsets are sub-texel and on a rotated grid, not axis-aligned, so edges do not crawl.
+    expect(FRAGMENT_SHADER).toContain('vec2 texel=1./sourceSize');
+    expect(FRAGMENT_SHADER).toContain('.25*(');
+    // Geometry is proportional so it stays correct when the stream is rescaled mid-session.
+    expect(FRAGMENT_SHADER).toContain('sourceSize.x/sourceSize.y');
+    expect(FRAGMENT_SHADER).not.toContain('sourceSize.x*.5');
+});

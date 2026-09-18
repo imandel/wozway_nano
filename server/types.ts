@@ -144,6 +144,13 @@ export interface DeviceState {
   streamStartTime?: number | null;  // Epoch ms for this publication's first delivered camera frame
   cameraTimestampMs?: number;       // Camera clock sync anchor
   micRoute?: 'phone' | 'bluetooth' | 'wired';
+  /** The camera's own per-lens calibration and sensor-to-preview crop, when it reports them. */
+  calibration?: {
+    offsetV1?: string | null; offsetV2?: string | null; offsetV3?: string | null; offsetV6?: string | null;
+    state?: number; detectedType?: number;
+    srcWidth?: number; srcHeight?: number; dstWidth?: number; dstHeight?: number;
+    cropOffsetX?: number; cropOffsetY?: number;
+  };
   session?: 'idle' | 'starting' | 'active' | 'ending' | 'error';
   masterRecordingId?: string;
   cameraBattery?: number | null;    // 0-100, null if unknown
@@ -175,7 +182,7 @@ export type CommandAction =
   | 'stop_service'
   | 'shutdown_camera'
   | 'refresh_camera'
-  | 'read_camera_clock'
+  | 'read_camera_clock' | 'read_camera_calibration'
   | 'list_camera_files'
   | 'list_recordings'
   | 'set_recording_profile'

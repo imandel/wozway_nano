@@ -255,3 +255,65 @@ test('paused rendering and stale baselines never masquerade as freezes', async (
     expect(receiveFault(base, { ...base, at: at + 3000, totalFreezesDuration: 1.2, framesReceived: 40, packetsReceived: 2000 }))
         .toBe('Video froze 1.2s of the last 3s · SD unaffected');
 });
+test('a viewer left with no video after a republish rejoins itself, bounded', async () => {
+    const source = await Bun.file(new URL('../frontend/live-viewer.js', import.meta.url)).text();
+    const { VIDEO_MISSING_MS, REJOIN_INTERVAL_MS } = await import('../frontend/live-viewer.js');
+    // Long enough that an ordinary track swap is not disturbed; short enough that nobody stares.
+    expect(VIDEO_MISSING_MS).toBeGreaterThanOrEqual(8_000);
+    expect(VIDEO_MISSING_MS).toBeLessThanOrEqual(20_000);
+    // Rejoining must be rate limited: a rig with no publisher must not be hammered.
+    expect(REJOIN_INTERVAL_MS).toBeGreaterThanOrEqual(VIDEO_MISSING_MS * 2);
+    // Only when the phone is present: absence of a publisher is reported, never retried at.
+    expect(source).toContain('!phonePresent');
+    expect(source).toContain('rejoining');
+    expect(source).toMatch(/if \(videoWatch\) \{ clearInterval\(videoWatch\); videoWatch = null; \}/);
+});
+test('status lines and the audio button reserve their space so the video never jumps', async () => {
+    const css = await Bun.file(new URL('../frontend/wizard.css', import.meta.url)).text();
+    // "Enable sound" appearing used to resize the picture mid-observation.
+    expect(css).toMatch(/#viewer-error \{[^}]*min-height: 1\.5em/);
+    expect(css).toMatch(/\.viewer-receive \{[^}]*min-height: 1\.5em/);
+    expect(css).toMatch(/#listen \{[^}]*min-width: \d+px/);
+});
+test('the missing-video watchdog only uses state that exists where it runs', async () => {
+    // It first referenced a helper scoped inside join(), so it threw every two seconds and the
+    // console never healed itself. The server-side fault log is what surfaced it.
+    const source = await Bun.file(new URL('../frontend/live-viewer.js', import.meta.url)).text();
+    const watchdog = source.slice(source.indexOf('function watchForMissingVideo'), source.indexOf('/** Rendering can pause'));
+    expect(watchdog).not.toContain('active()');
+    expect(watchdog).toContain('disposed');
+    // Names it uses must be declared in the viewer scope, not inside a nested closure.
+    for (const name of ['room', 'phonePresent', 'selectedVideo', 'videoMissingSince', 'lastRejoinAt'])
+        expect(source).toMatch(new RegExp(`(let|const)[^\\n]*\\b${name}\\b`));
+});
+test('lens calibration is shown verbatim as evidence, never as a control', async () => {
+    const panel = await Bun.file(new URL('../frontend/camera-panel.js', import.meta.url)).text();
+    const html = await Bun.file(new URL('../frontend/index.html', import.meta.url)).text();
+    // Read-only: the calibration display must not reintroduce the adjustment inputs we removed.
+    expect(html).toContain('id="lens-report"');
+    expect(html).not.toContain('data-calibration');
+    expect(panel).toContain("status?.calibration ?? device()?.calibration");
+    // Values are printed as received, because their format is the camera's, not ours to interpret.
+    expect(panel).toContain("Object.entries(calibration)");
+});
+test('a phone already in the room counts as present without waiting for an event', async () => {
+    // ParticipantConnected only fires for arrivals. The phone publishes before a wizard opens the
+    // console, so seeding from the room's own list is what makes talk and self-healing work at all.
+    const source = await Bun.file(new URL('../frontend/live-viewer.js', import.meta.url)).text();
+    expect(source).toMatch(/connect\([^)]*autoSubscribe: true \}\)\s*\n\s*\.then\(\(\) => \{ if \(joining\.remoteParticipants\?\.has\('phone'\)\)/);
+    expect(source).toContain("phonePresent = true; updateTalkAvailability(); paintPresence();");
+});
+test('the operator hears about a filling card while there is still time to act', async () => {
+    const { sessionHint, CARD_WARNING_SECONDS } = await import('../frontend/camera-panel.js');
+    const device = { connected: true, stateKnown: true, session: 'active', camera: 'connected' };
+    const flags = { fresh: true, idle: false };
+    const at = seconds => sessionHint(device, flags, { ownedId: 'x', health: { capture: 'RECORDING', remainingSeconds: seconds } });
+    // Plenty of card: nothing to say beyond the state.
+    expect(at(3600)).toBe('Recording this session');
+    // Inside the warning window the time is stated, because the camera will stop by itself.
+    expect(at(540)).toBe('Recording · card full in 9 min');
+    expect(at(30)).toBe('Recording · card full in 1 min');
+    expect(CARD_WARNING_SECONDS).toBe(600);
+    // Unknown remaining time is not a warning: absence of data is not evidence of a full card.
+    expect(sessionHint(device, flags, { ownedId: 'x', health: { capture: 'RECORDING' } })).toBe('Recording this session');
+});

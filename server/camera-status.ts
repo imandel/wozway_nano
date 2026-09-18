@@ -1,3 +1,4 @@
+import { validCalibration } from './validation';
 const object = (v: any) => v !== null && typeof v === 'object' && !Array.isArray(v);
 const text = (v: any, n = 256) => typeof v === 'string' && v.length <= n;
 const number = (v: any) => Number.isFinite(v) && v >= 0;
@@ -5,7 +6,7 @@ const uuid = (v: any) => text(v, 36) && /^[a-f0-9-]{36}$/.test(v);
 const optional = (v: any, check: (v: any) => boolean) => v == null || check(v);
 export function validCameraStatus(v: any): boolean {
     if (!object(v) || v.type !== 'camera_status' || !number(v.timestamp) || !optional(v.operation, text) || !optional(v.error, x => text(x, 2000)) ||
-        !optional(v.configuredProfile, (x: unknown) => ['8k30','5.7k30','5.7k60'].includes(x as string))) return false;
+        !validCalibration(v.calibration) || !optional(v.configuredProfile, (x: unknown) => ['8k30','5.7k30','5.7k60'].includes(x as string))) return false;
     const h = v.health;
     if (h != null && (!object(h) || !text(h.serial, 64) || !optional(h.firmware, text) || !number(h.sampledAt) ||
         !['IDLE','RECORDING','SAVING','BUSY','UNKNOWN'].includes(h.capture) || !optional(h.batteryPercent, x => number(x) && x <= 100) ||
