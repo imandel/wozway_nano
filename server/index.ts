@@ -55,6 +55,16 @@ function safeProtections(p: any): Record<string, unknown> | null {
     return Object.keys(out).length ? out : null;
 }
 
+/** Shape of an unparsed camera payload: a type, a few sizes and a short hex prefix. Nothing else. */
+function safeFrameShape(f: any): Record<string, unknown> | null {
+    if (!f || typeof f !== 'object') return null;
+    if (typeof f.type !== 'string' || !/^[A-Z]{1,12}$/.test(f.type)) return null;
+    if (!Number.isSafeInteger(f.samples) || f.samples < 0 || f.samples > 1000) return null;
+    const sizes = Array.isArray(f.sizes) ? f.sizes.filter((n: unknown) => Number.isSafeInteger(n) && (n as number) >= 0 && (n as number) < 1e7).slice(0, 16) : [];
+    const hex = typeof f.firstBytesHex === 'string' && /^[0-9a-f]{0,128}$/.test(f.firstBytesHex) ? f.firstBytesHex : '';
+    return { type: f.type, samples: f.samples, sizes, firstBytesHex: hex };
+}
+
 /** Recent viewer reception faults, newest first. Bounded, memory only, never written to disk. */
 const viewerFaults: Array<{ at: number; fault: string; kind: string; detail: string; stream: string }> = [];
 const masterArchive = new MasterArchive(Bun.env.MASTER_RECORDINGS_PATH ?? join(config.recordingsPath, 'masters'));
@@ -254,6 +264,7 @@ async function handleDeviceMessage(ws: any, connInfo: ConnectionInfo, data: any)
                     // Which protection the system removed, in the operator's words. Dropped once by this
                     // very projection; six discontinuities were recorded with no way to read their cause.
                     ...(safeProtections(d.protections) ? {protections:safeProtections(d.protections)} : {}),
+                    ...(safeFrameShape(d.frameShape) ? {frameShape:safeFrameShape(d.frameShape)} : {}),
                     // Bounded, identifier-free: counts and phases only, never paths or ids.
                     ...(safeJournal(d.journal) ? {journal:safeJournal(d.journal)} : {}),
                     ...Object.fromEntries((['cameraError','mediaError','sessionError'] as const)

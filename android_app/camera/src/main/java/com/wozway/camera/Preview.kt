@@ -29,11 +29,16 @@ data class PreviewCalibration(
     val cropOffsetX: Int, val cropOffsetY: Int,
 )
 
+/** First look at an undocumented payload: enough to identify a layout, never the whole stream. */
+data class FrameShape(val type: PreviewFrameType, val samples: Int, val sizes: List<Int>, val firstBytesHex: String)
+
 interface PreviewSink {
     /** Called on an SDK thread; must not block. Copy or hand off, never process inline. */
     fun onFrame(frame: PreviewFrame)
     fun onParams(width: Int, height: Int, fps: Int) {}
     fun onCalibration(calibration: PreviewCalibration) {}
+    /** Reported once per stream for payloads we do not yet parse; bounded and identifier-free. */
+    fun onFrameShape(shape: FrameShape) {}
     /** Stream ended without [PreviewStream.close]; error null means the camera went idle on its own. */
     fun onEnded(error: Throwable?) {}
 }

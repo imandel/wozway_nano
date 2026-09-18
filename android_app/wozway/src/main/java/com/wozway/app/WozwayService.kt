@@ -459,6 +459,12 @@ class WozwayService : Service() {
                         .put("mediaError", streaming.state.value.error?.take(200) ?: JSONObject.NULL)
                         .put("sessionError", workflow.state.value.error?.take(200) ?: JSONObject.NULL)
                         .put("journal", journalSummary())
+                        // Unparsed payload shapes (the camera's own IMU frames) so a single short
+                        // session identifies the layout instead of guessing at it.
+                        .put("frameShape", streaming.state.value.frameShape?.let { s ->
+                            JSONObject().put("type", s.type.name).put("samples", s.samples)
+                                .put("sizes", JSONArray(s.sizes.take(16))).put("firstBytesHex", s.firstBytesHex)
+                        } ?: JSONObject.NULL)
                         .put("events", JSONArray(diagnostics.snapshot().map { JSONObject().put("at", it.at).put("event", it.event) }))
                     val message = JSONObject().put("type", "diagnostics").put("diagnostics", info)
                     check(message.toString().toByteArray(Charsets.UTF_8).size <= 64 * 1024)

@@ -2,7 +2,10 @@ package com.wozway.app
 
 import com.wozway.camera.CameraSession
 import com.wozway.camera.PreviewFrame
+import android.util.Log
+import com.wozway.camera.FrameShape
 import com.wozway.camera.PreviewCalibration
+import com.wozway.camera.PreviewFrameType
 import com.wozway.camera.PreviewSink
 import com.wozway.camera.PreviewStream
 import com.wozway.media.PublishConfig
@@ -39,7 +42,9 @@ class Streaming(
 ) {
     data class State(val stream: String, val error: String? = null, val startedAt: Long? = null, val firstFrameCameraMs: Long? = null, val micRoute: String? = null,
         /** The camera's own lens calibration and sensor-to-preview crop, as reported for this stream. */
-        val calibration: PreviewCalibration? = null)
+        val calibration: PreviewCalibration? = null,
+        /** First-look shape of a payload we do not parse yet, such as the camera's IMU frames. */
+        val frameShape: FrameShape? = null)
     private class Attempt {
         lateinit var job: Job
         var publisher: Publisher? = null
@@ -52,6 +57,26 @@ class Streaming(
     private var active: Attempt? = null
     private val mutableState = MutableStateFlow(State("idle"))
     val state = mutableState.asStateFlow()
+
+    private val shapeCounts = java.util.concurrent.ConcurrentHashMap<PreviewFrameType, java.util.concurrent.atomic.AtomicInteger>()
+    private val shapeSizes = java.util.concurrent.ConcurrentHashMap<PreviewFrameType, MutableList<Int>>()
+
+    /**
+     * Identify a payload we do not parse yet, from the first few frames of a stream. Bounded to
+     * [SHAPE_SAMPLES] frames and [SHAPE_BYTES] bytes so an unknown format costs nothing to observe.
+     */
+    private fun shapeProbe(frame: PreviewFrame) {
+        val seen = shapeCounts.computeIfAbsent(frame.type) { java.util.concurrent.atomic.AtomicInteger() }.incrementAndGet()
+        if (seen > SHAPE_SAMPLES) return
+        val sizes = shapeSizes.computeIfAbsent(frame.type) { java.util.Collections.synchronizedList(mutableListOf()) }
+        sizes.add(frame.data.size)
+        if (seen == SHAPE_SAMPLES) {
+            val hex = frame.data.take(SHAPE_BYTES).joinToString("") { "%02x".format(it) }
+            mutableState.value = mutableState.value.copy(
+                frameShape = FrameShape(frame.type, seen, sizes.toList(), hex))
+            Log.i(TAG, "Frame shape ${frame.type}: $seen frames, sizes ${sizes.toList()}, first $SHAPE_BYTES bytes $hex")
+        }
+    }
 
     /** The single check: its result is both the decision and the explanation. */
     private fun recordingFailureReason(): String? =
@@ -149,6 +174,7 @@ class Streaming(
                 }
                 val preview = session.openPreview(object : PreviewSink {
                     override fun onFrame(frame: PreviewFrame) {
+                        if (frame.type != PreviewFrameType.VIDEO) { shapeProbe(frame); return }
                         val refusal = recordingFailureReason()
                         if (refusal == null) pub.onVideoFrame(frame)
                         else fail(attempt, IllegalStateException("$refusal; publication stopped"))
@@ -184,5 +210,11 @@ class Streaming(
                 release { attempt.preview?.close(); attempt.preview = null }
             }
         }
+    }
+    private companion object {
+        const val TAG = "Streaming"
+        /** Frames observed before reporting a shape, and bytes recorded from the last of them. */
+        const val SHAPE_SAMPLES = 8
+        const val SHAPE_BYTES = 48
     }
 }

@@ -284,3 +284,17 @@ test('protections relay is bounded and drops anything that is not a flag, an enu
     expect(got.diagnostics.protections).toEqual({ wakeLock: true, wifiLock: false, onWifi: true, standbyBucket: 'ACTIVE', thermal: 'MODERATE',
         warnings: ['Wi-Fi may enter power save: Wi-Fi lock not held'] });
 });
+
+test('unparsed camera payload shapes are relayed as shapes, never as data', async () => {
+    const dev = await client('live/stream', 'device'), wiz = await client('live/stream', 'wizard');
+    dev.send({ type: 'diagnostics', diagnostics: { versionCode: 61, deviceOwner: false, cameraPhase: 'CONNECTED', mediaPhase: 'live', sessionPhase: 'active', events: [],
+        frameShape: { type: 'GYRO', samples: 8, sizes: [56, 56, 56, 56, 56, 56, 56, 56, 56, 56, 56, 56, 56, 56, 56, 56, 56, 56], firstBytesHex: 'deadbeef', path: '/data/user/0/secret' } } });
+    const got = await wiz.wait(m => m.type === 'diagnostics');
+    // Bounded: at most 16 sizes, hex only, and nothing else carried through.
+    expect(got.diagnostics.frameShape).toEqual({ type: 'GYRO', samples: 8, sizes: Array(16).fill(56), firstBytesHex: 'deadbeef' });
+    // Junk is refused outright rather than half-forwarded.
+    dev.send({ type: 'diagnostics', diagnostics: { versionCode: 61, deviceOwner: false, cameraPhase: 'CONNECTED', mediaPhase: 'live', sessionPhase: 'active', events: [],
+        frameShape: { type: '../etc/passwd', samples: 8, sizes: [], firstBytesHex: 'zz' } } });
+    const second = await wiz.wait(m => m.type === 'diagnostics' && m.diagnostics.frameShape === undefined);
+    expect(second.diagnostics.frameShape).toBeUndefined();
+});
