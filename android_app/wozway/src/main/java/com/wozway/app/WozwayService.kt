@@ -656,6 +656,7 @@ class WozwayService : Service() {
                 RuntimeProtections.bucketName(getSystemService(UsageStatsManager::class.java).appStandbyBucket)
             }.getOrDefault("UNKNOWN"),
             thermal = runCatching { RuntimeProtections.thermalName(power?.currentThermalStatus ?: -1) }.getOrDefault("UNKNOWN"),
+            working = owner.state.value.phase == CameraConnectionOwner.Phase.CONNECTED || workflow.state.value.phase == "active",
         )
     }
 

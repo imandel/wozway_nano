@@ -35,7 +35,18 @@ const params = new URLSearchParams(window.location.search);
 const wsStreamPath = params.get('wsStream') || 'live/stream';
 const GPS_DISTANCE_THRESHOLD_METERS = 5;
 const GPS_MIN_POINTS_BEFORE_FILTERING = 3;
-const GPS_MAX_JUMP_METERS = 50;
+const GPS_MAX_SPEED_MPS = 70;          // ~250 km/h: anything faster is a fix error, not a car
+const GPS_MIN_JUMP_METERS = 50;        // floor for very short intervals
+const GPS_REJECTS_BEFORE_TRUST = 3;    // consecutive rejections that agree with each other win
+let gpsAcceptedAt = 0, gpsRejectedRun = 0, gpsAccuracy = null;
+
+/** Exported for tests: is this fix a plausible move from the last accepted one? */
+export function gpsPlausible(distanceM, dtSeconds, lastAccuracyM, thisAccuracyM, rejectedRun) {
+    if (rejectedRun >= GPS_REJECTS_BEFORE_TRUST) return true;   // the world moved; stop refusing it
+    const allowed = Math.max(GPS_MIN_JUMP_METERS, GPS_MAX_SPEED_MPS * Math.max(dtSeconds, 0))
+        + (Number.isFinite(lastAccuracyM) ? lastAccuracyM : 0) + (Number.isFinite(thisAccuracyM) ? thisAccuracyM : 0);
+    return distanceM <= allowed;
+}
 
 console.log('Configuration:', {
     sensorServerUrl,
@@ -298,7 +309,7 @@ function handleSensorUpdate(msg) {
 
         // Feed speed into sensor panel (only if GPS fix was accepted)
         if (data.location.speed != null) {
-            pushSpeed(now, data.location.speed);
+            pushSpeed(now, data.location.speed, data.location.accuracy);
         }
     }
 
@@ -465,11 +476,14 @@ function updateGPSPosition(lng, lat, locationData) {
         const to = point([lng, lat]);
         const dist = distance(from, to, { units: 'meters' });
 
-        if (dist > GPS_MAX_JUMP_METERS) {
-            console.warn(`GPS spike rejected: ${dist.toFixed(1)}m jump`);
+        const dt = gpsAcceptedAt ? (Date.now() - gpsAcceptedAt) / 1000 : 0;
+        if (!gpsPlausible(dist, dt, gpsAccuracy, locationData?.accuracy, gpsRejectedRun)) {
+            gpsRejectedRun++;
+            console.warn(`GPS spike rejected: ${dist.toFixed(1)}m in ${dt.toFixed(1)}s (${gpsRejectedRun}/${GPS_REJECTS_BEFORE_TRUST})`);
             return;
         }
     }
+    gpsRejectedRun = 0; gpsAcceptedAt = Date.now(); gpsAccuracy = locationData?.accuracy ?? null;
 
     locationReceivedAt = Date.now();
 

@@ -126,4 +126,15 @@ class DiagnosticRingPersistenceTest {
         assertEquals(128, ring.snapshot().size)
         assertEquals(128, file.readLines().count { it.isNotBlank() })
     }
+
+    /** The service was re-created inside one process and the ring re-appended its own history. */
+    @Test fun persistingTwiceInOneProcessDoesNotDuplicate() {
+        val file = java.io.File.createTempFile("ring", ".log").also { it.deleteOnExit() }
+        val ring = DiagnosticRing()
+        ring.add("service_started"); ring.persistTo(file)
+        ring.add("service_stopped"); ring.persistTo(file)
+        ring.add("service_started")
+        assertEquals(listOf("service_started", "service_stopped", "service_started"), ring.snapshot().map { it.event })
+        assertEquals(3, file.readLines().count { it.isNotBlank() })
+    }
 }

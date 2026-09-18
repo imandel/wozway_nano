@@ -181,3 +181,6 @@ pre { font: 12px/1.5 'SFMono-Regular', Consolas, monospace; white-space: pre-wra
 
 /* The card is about to fill: the one thing the camera will do by itself, mid-drive. */
 #sd-state[data-warning='true'] { color: var(--amber); font-weight: 600; }
+
+/* Speed from a network fix is not a speed. */
+#speed-value[data-untrusted='true'] { color: var(--muted); }

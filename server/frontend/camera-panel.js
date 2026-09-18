@@ -111,11 +111,12 @@ export function createCameraPanel(root, device, controlHint = () => null, send =
             if (confirm(`Delete ${archived} archived recording(s) from the card? Verified copies in this archive are kept.`)) send('delete_archived_recordings');
         };
         el('btn-format-storage').onclick = () => {
-            const confirmSerial = el('format-confirm').value.trim();
-            if (!confirmSerial) { el('camera-ops-error').textContent = 'Type the camera serial to format.'; return; }
-            if (confirm('Erase the entire card, including anything not archived? This cannot be undone.')) {
-                send('format_storage', { confirm: confirmSerial });
-                el('format-confirm').value = '';
+            // The phone still demands the serial; the console supplies the one the camera reported.
+            const serial = status?.health?.serial;
+            if (!serial) { el('camera-ops-error').textContent = 'Camera serial unknown; connect the camera first.'; return; }
+            const records = status?.recordTotal ?? 0;
+            if (confirm(`Erase the entire card?\n\n${records} recording${records === 1 ? '' : 's'} on it, including anything not archived. This cannot be undone.`)) {
+                send('format_storage', { confirm: serial });
             }
         };
     }

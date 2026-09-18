@@ -18,11 +18,13 @@ data class RuntimeProtections(
     val standbyBucket: String,
     /** Thermal headroom: NONE..SHUTDOWN. Throttling explains frame loss no code change will fix. */
     val thermal: String,
+    /** Whether the rig is working (camera connected or session active); locks are owed only then. */
+    val working: Boolean = true,
 ) {
     /** Operator-facing warnings, most consequential first. Empty means the rig is unobstructed. */
     fun warnings(): List<String> = buildList {
-        if (!wakeLockHeld) add("CPU may sleep: wake lock not held")
-        if (onWifi && !wifiLockHeld) add("Wi-Fi may enter power save: Wi-Fi lock not held — expect video to stutter")
+        if (working && !wakeLockHeld) add("CPU may sleep: wake lock not held")
+        if (working && onWifi && !wifiLockHeld) add("Wi-Fi may enter power save: Wi-Fi lock not held — expect video to stutter")
         if (!batteryOptimizationExempt) add("Battery optimization is on: the system may defer this app")
         if (backgroundDataRestricted) add("Data Saver restricts background data: cellular sessions may stall")
         if (standbyBucket in RESTRICTIVE_BUCKETS) add("App standby bucket is $standbyBucket: work will be deferred")

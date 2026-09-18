@@ -45,6 +45,16 @@ const streamSessions = sessions.active;
 const deviceStates = new Map<string, { state: DeviceState; receivedAt: number }>();
 const latestSensors = new Map<string, OutgoingMessage>();
 const cameraStatuses = new Map<string, { data: any; receivedAt: number }>();
+/** Runtime protections as reported by the phone: booleans, two short enums and bounded warning text. */
+function safeProtections(p: any): Record<string, unknown> | null {
+    if (!p || typeof p !== 'object') return null;
+    const out: Record<string, unknown> = {};
+    for (const k of ['wakeLock','wifiLock','onWifi','batteryOptimizationExempt','backgroundDataRestricted']) if (typeof p[k] === 'boolean') out[k] = p[k];
+    for (const k of ['standbyBucket','thermal']) if (typeof p[k] === 'string' && /^[A-Z_]{1,16}$/.test(p[k])) out[k] = p[k];
+    if (Array.isArray(p.warnings)) out.warnings = p.warnings.filter((w: unknown) => typeof w === 'string' && /^[A-Za-z0-9 :;,.()'\-\u2014]{1,120}$/.test(w)).slice(0, 6);
+    return Object.keys(out).length ? out : null;
+}
+
 /** Recent viewer reception faults, newest first. Bounded, memory only, never written to disk. */
 const viewerFaults: Array<{ at: number; fault: string; kind: string; detail: string; stream: string }> = [];
 const masterArchive = new MasterArchive(Bun.env.MASTER_RECORDINGS_PATH ?? join(config.recordingsPath, 'masters'));
@@ -241,6 +251,9 @@ async function handleDeviceMessage(ws: any, connInfo: ConnectionInfo, data: any)
                     ...(['phone','bluetooth','wired','unknown'].includes(d.micRoute) ? {micRoute:d.micRoute} : {}),
                     ...(['auto','phone','bluetooth'].includes(d.configuredAudioRoute) ? {configuredAudioRoute:d.configuredAudioRoute} : {}),
                     ...(typeof d.configurationBoundaryHeld === 'boolean' ? {configurationBoundaryHeld:d.configurationBoundaryHeld} : {}),
+                    // Which protection the system removed, in the operator's words. Dropped once by this
+                    // very projection; six discontinuities were recorded with no way to read their cause.
+                    ...(safeProtections(d.protections) ? {protections:safeProtections(d.protections)} : {}),
                     // Bounded, identifier-free: counts and phases only, never paths or ids.
                     ...(safeJournal(d.journal) ? {journal:safeJournal(d.journal)} : {}),
                     ...Object.fromEntries((['cameraError','mediaError','sessionError'] as const)
@@ -415,7 +428,7 @@ function handleWizardMessage(ws: any, connInfo: ConnectionInfo, data: any): void
 
     // Commands - forward to device
     if (validateCommand(data)) {
-        console.log(`Command: ${data.action}${data.text ? ` "${data.text}"` : ''}`);
+        console.log(`Command: ${data.action}${data.text ? ` "${data.text}"` : ''} (wizard #${connInfo.connectionId}, connected ${Math.round((Date.now() - connInfo.connectedAt.getTime()) / 1000)}s ago)`);
 
         const command: Command = { type: 'command', action: data.action,
             ...(data.action === 'speak' ? { text: data.text } : {}),

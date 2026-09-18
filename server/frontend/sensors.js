@@ -11,6 +11,24 @@ export function sensorWindow(speedSamples, accelSamples) {
     return [end - WINDOW_SIZE_MS, end];
 }
 const GRAVITY = 9.81;
+/** Gravity direction settles over this long; braking and cornering are far quicker than that. */
+const GRAVITY_TAU = 2.5;
+let gravity = null;            // low-passed accelerometer vector, ≈ g in the phone's frame
+
+/**
+ * Horizontal linear acceleration: the accelerometer minus its slow gravity estimate, then the
+ * component perpendicular to gravity. Braking and cornering land here at full size; a pothole,
+ * which is along gravity, mostly does not. Exported for tests.
+ */
+export function horizontalAcceleration(accel, gravityEstimate) {
+    const gMag = Math.hypot(...gravityEstimate);
+    if (!(gMag > 1)) return null;
+    const gHat = gravityEstimate.map(v => v / gMag);
+    const linear = accel.map((v, i) => v - gravityEstimate[i]);
+    const along = linear[0] * gHat[0] + linear[1] * gHat[1] + linear[2] * gHat[2];
+    const horizontal = linear.map((v, i) => v - along * gHat[i]);
+    return Math.hypot(...horizontal);
+}
 const ACCEL_SMOOTHING_TAU = 0.15; // Time constant for LPF (higher = smoother)
 
 const unitSystems = {
@@ -115,9 +133,16 @@ export function destroySensorPanel() {
 // DATA INPUT HANDLERS
 // =============================================================================
 
-export function pushSpeed(timestampMs, speedMs) {
+/** Above this horizontal accuracy the fix is network-derived and Doppler speed is not available. */
+export const SPEED_TRUST_ACCURACY_M = 50;
+/** How long a speed reading stays on screen without a newer one. */
+export const SPEED_HOLD_MS = 2000;
+let speedAccuracyM = null;
+
+export function pushSpeed(timestampMs, speedMs, accuracyM = null) {
     if (!Number.isFinite(timestampMs) || !Number.isFinite(speedMs)) return;
     speedReceivedAt = Date.now();
+    speedAccuracyM = Number.isFinite(accuracyM) ? accuracyM : null;
     streams.speed.buffer.push(timestampMs, speedMs);
     streams.speed.currentValue = speedMs;
 }
@@ -129,13 +154,17 @@ export function pushAcceleration(timestampMs, accelX, accelY, accelZ) {
     if (![timestampMs, accelX, accelY, accelZ].every(Number.isFinite)) return;
     if (lastAccelTimestamp !== null && timestampMs < lastAccelTimestamp) lastAccelTimestamp = null;
     accelReceivedAt = Date.now();
-    const rawMagnitude = Math.sqrt(accelX ** 2 + accelY ** 2 + accelZ ** 2) - GRAVITY;
-
+    const accel = [accelX, accelY, accelZ];
     // Initialize filter if first run
     if (lastAccelTimestamp === null) {
         lastAccelTimestamp = timestampMs;
-        lastAccelValue = rawMagnitude;
+        gravity = accel.slice();
+        lastAccelValue = 0;
     }
+    const gDt = Math.max(0, (timestampMs - lastAccelTimestamp) / 1000);
+    const gAlpha = gDt / (GRAVITY_TAU + gDt);
+    gravity = gravity.map((g, i) => g + gAlpha * (accel[i] - g));
+    const rawMagnitude = horizontalAcceleration(accel, gravity) ?? 0;
 
     // Calculate Delta Time for the filter
     const dt = (timestampMs - lastAccelTimestamp) / 1000; // in seconds
@@ -166,9 +195,13 @@ function renderAll() {
     if (els.speedAge) els.speedAge.textContent = age(speedReceivedAt);
     if (els.accelAge) els.accelAge.textContent = age(accelReceivedAt);
     // Update Text Labels
-    els.speedValue.textContent = streams.speed.currentValue !== null && Date.now() - speedReceivedAt < 5000
-        ? speedUnits.convert(streams.speed.currentValue).toFixed(1) : '—';
-    els.speedUnit.textContent = speedUnits.label;
+    // GPS speed is already Doppler-smoothed by the chipset; holding it longer only adds lag when the car stops.
+    const speedFresh = streams.speed.currentValue !== null && Date.now() - speedReceivedAt < SPEED_HOLD_MS;
+    const speedTrusted = speedAccuracyM === null || speedAccuracyM <= SPEED_TRUST_ACCURACY_M;
+    els.speedValue.textContent = speedFresh && speedTrusted ? speedUnits.convert(streams.speed.currentValue).toFixed(1) : '—';
+    // A fix hundreds of metres wide has no Doppler speed; say so instead of showing a confident number.
+    els.speedUnit.textContent = speedFresh && !speedTrusted ? `${speedUnits.label} · fix ±${Math.round(speedAccuracyM)} m` : speedUnits.label;
+    els.speedValue.dataset.untrusted = String(speedFresh && !speedTrusted);
 
     els.accelValue.textContent = streams.acceleration.currentValue !== null && Date.now() - accelReceivedAt < 5000
         ? accelUnits.convert(streams.acceleration.currentValue).toFixed(1) : '—';

@@ -267,3 +267,20 @@ test('camera-reported lens calibration is relayed, bounded and shape-checked', a
     expect(validateDeviceState({ ...state, calibration: good })).toBe(true);
     expect(validateDeviceState({ ...state, calibration: { srcWidth: 'wide' } })).toBe(false);
 });
+
+test('every relayed command is logged with the connection that sent it', async () => {
+    // Two sessions ended today on a stop_stream nobody would own. The log said what, not who.
+    const source = await Bun.file(new URL('./index.ts', import.meta.url)).text();
+    expect(source).toMatch(/Command: \$\{data\.action\}.*wizard #\$\{connInfo\.connectionId\}, connected .*s ago/);
+});
+
+test('protections relay is bounded and drops anything that is not a flag, an enum or a short warning', async () => {
+    const dev = await client('live/stream', 'device'), wiz = await client('live/stream', 'wizard');
+    dev.send({ type: 'diagnostics', diagnostics: { versionCode: 61, deviceOwner: false, cameraPhase: 'CONNECTED', mediaPhase: 'live', sessionPhase: 'active', events: [],
+        protections: { wakeLock: true, wifiLock: false, onWifi: true, standbyBucket: 'ACTIVE', thermal: 'MODERATE',
+            warnings: ['Wi-Fi may enter power save: Wi-Fi lock not held', '<script>alert(1)</script>', 'x'.repeat(500)],
+            secretPath: '/data/user/0/com.wozway.app/files', wakeLockName: 'wozway:camera' } } });
+    const got = await wiz.wait(m => m.type === 'diagnostics');
+    expect(got.diagnostics.protections).toEqual({ wakeLock: true, wifiLock: false, onWifi: true, standbyBucket: 'ACTIVE', thermal: 'MODERATE',
+        warnings: ['Wi-Fi may enter power save: Wi-Fi lock not held'] });
+});

@@ -124,7 +124,7 @@ test('card maintenance is offered only for a settled, owned, idle camera', async
     }
     expect(storageActions(null, device, { fresh: false, idle: false, mediaIdle: true }).summary).toBe('—');
     const html = await Bun.file(new URL('../frontend/index.html', import.meta.url)).text();
-    for (const id of ['btn-sync-recordings', 'btn-delete-archived', 'btn-format-storage', 'format-confirm'])
+    for (const id of ['btn-sync-recordings', 'btn-delete-archived', 'btn-format-storage'])
         expect(html.slice(html.indexOf('<details id="device-details"'), html.indexOf('<main'))).toContain(`id="${id}"`);
 });
 test('diagnostics render every machine phase, the journal and a held setup boundary', async () => {
@@ -331,4 +331,69 @@ test('?monitor=1 spares a metered laptop link without changing anything the phon
     // Nothing in the phone or server changed for this: it is a viewer flag, not a protocol change.
     const server = await Bun.file(new URL('../index.ts', import.meta.url)).text();
     expect(server).not.toContain('monitor');
+});
+test('acceleration means braking and cornering, not potholes and not a²/2g', async () => {
+    const { horizontalAcceleration } = await import('../frontend/sensors.js');
+    const g = [0, 0, 9.81];
+    // Parked: nothing.
+    expect(horizontalAcceleration([0, 0, 9.81], g)).toBeCloseTo(0, 5);
+    // A 2 m/s² brake, phone flat: the old |a|-g formula showed 0.20; this shows 2.0.
+    expect(horizontalAcceleration([2, 0, 9.81], g)).toBeCloseTo(2, 5);
+    expect(Math.hypot(2, 0, 9.81) - 9.81).toBeCloseTo(0.2, 1);
+    // A 3 m/s² vertical bump is along gravity and does not read as driving acceleration.
+    expect(horizontalAcceleration([0, 0, 12.81], g)).toBeCloseTo(0, 5);
+    // A tilted phone (the rig reads gravity as [-0.34, -3.13, 9.26]) still resolves a brake cleanly.
+    const tilted = [-0.34, -3.13, 9.26];
+    expect(horizontalAcceleration(tilted, tilted)).toBeCloseTo(0, 5);
+    expect(horizontalAcceleration([tilted[0] + 2, tilted[1], tilted[2]], tilted)).toBeCloseTo(2, 1);
+    // No gravity estimate yet: no number, rather than a wrong one.
+    expect(horizontalAcceleration([1, 2, 3], [0, 0, 0])).toBeNull();
+});
+
+test('speed from a network fix is marked as such', async () => {
+    const { SPEED_TRUST_ACCURACY_M } = await import('../frontend/sensors.js');
+    // Observed parked under cover: accuracy 248 m, speed 4e-9. Doppler speed needs a GNSS fix.
+    expect(SPEED_TRUST_ACCURACY_M).toBe(50);
+    // An untrusted fix shows no number at all, and a reading is held only briefly after the last fix.
+    const { SPEED_HOLD_MS } = await import('../frontend/sensors.js');
+    expect(SPEED_HOLD_MS).toBeLessThanOrEqual(2000);
+    const source = await Bun.file(new URL('../frontend/sensors.js', import.meta.url)).text();
+    expect(source).toContain("speedFresh && speedTrusted ? speedUnits.convert");
+    expect(source).toContain("fix ±");
+    expect(source).toContain("dataset.untrusted");
+    const main = await Bun.file(new URL('../frontend/main.js', import.meta.url)).text();
+    expect(main).toContain('pushSpeed(now, data.location.speed, data.location.accuracy)');
+});
+test('format warns and confirms; the serial the phone demands comes from the camera, not a text box', async () => {
+    const html = await Bun.file(new URL('../frontend/index.html', import.meta.url)).text();
+    const panel = await Bun.file(new URL('../frontend/camera-panel.js', import.meta.url)).text();
+    expect(html).not.toContain('format-confirm');
+    expect(html).not.toContain('type the camera serial');
+    expect(html).not.toContain('Applies to the next session');
+    // The phone-side guard is unchanged: format_storage still carries confirm = serial.
+    expect(panel).toContain("send('format_storage', { confirm: serial })");
+    expect(panel).toContain('Erase the entire card?');
+    expect(panel).toContain('This cannot be undone');
+});
+test('GPS plausibility is speed- and accuracy-aware and self-healing (source contract)', async () => {
+    const src = await Bun.file(new URL('../frontend/main.js', import.meta.url)).text();
+    // The fixed 50 m gate with no recovery is gone.
+    expect(src).not.toContain('GPS_MAX_JUMP_METERS');
+    expect(src).toContain('GPS_MAX_SPEED_MPS * Math.max(dtSeconds, 0)');
+    expect(src).toContain('rejectedRun >= GPS_REJECTS_BEFORE_TRUST) return true');
+    // Both fixes' reported accuracy widens the gate: a 248 m fix is allowed to be 248 m off.
+    expect(src).toMatch(/lastAccuracyM.*thisAccuracyM/s);
+    // Acceptance resets the rejection streak and records when/how well we last knew where we were.
+    expect(src).toContain('gpsRejectedRun = 0; gpsAcceptedAt = Date.now(); gpsAccuracy = locationData?.accuracy ?? null;');
+});
+test('protection warnings reach the operator through the relay', async () => {
+    const { rigPhases } = await import('../frontend/management.js');
+    const line = rigPhases({ cameraPhase: 'CONNECTED', mediaPhase: 'live', sessionPhase: 'active',
+        protections: { wakeLock: true, wifiLock: false, onWifi: true, warnings: ['Wi-Fi may enter power save: Wi-Fi lock not held — expect video to stutter'], thermal: 'MODERATE' } });
+    expect(line).toContain('PROTECTION: Wi-Fi may enter power save');
+    expect(line).toContain('phone thermal MODERATE');
+    expect(rigPhases({ cameraPhase: 'IDLE', mediaPhase: 'idle', sessionPhase: 'idle', protections: { warnings: [], thermal: 'NONE' } })).not.toContain('PROTECTION');
+    // The relay itself: six discontinuities were recorded today with no way to read their cause.
+    const server = await Bun.file(new URL('../index.ts', import.meta.url)).text();
+    expect(server).toContain('safeProtections(d.protections)');
 });

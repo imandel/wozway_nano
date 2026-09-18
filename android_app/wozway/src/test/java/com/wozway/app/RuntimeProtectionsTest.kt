@@ -64,4 +64,14 @@ class RuntimeProtectionsTest {
         // A CPU wake lock still matters: the modem staying up does not keep our encoder running.
         assertTrue(cellular.copy(wakeLockHeld = false).warnings().single().contains("CPU may sleep"))
     }
+
+    /** Six false discontinuities in one afternoon: the wake lock is not owed while nothing is happening. */
+    @Test fun locksAreOwedOnlyWhileTheRigIsWorking() {
+        val idle = held(wake = false, wifi = false).copy(working = false)
+        assertEquals(emptyList<String>(), idle.warnings())
+        val busy = held(wake = false, wifi = false).copy(working = true)
+        assertEquals(2, busy.warnings().size)
+        // Deferral and thermal are reported regardless: they matter before the next session too.
+        assertTrue(idle.copy(standbyBucket = "RARE").warnings().single().contains("deferred"))
+    }
 }

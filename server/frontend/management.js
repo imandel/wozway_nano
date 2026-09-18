@@ -8,6 +8,9 @@ export function rigPhases(d) {
     if (j.available) parts.push(`capture ${j.captureState ?? '?'}`, `${j.records ?? 0} records`,
         j.owned ? 'owned' : 'unowned', `${j.uncertain ?? 0} uncertain`, `${j.pendingSync ?? 0} unarchived`);
     if (d.configurationBoundaryHeld) parts.push('SETUP BOUNDARY HELD — restart the app to start the service');
+    // What the system is doing to the rig, in the operator's words; thermal state alongside.
+    for (const w of d.protections?.warnings ?? []) parts.push(`PROTECTION: ${w}`);
+    if (d.protections?.thermal && d.protections.thermal !== 'NONE') parts.push(`phone thermal ${d.protections.thermal}`);
     for (const [label, value] of [['camera', d.cameraError], ['media', d.mediaError], ['session', d.sessionError]])
         if (value) parts.push(`${label} error: ${String(value).slice(0, 120)}`);
     return parts.join(' · ');

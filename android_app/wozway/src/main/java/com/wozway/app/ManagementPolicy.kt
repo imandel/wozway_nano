@@ -56,6 +56,7 @@ class DiagnosticRing {
      * dies with the process, which is exactly when its contents were the only evidence.
      */
     @Synchronized fun persistTo(file: java.io.File) {
+        if (store != null) { store = file; flush(); return }   // already persistent; a re-created service must not re-append
         val fresh = events.toList()
         events.clear()
         runCatching {
