@@ -70,7 +70,12 @@ test('the Caddy template proxies the console and denies removed media paths', as
     expect(caddy).not.toContain('/playback');
 
     const guide = await readFile(join(repo, 'docs', 'deploy', 'droplet.md'), 'utf8');
-    for (const step of ['ufw allow 50000:50100/udp', 'WIZARD_PUBLIC_ORIGIN', 'wss://rig.example.com',
-        'wozway-preview-backend', 'caddy validate']) expect(guide).toContain(step);
+    for (const step of ['ports:50000-50100', 'WIZARD_PUBLIC_ORIGIN', 'sslip.io', 'LIVEKIT_CONFIG',
+        'wozway-preview-backend', 'caddy validate', 'route {']) expect(guide).toContain(step);
     expect(guide).toMatch(/no VPN/i);
+    // The two failures that cost time on the real deployment are recorded, so they are not repeated.
+    expect(guide).toContain("Permission denied");            // root-only bind mounts vs image entrypoints
+    expect(guide).toMatch(/route.*block is the fix/);          // handle ordering vs LiveKit signalling
+    // Verification is a media-path join, not a port check.
+    expect(guide).toMatch(/iceConnectionState: connected/);
 });

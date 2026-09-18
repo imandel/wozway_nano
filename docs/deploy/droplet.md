@@ -1,238 +1,354 @@
 # Deploying WozWay on a droplet
 
-A complete walkthrough for putting the console, control channel and media stack on one public
-Ubuntu host. Everything is reachable over plain HTTPS/WSS: **the phone needs no VPN, no Tailscale
-and no other software besides the WozWay app.**
+Everything — console, control channel and media — on one public Ubuntu host, reachable over plain
+HTTPS/WSS. **The phone needs no VPN, no Tailscale and no software besides the WozWay app.**
 
-This guide has not been executed end to end. Commands are written against the pinned templates in
-[`server/deploy/livekit/`](../../server/deploy/livekit/README.md); review that file for resource
-limits, retention, rollback and the acceptance gates that remain open. Run the steps yourself,
-check every output, and keep secrets out of shell history and the repository.
+This guide was executed end to end on 2026-09-18 against a fresh `s-2vcpu-4gb` DigitalOcean droplet
+in `nyc3`, and every command below is the one that ran. Where the first attempt failed, the failure
+and the fix are recorded rather than smoothed over. The result was a browser joining the SFU over
+the public internet with ICE `connected`, 22 ms RTT, on a UDP host candidate.
 
 ## What runs where
 
 | Component | Where | Exposure |
 |---|---|---|
-| Caddy | host | public TCP 80/443 |
+| Caddy | host | public TCP 80/443, Let's Encrypt |
 | Bun backend + built console | host, systemd | loopback `127.0.0.1:3003`, proxied |
-| LiveKit SFU | container, host network | signaling via Caddy; media TCP 7881, UDP 50000–50100 |
-| LiveKit Egress | container | loopback RPC only, writes preview MP4s |
-| Redis | container | loopback `127.0.0.1:16379`, password |
-| TURN (in LiveKit) | container | UDP 3478, TLS TCP 5349 |
+| LiveKit SFU | container, host network | signalling via Caddy at `/rtc`; media TCP 7881, UDP 50000–50100 |
+| Redis | container, host network | loopback `127.0.0.1:16379`, password |
+| LiveKit Egress | *not deployed* | preview recording is off in this profile |
+| TURN | *not deployed* | direct UDP suffices on cellular; see §Deferred |
 
-The phone speaks WSS to `rig.<domain>` for control and WSS to `media.<domain>` for LiveKit. The
-browser console is the same origin as the control server, so no CORS or extra hostnames are needed.
+**One hostname.** Control (`/`), the console, the API and LiveKit signalling (`/rtc`) all share it.
+The phone's origin and `LIVEKIT_URL` are the same `wss://` host. The earlier design with separate
+`rig.`, `media.` and `turn.` names is unnecessary; a single name and path routing is simpler and
+was what actually worked.
 
-## 1. Size the host and storage
+## 0. No domain needed: sslip.io
 
-- 2 vCPU / 4 GB is a reasonable start for one rig, one preview job and a few viewers. The templates
-  cap Egress at 2 CPU / 3 GiB; leave OS headroom and measure before trusting a 2 GB host.
-- Preview MP4s run roughly **1 GB per hour** at the shipped 1280×640 / 2.5 Mbps profile.
-- SD masters are **~56 GB per hour at 8K30** and stay on the camera card until you sync them. Only
-  point master sync at the droplet if the disk and your bandwidth can take it; otherwise sync to a
-  local machine and keep the droplet for control, live view and previews.
-- Give previews and masters separate directories so a full preview volume cannot threaten masters.
-
-## 2. DNS and firewall
-
-Create A (and AAAA if used) records to the droplet's public IP:
+A droplet ships with a public IP and no hostname, and Let's Encrypt will not issue for a bare IP.
+The console needs HTTPS for the microphone and for WebRTC. **sslip.io** resolves
+`<a>.<b>.<c>.<d>.sslip.io` to that IP with no registration, and Let's Encrypt issues for it.
 
 ```text
-rig.example.com     -> 203.0.113.10
-media.example.com   -> 203.0.113.10
-turn.example.com    -> 203.0.113.10
+174.138.77.90        ->  https://174.138.77.90.sslip.io
 ```
+
+That is the host used throughout. To use a real domain later, point an A record at the droplet and
+change the hostname in three places: Caddyfile, `backend.env`, and `server/.env.production`.
+
+## 1. Create the host with doctl
 
 ```bash
-sudo ufw allow 22/tcp
-sudo ufw allow 80,443/tcp          # Caddy + ACME
-sudo ufw allow 7881/tcp            # LiveKit ICE/TCP
-sudo ufw allow 50000:50100/udp     # LiveKit RTP
-sudo ufw allow 3478/udp            # TURN
-sudo ufw allow 5349/tcp            # TURN TLS
-sudo ufw enable && sudo ufw status verbose
+doctl auth init                      # paste a read+write token; never into a transcript
+doctl account get
+doctl compute ssh-key list           # confirm the fingerprint matches ~/.ssh/id_ed25519.pub
+
+doctl compute droplet create wozway-rig \
+  --region nyc3 --image ubuntu-24-04-x64 --size s-2vcpu-4gb \
+  --ssh-keys <KEY_ID> --tag-name wozway --wait \
+  --format ID,Name,Status,PublicIPv4
 ```
 
-Keep 7880 (LiveKit RPC), 3003 (Bun) and 16379 (Redis) closed; they are loopback only. If the droplet
-sits behind a cloud firewall as well, mirror these rules there.
+`s-2vcpu-4gb` (~$24/mo) runs one camera, the SFU and the backend without Egress. Resize later with
+`doctl compute droplet-action resize` if you add preview recording.
 
-## 3. Install the runtimes
+**Firewall as a cloud rule, attached by tag**, so it applies to any droplet tagged `wozway`:
 
 ```bash
-sudo apt update && sudo apt install -y podman podman-compose git ca-certificates
-curl -fsSL https://bun.sh/install | bash          # then move the binary system-wide:
-sudo install -m 0755 "$HOME/.bun/bin/bun" /usr/local/bin/bun
-bun --version                                      # reference: 1.3.13
+doctl compute firewall create --name wozway-rig --tag-names wozway \
+  --inbound-rules "protocol:tcp,ports:22,address:0.0.0.0/0,address:::/0 \
+protocol:tcp,ports:80,address:0.0.0.0/0,address:::/0 \
+protocol:tcp,ports:443,address:0.0.0.0/0,address:::/0 \
+protocol:tcp,ports:7881,address:0.0.0.0/0,address:::/0 \
+protocol:udp,ports:50000-50100,address:0.0.0.0/0,address:::/0 \
+protocol:udp,ports:3478,address:0.0.0.0/0,address:::/0 \
+protocol:tcp,ports:5349,address:0.0.0.0/0,address:::/0" \
+  --outbound-rules "protocol:tcp,ports:all,address:0.0.0.0/0,address:::/0 \
+protocol:udp,ports:all,address:0.0.0.0/0,address:::/0 \
+protocol:icmp,address:0.0.0.0/0,address:::/0"
 ```
 
-Install Caddy from the official apt repository (reference: 2.10.2) and confirm `caddy version`.
-`docker compose` works in place of `podman-compose`; the templates assume Linux **host networking**.
+Keep 7880 (LiveKit RPC), 3003 (Bun) and 16379 (Redis) closed; they bind loopback only. `ufw` is
+left inactive: the cloud firewall is the single place rules live.
 
-## 4. Create users, directories and secrets
-
-The templates expect the checkout itself at `/srv/wozway-preview`, with data directories beside
-`server/`:
+## 2. Install the runtimes
 
 ```bash
-sudo useradd --system --home /srv/wozway-preview --shell /usr/sbin/nologin wozway-preview
-sudo mkdir -p /srv/wozway-preview /srv/wozway-masters /etc/wozway-preview /var/lib/wozway/{redis,turn-certs}
-sudo chown wozway-preview:wozway-preview /srv/wozway-preview /srv/wozway-masters
-sudo -u wozway-preview git clone <your-repo> /srv/wozway-preview
-sudo -u wozway-preview mkdir -p /srv/wozway-preview/{recordings,previews/files,releases}
-sudo chmod 750 /etc/wozway-preview
+ssh root@<IP>
+export DEBIAN_FRONTEND=noninteractive
+apt-get update -qq
+apt-get install -y -qq podman podman-compose git ca-certificates curl unzip \
+  debian-keyring debian-archive-keyring apt-transport-https
+curl -1sLf https://dl.cloudsmith.io/public/caddy/stable/gpg.key \
+  | gpg --dearmor -o /usr/share/keyrings/caddy-stable-archive-keyring.gpg
+curl -1sLf https://dl.cloudsmith.io/public/caddy/stable/debian.deb.txt \
+  > /etc/apt/sources.list.d/caddy-stable.list
+apt-get update -qq && apt-get install -y -qq caddy
+curl -fsSL https://bun.sh/install | bash
+install -m 0755 /root/.bun/bin/bun /usr/local/bin/bun
 ```
 
-`recordings/` is already ignored by the repository; add `previews/` and `releases/` to your ignore
-rules or keep them on a separate mount so recorded media is never committed.
+Reference versions that ran: bun 1.4.2, Caddy v2.11.4, podman 4.9.3.
 
-Generate three independent secrets and record them in your password manager:
+## 3. Users, directories, code
 
 ```bash
-openssl rand -hex 32   # WIZARD_SHARED_SECRET (the rig key you type into the phone and console)
-openssl rand -hex 32   # LIVEKIT_API_SECRET
-openssl rand -hex 32   # Redis password
+useradd --system --home /srv/wozway-preview --shell /usr/sbin/nologin wozway-preview
+mkdir -p /srv/wozway-preview /srv/wozway-masters /etc/wozway-preview /var/lib/wozway/redis
+chmod 750 /etc/wozway-preview
 ```
 
-The LiveKit API key can be any short identifier (for example `wozway`). Never reuse the API secret
-as the rig key.
+The code was **rsynced from the working tree**, not cloned, because the deployed revision was ahead
+of the remote and nothing gets pushed without review. From the repository root on your machine:
+
+```bash
+rsync -az --delete \
+  --exclude .jj --exclude .git --exclude node_modules --exclude dist --exclude .DS_Store \
+  --exclude android_app --exclude experiments \
+  --exclude recordings --exclude previews --exclude releases \
+  --exclude .env.local --exclude .env.production --exclude '*.apk' \
+  --exclude wizbots/.venv --exclude __pycache__ \
+  ./ root@<IP>:/srv/wozway-preview/
+```
+
+2.4 MB lands. No APKs, no recordings, no env files: check with `du -sh` before trusting it.
+
+## 4. Secrets — generated on the host, never printed
+
+```bash
+cd /etc/wozway-preview && umask 077
+openssl rand -hex 24 > rig-key          # WIZARD_SHARED_SECRET: typed into phone and console
+openssl rand -hex 32 > livekit-secret   # LIVEKIT_API_SECRET
+openssl rand -hex 24 > redis-password
+```
+
+Read them back with `cat` only on the host. The rig key is 48 hex characters, which satisfies the
+16–512 validator. Never reuse the LiveKit secret as the rig key.
 
 ## 5. Render the private configuration
 
+`HOST` is the sslip.io name. Everything is rendered from the three secret files.
+
 ```bash
-cd /path/to/wozway_nano/server/deploy/livekit
-sudo cp livekit.example.yaml   /etc/wozway-preview/livekit.yaml
-sudo cp egress.example.yaml    /etc/wozway-preview/egress.yaml
-sudo cp redis.example.conf     /etc/wozway-preview/redis.conf
-sudo cp backend.example.env    /etc/wozway-preview/backend.env
-sudo chmod 600 /etc/wozway-preview/*
-sudo -e /etc/wozway-preview/livekit.yaml   # replace every REPLACE_* value and REPLACE_DOMAIN
-```
+HOST=<IP>.sslip.io
+RIG=$(cat rig-key); LK=$(cat livekit-secret); RP=$(cat redis-password)
 
-Repeat for `egress.yaml`, `redis.conf` and `backend.env`. The Redis password and LiveKit API
-key/secret must match across all three services. In `backend.env` set at least:
+cat > livekit.yaml <<EOF
+port: 7880
+bind_addresses: [127.0.0.1]
+log_level: info
+rtc:
+  tcp_port: 7881
+  port_range_start: 50000
+  port_range_end: 50100
+  use_external_ip: true
+redis:
+  address: 127.0.0.1:16379
+  password: $RP
+keys:
+  wozway: $LK
+room:
+  empty_timeout: 300
+  enabled_codecs:
+    - mime: video/h264
+      fmtp_line: level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42001f
+    - mime: audio/opus
+EOF
 
-```text
+cat > backend.env <<EOF
 WIZARD_SERVER_HOST=127.0.0.1
 WIZARD_SERVER_PORT=3003
-WIZARD_SHARED_SECRET=<rig key>
-WIZARD_PUBLIC_ORIGIN=https://rig.example.com
-LIVEKIT_URL=wss://media.example.com          # what phones and browsers dial
-LIVEKIT_API_URL=http://127.0.0.1:7880        # backend-only RPC
-LIVEKIT_EGRESS_ENABLED=1
-```
-
-`WIZARD_PUBLIC_ORIGIN` must be the exact console origin; library playback cookies and compatibility
-requests are checked against it.
-
-Write the Compose environment file:
-
-```bash
-sudo tee /etc/wozway-preview/stack.env >/dev/null <<'EOF'
-WOZ_PRIVATE_CONFIG=/etc/wozway-preview
-WOZ_REDIS_DATA=/var/lib/wozway/redis
-WOZ_PREVIEW_DATA=/srv/wozway-preview/previews
-WOZ_TURN_CERTS=/var/lib/wozway/turn-certs
+WIZARD_SHARED_SECRET=$RIG
+WIZARD_PUBLIC_ORIGIN=https://$HOST
+LIVEKIT_URL=wss://$HOST
+LIVEKIT_API_URL=http://127.0.0.1:7880
+LIVEKIT_API_KEY=wozway
+LIVEKIT_API_SECRET=$LK
+LIVEKIT_EGRESS_ENABLED=0
+RECORDINGS_PATH=/srv/wozway-preview/recordings
+MASTER_RECORDINGS_PATH=/srv/wozway-masters
+PREVIEW_RECORDINGS_PATH=/srv/wozway-preview/previews
+DEVICE_RELEASES_PATH=/srv/wozway-preview/releases
 EOF
-sudo chmod 600 /etc/wozway-preview/stack.env
 ```
 
-Egress writes `/out/files/preview-<uuid>.mp4`, so `PREVIEW_RECORDINGS_PATH` must be exactly the host
-directory mounted as `/out`. Confirm the container UID can write `files/` and the backend user can
-read it before the first real capture.
+Two things in that LiveKit config are deliberate:
 
-## 6. Start the media stack
+- **No `webhook:` block.** The backend's `/hooks/livekit` exists only to reconcile Egress preview
+  jobs and answers `503 Egress not configured` when Egress is off. With the block present, LiveKit
+  retried every event five times and logged `failed to send webhook` forever. Not a fault, but noise
+  that hides real ones. Add the block back only when you deploy Egress.
+- **No `turn:` block.** TURN needs a TLS certificate mounted into the container; direct UDP through
+  the open port range worked on cellular without it. See §Deferred.
+
+## 6. Start Redis and LiveKit
+
+The templates in `server/deploy/livekit/` bind-mount root-only config files into the containers.
+**That failed here**: the images' entrypoints drop privileges and could not read `chmod 600` files
+(`Fatal error, can't open config file '/etc/redis.conf': Permission denied`), and `--user 0:0` did not
+help. Pass configuration by argument and environment instead, which is what these commands do:
 
 ```bash
-cd /path/to/wozway_nano/server/deploy/livekit
-sudo podman-compose --env-file /etc/wozway-preview/stack.env -f compose.yaml --profile migration up -d
-sudo podman ps
-sudo podman logs wozway-preview_livekit_1 | tail -20
+RP=$(cat /etc/wozway-preview/redis-password)
+podman run -d --name wozway-redis --network host --restart always \
+  docker.io/library/redis:7.4.6-alpine \
+  redis-server --port 16379 --bind 127.0.0.1 --requirepass "$RP" --appendonly no --save ""
+
+podman run -d --name wozway-livekit --network host --restart always \
+  -e LIVEKIT_CONFIG="$(cat /etc/wozway-preview/livekit.yaml)" \
+  docker.io/livekit/livekit-server:v1.13.7
+
+sleep 6
+podman ps --format '{{.Names}} {{.Status}}'
+curl -s -o /dev/null -w 'livekit http: %{http_code}\n' http://127.0.0.1:7880/     # 200
+podman logs wozway-livekit 2>&1 | grep 'found external IP'                         # your public IP
 ```
 
-Resolve and record the image digests for your architecture; the tags are version-pinned but not
-digest-locked, and the digest quoted in the template notes is ARM64.
+Redis runs without persistence (`--save ""`): LiveKit uses it for node state only, and nothing worth
+keeping lives there. Do not be alarmed that `ss -lun` shows no UDP sockets in 50000–50100 at rest;
+LiveKit binds them per connection.
 
 ## 7. Build and run the backend
 
+The console is built **on the host** so its baked-in control URL is this host's:
+
 ```bash
 cd /srv/wozway-preview/server
-sudo -u wozway-preview bun install --frozen-lockfile
-sudo -u wozway-preview bun run typecheck && sudo -u wozway-preview bun test
-sudo -u wozway-preview bun run build      # emits server/dist for Caddy
-sudo cp deploy/livekit/wozway-preview-backend.service.example \
-        /etc/systemd/system/wozway-preview-backend.service
-sudo -e /etc/systemd/system/wozway-preview-backend.service   # check paths and EnvironmentFile
-sudo systemctl daemon-reload && sudo systemctl enable --now wozway-preview-backend
-curl -fsS http://127.0.0.1:3003/health
+printf 'VITE_SENSOR_SERVER_URL=wss://%s\n' "$HOST" > .env.production
+bun install --frozen-lockfile
+bun run build
+grep -o 'wss://[a-z0-9.]*sslip.io' dist/assets/*.js | head -1     # must print your host
+
+mkdir -p /srv/wozway-preview/{recordings,previews/files,releases}
+cat > /etc/systemd/system/wozway-preview-backend.service <<'EOF'
+[Unit]
+Description=Wozway rig backend
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+WorkingDirectory=/srv/wozway-preview/server
+EnvironmentFile=/etc/wozway-preview/backend.env
+ExecStart=/usr/local/bin/bun index.ts
+Restart=always
+RestartSec=3
+NoNewPrivileges=true
+ProtectSystem=strict
+ReadWritePaths=/srv/wozway-preview /srv/wozway-masters
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target
+EOF
+systemctl daemon-reload && systemctl enable --now wozway-preview-backend
+systemctl is-active wozway-preview-backend                                          # active
+curl -s -o /dev/null -w 'backend: %{http_code}\n' http://127.0.0.1:3003/health      # 200
 ```
 
-Run exactly one backend process against a preview journal; journal locking is not multi-process.
-
-## 8. Publish it with Caddy
-
-Merge `Caddyfile.example` into `/etc/caddy/Caddyfile` (do not overwrite an existing config), set
-`WOZ_DOMAIN`, confirm the static root is `/srv/wozway-preview/server/dist`, then:
+## 8. Caddy: one host, ordered routing
 
 ```bash
-sudo caddy validate --config /etc/caddy/Caddyfile
-sudo systemctl reload caddy
-curl -fsS https://rig.example.com/health
+cat > /etc/caddy/Caddyfile <<EOF
+$HOST {
+	# route: evaluate in this order, not by matcher specificity. LiveKit first, or the generic
+	# WebSocket matcher below captures its signalling socket and hands it to the wrong server.
+	route {
+		@livekit path /rtc /rtc/* /twirp/*
+		reverse_proxy @livekit 127.0.0.1:7880
+
+		@ws {
+			header Connection *Upgrade*
+			header Upgrade websocket
+		}
+		reverse_proxy @ws 127.0.0.1:3003
+
+		@backend path /api/* /health /status /hooks/livekit
+		reverse_proxy @backend 127.0.0.1:3003
+
+		@private path /recordings /recordings/* /hooks/* /live/* /*/whep /*/whip
+		respond @private "Not Found" 404
+
+		root * /srv/wozway-preview/server/dist
+		try_files {path} /index.html
+		file_server
+	}
+	# No access logging: the browser WS upgrade carries the rig key in its query.
+}
+EOF
+caddy validate --config /etc/caddy/Caddyfile
+systemctl restart caddy
+sleep 8
+curl -s -o /dev/null -w 'https: %{http_code}\n' https://$HOST/health                # 200
+echo | openssl s_client -connect $HOST:443 -servername $HOST 2>/dev/null \
+  | openssl x509 -noout -issuer -dates                                              # Let's Encrypt
 ```
 
-The template proxies WebSocket upgrades and `/api/*` to the backend, serves the built console, and
-returns 404 for `/recordings*` and removed hook paths. Access logging stays off because browser
-WebSocket upgrades carry the rig key in the query string; if you enable logs, strip query strings
-and `Authorization`/`Cookie` first.
-
-**TURN certificate.** LiveKit reads `fullchain.pem` / `privkey.pem` for `turn.<domain>` from
-`WOZ_TURN_CERTS`. Add a `turn.example.com` site to Caddy so it obtains that certificate, then copy
-the pair into `/var/lib/wozway/turn-certs` and restart the LiveKit container whenever it renews (a
-small systemd timer is enough). If you skip TURN, set `turn.enabled: false` and accept that some
-restrictive networks will fail to connect.
+**The `route` block is the fix that mattered.** The first Caddyfile used plain `handle` blocks and
+Caddy sorted them by matcher specificity: the header-based WebSocket matcher won over the `/rtc`
+path matcher, so LiveKit's signalling socket at `/rtc/v1` was proxied to the Bun backend and
+closed at once. Control worked, the console loaded, and the viewer silently failed. `route` makes
+the order explicit.
 
 ## 9. Point the phone at it — no VPN
 
 In the WozWay app, stop the service and open **Rig setup**:
 
-- **Server**: `wss://rig.example.com` (a bare host is also accepted and assumes WSS)
-- **Rig key**: the `WIZARD_SHARED_SECRET` value
+- **Server**: `wss://<IP>.sslip.io`
+- **Rig key**: the contents of `/etc/wozway-preview/rig-key`
 - **Camera serial**: the full X5 serial
 - **Stream path**: `live/stream`
 
-Grant microphone, location and Bluetooth permissions, then start the service. Release builds require
-a secure origin, so plain `ws://` is rejected outside debug builds. Open `https://rig.example.com`,
-enter the same rig key in **Setup**, and the header should report the phone as connected.
+Start the service. Open `https://<IP>.sslip.io`, enter the same rig key under **Setup → Control**,
+and the header should report the phone connected. If a fixed ADB port was pinned during bench
+testing (`adb tcpip 5555`), revert it with `adb usb`; nothing in production depends on ADB.
 
-Nothing in the app or backend requires a mesh VPN, a private IP range or a specific hostname. The one
-VPN-aware behavior is deliberate: master sync refuses to run while a VPN is active, so that a "direct
-unmetered Wi-Fi" transfer cannot silently tunnel elsewhere. With no VPN installed, that check simply
-passes.
+Nothing in the app or backend requires a mesh VPN, a private IP range or a specific hostname.
+`server/deploy.test.ts` asserts that no such literals ship.
 
-## 10. Verify before trusting it
+## 10. Verify the media path, not the port
+
+A wedged SFU answers HTTP 200 while accepting no media; this was observed three times on a bench
+binary. The check that means something is a browser actually joining:
 
 ```bash
-curl -fsS https://rig.example.com/health
-curl -s -o /dev/null -w '%{http_code}\n' https://rig.example.com/api/viewer-credentials?stream=live/stream   # 401
-curl -s -o /dev/null -w '%{http_code}\n' -H "Authorization: Bearer <rig key>" \
-     'https://rig.example.com/api/viewer-credentials?stream=live/stream'                                      # 200
+curl -fsS https://$HOST/health
+curl -s -o /dev/null -w '%{http_code}\n' "https://$HOST/api/viewer-credentials?stream=live/stream"   # 401
+curl -s -o /dev/null -w '%{http_code}\n' -H "Authorization: Bearer $(cat /etc/wozway-preview/rig-key)" \
+  "https://$HOST/api/viewer-credentials?stream=live/stream"                                          # 200
 ```
 
-Then, on the real devices: connect the camera, **Start session**, confirm SD recording is reported,
-**Join view** and check that frames are fresh, hold **Talk** and listen on the phone, send a TTS
-phrase, **End session**, and confirm the preview and its log appear under **Recordings**. Audible
-audio, cellular operation, handover and endurance are still unqualified — see the
-[acceptance checkpoint](../migration/acceptance.md).
+Then in a browser: open the console, enter the rig key, and it joins the room on its own — **do not
+also press Join view**, which would leave it again. Confirm `Viewer connected`. From DevTools, an
+`RTCPeerConnection` should reach `iceConnectionState: connected` with a `udp`/`host` remote
+candidate; on the reference run this took under 5 s with 22 ms RTT.
+
+Then on the real devices: connect the camera, **Start session**, confirm SD recording, watch frames
+arrive, hold **Talk**, send a TTS phrase, **End session**. Repeat on cellular. See the
+[acceptance checkpoint](../migration/acceptance.md) for what has and has not been qualified.
 
 ## 11. Operate it
 
-- **Upgrades**: end the session first, then `git pull`, `bun install --frozen-lockfile`, `bun test`,
-  `bun run build`, restart the backend unit. Media containers are separately version-pinned.
-- **Stopping**: finalize recordings before stopping the stack; an Egress crash can leave a partial
-  MP4. Never use `compose down -v`, prune volumes or clear Redis as a rollback.
-- **Backups**: back up the preview journal together with the preview directory, plus
-  `/etc/wozway-preview` secrets. Masters are the archival copy — keep them off the droplet too.
-- **Capacity**: the preview journal is bounded at 512 publication attempts. Before reaching it, stop
-  the stream, verify Egress jobs are terminal, archive the preview directory and journal, and point
-  `PREVIEW_RECORDINGS_PATH` at a fresh directory. Nothing is deleted automatically.
-- **Logs**: `journalctl -u wozway-preview-backend` and `podman logs`. Do not paste rig keys,
-  Authorization headers or control WebSocket query strings into issues.
+- **Upgrades**: end the session first; rsync as in §3; `bun install --frozen-lockfile && bun test
+  && bun run build`; `systemctl restart wozway-preview-backend`. Containers are version-pinned and
+  restarted separately.
+- **Logs**: `journalctl -u wozway-preview-backend`, `podman logs wozway-livekit`. Console-side faults
+  (reception and script errors) are at `GET /api/viewer-faults` with the rig key; they are memory
+  only and reset with the backend.
+- **Restarts**: all three units are `restart always`/`Restart=always`, so a reboot brings the stack
+  back. Caddy renews the certificate itself.
+- **Do not** paste rig keys, Authorization headers or control WebSocket query strings into issues.
+- **Delete**: `doctl compute droplet delete wozway-rig` and `doctl compute firewall delete <id>`.
+  Nothing archival lives on this host in this profile.
+
+## Deferred — not in this profile
+
+- **Egress preview recording.** Off (`LIVEKIT_EGRESS_ENABLED=0`, no container). Add the container
+  from `server/deploy/livekit/compose.yaml`, set the env to `1`, restore the `webhook:` block, and
+  budget ~1 GB/hour of disk. Needs the 8 GB tier.
+- **TURN.** Needs a certificate for `turn.<domain>` mounted at `/etc/turn-certs`; sslip.io works
+  for that too, but it was not needed for cellular and adds a moving part. Add it if a viewer on a
+  restrictive network (corporate Wi-Fi, some hotel captive portals) cannot connect.
+- **Master sync to the droplet.** 8K masters are ~56 GB/hour; this disk is 80 GB. Sync to a local
+  machine instead, as the phone's Wi-Fi-only sync rule already intends.
+- **A real domain.** Cosmetic. Three edits, listed in §0.
