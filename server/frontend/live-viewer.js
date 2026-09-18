@@ -41,7 +41,9 @@ export function previewMessage({ key, connected, phonePresent, age, hidden = fal
     if (age >= 2) return `Video stale · ${Math.floor(age)}s · SD independent`;
     return '';
 }
-export function createLiveViewer({ root, auxiliaryRoot = root, video, stream = 'live/stream', RoomClass = Room, acquireMicrophone = createLocalAudioTrack, renderer = createPackedViewer }) {
+export const monitorOnly = (search = globalThis.location?.search ?? '') => new URLSearchParams(search).get('monitor') === '1';
+
+export function createLiveViewer({ root, auxiliaryRoot = root, video, stream = 'live/stream', RoomClass = Room, acquireMicrophone = createLocalAudioTrack, renderer = createPackedViewer, monitor = monitorOnly() }) {
     // Disposal can run after the page is gone; never throw while tearing down.
     const tabHidden = () => typeof document !== 'undefined' && document.hidden === true;
     const el = id => root.querySelector(`#${id}`) || auxiliaryRoot.querySelector(`#${id}`);
@@ -104,7 +106,7 @@ export function createLiveViewer({ root, auxiliaryRoot = root, video, stream = '
     function watchForMissingVideo() {
         if (videoWatch) clearInterval(videoWatch);
         videoWatch = setInterval(() => {
-            if (disposed || room?.state !== ConnectionState.Connected || !phonePresent) { videoMissingSince = null; return; }
+            if (disposed || monitor || room?.state !== ConnectionState.Connected || !phonePresent) { videoMissingSince = null; return; }
             if (selectedVideo) { videoMissingSince = null; return; }
             videoMissingSince ??= Date.now();
             const missingFor = Date.now() - videoMissingSince;
@@ -257,6 +259,12 @@ export function createLiveViewer({ root, auxiliaryRoot = root, video, stream = '
             joining.on(RoomEvent.TrackSubscribed, (track, publication, participant) => {
                 if (!active() || room !== joining || participant.identity !== 'phone') return;
                 updateTalkAvailability();
+                if (track.kind === Track.Kind.Video && monitor) {
+                    // Drop it straight back; the publication's existence is what we watch instead.
+                    publication.setSubscribed(false).catch(() => {});
+                    paintReceive(null, 'monitor mode · video not pulled to this laptop');
+                    return;
+                }
                 if (track.kind === Track.Kind.Video) {
                     if (selectedVideo) selectedVideo.detach(video);
                     selectedVideo = track; track.attach(video); video.muted = true;
@@ -282,6 +290,13 @@ export function createLiveViewer({ root, auxiliaryRoot = root, video, stream = '
             joining.on(RoomEvent.TrackSubscriptionFailed, () => { if (active()) error('A media track could not be subscribed. Talk released; rejoin or check the publisher.'); });
             joining.on(RoomEvent.ParticipantConnected, participant => { if (active() && participant.identity === 'phone') { phonePresent = true; updateTalkAvailability(); } });
             joining.on(RoomEvent.ParticipantDisconnected, participant => { if (active() && participant.identity === 'phone') { phonePresent = false; updateTalkAvailability(); status('Phone upload offline'); } });
+            joining.on(RoomEvent.TrackUnpublished, (publication, participant) => {
+                if (!active() || !monitor || participant.identity !== 'phone' || publication.kind !== Track.Kind.Video) return;
+                const fault = 'Phone stopped publishing video · SD unaffected';
+                receiveFaults.unshift({ at: Date.now(), fault, detail: 'monitor mode · publication gone' }); paintFaultLog(); paintReceive(fault);
+                fetch('/api/viewer-faults', { method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${key}` },
+                    body: JSON.stringify({ fault, detail: 'monitor mode · publication gone', stream }) }).catch(() => {});
+            });
             for (const event of [RoomEvent.TrackPublished, RoomEvent.TrackUnpublished, RoomEvent.TrackMuted, RoomEvent.TrackUnmuted]) {
                 joining.on(event, () => { if (active()) updateTalkAvailability(); });
             }

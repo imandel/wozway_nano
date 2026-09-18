@@ -59,6 +59,8 @@ class WozwayService : Service() {
         private const val CHANNEL = "wozway"
         private const val NOTIFICATION_ID = 1
         private const val TAG = "WozwayService"
+        /** Upper bound on any management job holding the lease; an install is the slowest. */
+        private const val MANAGEMENT_TIMEOUT_MS = 10 * 60_000L
         private val configurationBoundary = ExclusiveBoundary()
         private val diagnostics = DiagnosticRing()
         @Volatile private var instance: WozwayService? = null
@@ -145,6 +147,8 @@ class WozwayService : Service() {
 
     override fun onCreate() {
         super.onCreate()
+        // First thing: the event ring must outlive this process, or a road failure leaves no record.
+        diagnostics.persistTo(java.io.File(filesDir, "diagnostic-ring.log"))
         ownsConfigurationBoundary = configurationBoundary.enter()
         if (!ownsConfigurationBoundary) {
             // A previously queued Android start can arrive after onDestroy but before its
@@ -426,9 +430,16 @@ class WozwayService : Service() {
     }
 
     private fun manage(command: Command) {
-        if (!management.enter()) return
+        if (!management.enter()) {
+            Log.w(TAG, "Management busy; refused ${command.action}")
+            diagnostics.add("management_refused")
+            managementResult(command.action, "refused", "management_busy")
+            return
+        }
         managementJob = scope.launch(start = kotlinx.coroutines.CoroutineStart.LAZY) {
             var staged: AppUpdater.Staged? = null
+            // Installs legitimately take a while; nothing legitimately takes longer than this.
+            val watchdog = launch { delay(MANAGEMENT_TIMEOUT_MS); Log.w(TAG, "Management timed out: ${command.action}"); managementJob?.cancel() }
             try {
                 if (command == Command.CollectDiagnostics) {
                     val info = JSONObject().put("versionCode", packageManager.getPackageInfo(packageName, 0).longVersionCode)
@@ -491,6 +502,7 @@ class WozwayService : Service() {
                 installing = false
                 managementResult(command.action, "refused", "safety_or_operation_failed")
             } finally {
+                watchdog.cancel()
                 staged?.file?.delete()
                 if (!installing) { installToken = null; management.leave() }
             }

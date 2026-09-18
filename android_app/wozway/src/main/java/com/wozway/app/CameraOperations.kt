@@ -105,6 +105,7 @@ class CameraOperations(private val context: Context, private val scope: Coroutin
     }
     @Synchronized fun connected() { sentRecords.clear(); publish() }
     @Synchronized fun reject(message: String) { error = message; publish() }
+    private companion object { const val TRANSIENT_REFUSAL = ": camera disconnected or busy" }
     private fun idleMedia() = requireMediaReleased()
     fun handle(command: Command) {
         if (command == Command.CancelIngest) {
@@ -187,12 +188,13 @@ class CameraOperations(private val context: Context, private val scope: Coroutin
                 else -> error("Not a camera operation")
             }
         }
-        if (!accepted) reject("${command.action}: camera disconnected or busy") else { error = null; publish() }
+        if (!accepted) reject("${command.action}$TRANSIENT_REFUSAL") else { error = null; publish() }
     }
 
     @Synchronized private fun publish() {
         val b = book?.state?.value
         val h = b?.health
+        if (error?.endsWith(TRANSIENT_REFUSAL) == true && h != null && System.currentTimeMillis() - h.sampledAt < 15_000) error = null
         val health = h?.let { JSONObject().put("serial", it.serial).put("firmware", it.firmware)
             .put("capture", it.capture.name).put("sampledAt", it.sampledAt).put("batteryPercent", it.batteryPercent)
             .put("charging", it.charging).put("storageState", it.storageState).put("freeBytes", it.freeBytes)

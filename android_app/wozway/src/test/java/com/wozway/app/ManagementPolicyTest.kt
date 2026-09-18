@@ -86,3 +86,44 @@ class ManagementPolicyTest {
         assertTrue(boundary.enter())
     }
 }
+
+class DiagnosticRingPersistenceTest {
+    /**
+     * On the road the session ended at 14:48 and the only record was a memory ring inside a
+     * process nobody could ask. The ring now outlives the process; a restart reads it back.
+     */
+    @Test fun eventsSurviveAProcessRestart() {
+        val file = java.io.File.createTempFile("ring", ".log").also { it.deleteOnExit() }
+        val first = DiagnosticRing()
+        first.add("service_started")                 // recorded before persistence attached
+        first.persistTo(file)
+        first.add("discontinuity_camera_lost")
+        first.add("not_an_allowed_event")            // never stored, before or after persistence
+
+        val second = DiagnosticRing()                // a fresh process
+        second.persistTo(file)
+        assertEquals(listOf("service_started", "discontinuity_camera_lost"), second.snapshot().map { it.event })
+
+        // Entries recorded before the file attaches are kept and ordered after what was on disk.
+        val third = DiagnosticRing()
+        third.add("management_refused")
+        third.persistTo(file)
+        assertEquals(listOf("service_started", "discontinuity_camera_lost", "management_refused"), third.snapshot().map { it.event })
+    }
+
+    @Test fun aCorruptOrForeignFileYieldsNothingRatherThanTrustedHistory() {
+        val file = java.io.File.createTempFile("ring", ".log").also { it.deleteOnExit() }
+        file.writeText("garbage\n123 rm_rf_everything\nnot-a-number service_started\n456 service_stopped\n")
+        val ring = DiagnosticRing()
+        ring.persistTo(file)
+        assertEquals(listOf("service_stopped"), ring.snapshot().map { it.event })
+    }
+
+    @Test fun theRingStaysBoundedOnDisk() {
+        val file = java.io.File.createTempFile("ring", ".log").also { it.deleteOnExit() }
+        val ring = DiagnosticRing(); ring.persistTo(file)
+        repeat(300) { ring.add("management_completed") }
+        assertEquals(128, ring.snapshot().size)
+        assertEquals(128, file.readLines().count { it.isNotBlank() })
+    }
+}

@@ -317,3 +317,18 @@ test('the operator hears about a filling card while there is still time to act',
     // Unknown remaining time is not a warning: absence of data is not evidence of a full card.
     expect(sessionHint(device, flags, { ownedId: 'x', health: { capture: 'RECORDING' } })).toBe('Recording this session');
 });
+test('?monitor=1 spares a metered laptop link without changing anything the phone does', async () => {
+    const { monitorOnly } = await import('../frontend/live-viewer.js');
+    expect(monitorOnly('?monitor=1')).toBe(true);
+    expect(monitorOnly('?monitor=0')).toBe(false);
+    expect(monitorOnly('')).toBe(false);
+    const source = await Bun.file(new URL('../frontend/live-viewer.js', import.meta.url)).text();
+    // Video is dropped on the viewer side only: the publication is what gets watched instead.
+    expect(source).toContain('publication.setSubscribed(false)');
+    expect(source).toContain("'Phone stopped publishing video · SD unaffected'");
+    // The self-healing rejoin must not treat deliberate non-subscription as a fault to repair.
+    expect(source).toMatch(/if \(disposed \|\| monitor \|\|/);
+    // Nothing in the phone or server changed for this: it is a viewer flag, not a protocol change.
+    const server = await Bun.file(new URL('../index.ts', import.meta.url)).text();
+    expect(server).not.toContain('monitor');
+});

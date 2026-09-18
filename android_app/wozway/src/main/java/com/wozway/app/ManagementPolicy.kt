@@ -49,6 +49,28 @@ class ExclusiveBoundary {
 class DiagnosticRing {
     data class Entry(val at: Long, val event: String)
     private val events = ArrayDeque<Entry>()
+    @Volatile private var store: java.io.File? = null
+
+    /**
+     * Persist from here on, and reload what a previous process recorded first. A memory-only ring
+     * dies with the process, which is exactly when its contents were the only evidence.
+     */
+    @Synchronized fun persistTo(file: java.io.File) {
+        val fresh = events.toList()
+        events.clear()
+        runCatching {
+            file.takeIf { it.exists() }?.readLines()?.takeLast(128)?.forEach { line ->
+                val at = line.substringBefore(' ').toLongOrNull() ?: return@forEach
+                val event = line.substringAfter(' ', "")
+                if (event in ALLOWED) events.addLast(Entry(at, event))
+            }
+        }
+        fresh.forEach { events.addLast(it) }
+        while (events.size > 128) events.removeFirst()
+        store = file
+        flush()
+    }
+    private fun flush() { runCatching { store?.writeText(events.joinToString("\n") { "${it.at} ${it.event}" } + "\n") } }
     companion object {
         /**
          * Named discontinuities: moments the rig did not transition through but discovered
@@ -64,6 +86,7 @@ class DiagnosticRing {
         if (event !in ALLOWED) return
         if (events.size == 128) events.removeFirst()
         events.addLast(Entry(System.currentTimeMillis(), event))
+        flush()
     }
     @Synchronized fun snapshot() = events.toList()
 }
