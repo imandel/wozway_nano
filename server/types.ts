@@ -144,6 +144,8 @@ export interface DeviceState {
   streamStartTime?: number | null;  // Epoch ms for this publication's first delivered camera frame
   cameraTimestampMs?: number;       // Camera clock sync anchor
   micRoute?: 'phone' | 'bluetooth' | 'wired';
+  /** Roll and pitch of the camera itself, from its own IMU: the phone's is on a different mount. */
+  cameraOrientation?: { rollDegrees: number; pitchDegrees: number; samples: number; layout?: string | null };
   /** The camera's own per-lens calibration and sensor-to-preview crop, when it reports them. */
   calibration?: {
     offsetV1?: string | null; offsetV2?: string | null; offsetV3?: string | null; offsetV6?: string | null;

@@ -30,6 +30,17 @@ export function validCalibration(c: any): boolean {
     return true;
 }
 
+/** The camera's own roll/pitch, in degrees, with the sample count that produced it. */
+export function validCameraOrientation(o: any): boolean {
+    if (o === undefined || o === null) return true;
+    if (!object(o)) return false;
+    const angle = (x: unknown) => typeof x === 'number' && Number.isFinite(x) && Math.abs(x) <= 360;
+    if (!angle(o.rollDegrees) || !angle(o.pitchDegrees)) return false;
+    if (!(Number.isSafeInteger(o.samples) && o.samples >= 0)) return false;
+    if (!(o.layout === null || o.layout === undefined || (typeof o.layout === 'string' && /^[0-9a-z+]{1,16}$/.test(o.layout)))) return false;
+    return true;
+}
+
 export function validateDeviceState(v: any): v is DeviceState {
     return object(v) && v.type === 'device_state' &&
         ['disconnected','connecting','connected','waking_up','shutting_down','shutdown'].includes(v.camera) &&
@@ -38,6 +49,7 @@ export function validateDeviceState(v: any): v is DeviceState {
         (v.cameraTimestampMs === undefined || (finite(v.cameraTimestampMs) && v.cameraTimestampMs >= 0)) &&
         (v.micRoute === undefined || ['phone', 'bluetooth', 'wired'].includes(v.micRoute)) &&
         validCalibration(v.calibration) &&
+        validCameraOrientation(v.cameraOrientation) &&
         (v.session === undefined || ['idle','starting','active','ending','error'].includes(v.session)) &&
         (v.masterRecordingId === undefined || typeof v.masterRecordingId === 'string' && /^[a-f0-9-]{36}$/.test(v.masterRecordingId)) &&
         battery(v.cameraBattery) && battery(v.phoneBattery) && (v.error === undefined || typeof v.error === 'string');

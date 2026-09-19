@@ -3,6 +3,8 @@ package com.wozway.app
 import com.wozway.camera.CameraSession
 import com.wozway.camera.PreviewFrame
 import android.util.Log
+import com.wozway.camera.CameraImu
+import com.wozway.camera.CameraOrientation
 import com.wozway.camera.FrameShape
 import com.wozway.camera.PreviewCalibration
 import com.wozway.camera.PreviewFrameType
@@ -44,7 +46,12 @@ class Streaming(
         /** The camera's own lens calibration and sensor-to-preview crop, as reported for this stream. */
         val calibration: PreviewCalibration? = null,
         /** First-look shape of a payload we do not parse yet, such as the camera's IMU frames. */
-        val frameShape: FrameShape? = null)
+        val frameShape: FrameShape? = null,
+        /** The camera's own horizon, derived from its inertial frames. Null until it settles. */
+        val cameraOrientation: CameraLevel? = null)
+
+    /** Roll and pitch of the camera itself, in degrees, with the evidence behind them. */
+    data class CameraLevel(val rollDegrees: Double, val pitchDegrees: Double, val samples: Long, val layout: String?)
     private class Attempt {
         lateinit var job: Job
         var publisher: Publisher? = null
@@ -57,6 +64,25 @@ class Streaming(
     private var active: Attempt? = null
     private val mutableState = MutableStateFlow(State("idle"))
     val state = mutableState.asStateFlow()
+
+    private val orientation = CameraOrientation()
+    @Volatile private var lastOrientationPublish = 0L
+
+    /**
+     * Camera inertial frames. Undecodable payloads fall through to the shape probe rather than
+     * being discarded, so an unrecognised packing still reports what it looks like.
+     */
+    private fun inertial(frame: PreviewFrame) {
+        val samples = CameraImu.decode(frame.data, frame.cameraTimestampMs)
+        if (samples.isEmpty()) { shapeProbe(frame); return }
+        for (sample in samples) orientation.accept(sample)
+        val now = System.currentTimeMillis()
+        if (now - lastOrientationPublish < ORIENTATION_PUBLISH_MS) return
+        lastOrientationPublish = now
+        val rollPitch = orientation.rollPitchDegrees() ?: return
+        mutableState.value = mutableState.value.copy(
+            cameraOrientation = CameraLevel(rollPitch.first, rollPitch.second, orientation.samples, CameraImu.identifiedLayout))
+    }
 
     private val shapeCounts = java.util.concurrent.ConcurrentHashMap<PreviewFrameType, java.util.concurrent.atomic.AtomicInteger>()
     private val shapeSizes = java.util.concurrent.ConcurrentHashMap<PreviewFrameType, MutableList<Int>>()
@@ -174,6 +200,7 @@ class Streaming(
                 }
                 val preview = session.openPreview(object : PreviewSink {
                     override fun onFrame(frame: PreviewFrame) {
+                        if (frame.type == PreviewFrameType.GYRO) { inertial(frame); return }
                         if (frame.type != PreviewFrameType.VIDEO) { shapeProbe(frame); return }
                         val refusal = recordingFailureReason()
                         if (refusal == null) pub.onVideoFrame(frame)
@@ -216,5 +243,7 @@ class Streaming(
         /** Frames observed before reporting a shape, and bytes recorded from the last of them. */
         const val SHAPE_SAMPLES = 8
         const val SHAPE_BYTES = 48
+        /** The horizon moves slowly; publishing it faster would only add traffic. */
+        const val ORIENTATION_PUBLISH_MS = 1000L
     }
 }

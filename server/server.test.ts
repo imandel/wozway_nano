@@ -298,3 +298,17 @@ test('unparsed camera payload shapes are relayed as shapes, never as data', asyn
     const second = await wiz.wait(m => m.type === 'diagnostics' && m.diagnostics.frameShape === undefined);
     expect(second.diagnostics.frameShape).toBeUndefined();
 });
+
+test('the camera-reported horizon is validated as angles, not accepted as text', async () => {
+    const { validCameraOrientation, validateDeviceState } = await import('./validation');
+    expect(validCameraOrientation({ rollDegrees: 89.4, pitchDegrees: -3.2, samples: 900, layout: '6d+i64le' })).toBe(true);
+    expect(validCameraOrientation(undefined)).toBe(true);
+    // Nonsense angles, counts and layout names are refused rather than tilting an operator's world.
+    expect(validCameraOrientation({ rollDegrees: 'sideways', pitchDegrees: 0, samples: 60 })).toBe(false);
+    expect(validCameraOrientation({ rollDegrees: 1e9, pitchDegrees: 0, samples: 60 })).toBe(false);
+    expect(validCameraOrientation({ rollDegrees: 0, pitchDegrees: 0, samples: -1 })).toBe(false);
+    expect(validCameraOrientation({ rollDegrees: 0, pitchDegrees: 0, samples: 60, layout: '../../etc' })).toBe(false);
+    const state = { type: 'device_state', camera: 'connected', stream: 'live', timestamp: Date.now() };
+    expect(validateDeviceState({ ...state, cameraOrientation: { rollDegrees: 90, pitchDegrees: 0, samples: 100 } })).toBe(true);
+    expect(validateDeviceState({ ...state, cameraOrientation: { rollDegrees: NaN, pitchDegrees: 0, samples: 100 } })).toBe(false);
+});

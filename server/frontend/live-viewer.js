@@ -362,6 +362,12 @@ export function createLiveViewer({ root, auxiliaryRoot = root, video, stream = '
     return {
         setKey: value => join(value),
         updateDevice(message) { const d = message.type === 'state_snapshot' ? message.deviceState : message; if (d?.type === 'device_state') audioRoute = String(d.micRoute || d.audioRoute || d.audioInput || d.audioSource || 'not reported').slice(0, 160); },
+        /** The camera's own horizon. Applied to both lenses; manual roll still corrects on top. */
+        applyCameraLevel(orientation) {
+            const roll = orientation?.rollDegrees;
+            if (!Number.isFinite(roll) || !(orientation.samples >= 50)) return false;
+            return projection?.setCameraLevel(roll) === true;
+        },
         /** Camera-reported lens geometry for the packed preview; ignored if it cannot be mapped. */
         applyLensOffset(offset) {
             const geometry = lensGeometryForPreview(offset);

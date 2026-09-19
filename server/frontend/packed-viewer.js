@@ -94,7 +94,7 @@ export function createPackedViewer(video, canvas, { onFrame = () => {}, onError 
     gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, true);
     const locations = Object.fromEntries(['source','viewport','sourceSize','mode','yaw','pitch','frontRoll','rearRoll','fov','lensFov','swapLens','mirrorLens','rotation','lensLeft','lensRight'].map(k => [k, gl.getUniformLocation(program, k)]));
     const heading = loadHeading();
-    const state = { mode: 'raw', yaw: 0, pitch: 0, frontRoll: 0, rearRoll: 0, fov: 90, ...DEFAULT_CALIBRATION };
+    const state = { mode: 'raw', yaw: 0, pitch: 0, frontRoll: 0, rearRoll: 0, autoFrontRoll: 0, autoRearRoll: 0, levelled: false, fov: 90, ...DEFAULT_CALIBRATION };
     let disposed = false, callback = null, uploaded = false, dirty = true, drag = null, failed = false;
     const events = new AbortController();
     const listen = (target, name, fn, options = {}) => target.addEventListener(name, fn, { ...options, signal: events.signal });
@@ -113,7 +113,7 @@ export function createPackedViewer(video, canvas, { onFrame = () => {}, onError 
         const right = state.lensRight ?? { cx: 0.75, cy: 0.5, radius: 0.25 };
         gl.uniform3f(locations.lensLeft, left.cx, left.cy, left.radius);
         gl.uniform3f(locations.lensRight, right.cx, right.cy, right.radius);
-        for (const [key, value] of Object.entries({ mode: state.mode === 'raw' ? 0 : state.mode === 'both' ? 2 : 1, yaw: radians(state.yaw + heading.yaw), pitch: radians(state.pitch + heading.pitch), frontRoll: radians(state.frontRoll + heading.frontRoll), rearRoll: radians(state.rearRoll + heading.rearRoll), fov: radians(state.fov), lensFov: radians(state.lensFov), swapLens: +state.swap, mirrorLens: +state.mirror, rotation: radians(state.rotation) })) gl.uniform1f(locations[key], value);
+        for (const [key, value] of Object.entries({ mode: state.mode === 'raw' ? 0 : state.mode === 'both' ? 2 : 1, yaw: radians(state.yaw + heading.yaw), pitch: radians(state.pitch + heading.pitch), frontRoll: radians(state.frontRoll + heading.frontRoll + (state.autoFrontRoll ?? 0)), rearRoll: radians(state.rearRoll + heading.rearRoll + (state.autoRearRoll ?? 0)), fov: radians(state.fov), lensFov: radians(state.lensFov), swapLens: +state.swap, mirrorLens: +state.mirror, rotation: radians(state.rotation) })) gl.uniform1f(locations[key], value);
         gl.drawArrays(gl.TRIANGLES, 0, 6);
     }
     function resize() {
@@ -178,6 +178,19 @@ export function createPackedViewer(video, canvas, { onFrame = () => {}, onError 
         rollBy: rollLens,
         heading: () => ({ ...heading }),
         zoom(delta) { state.fov = Math.max(35, Math.min(120, state.fov + delta)); draw(); },
+        /**
+         * Level from the camera's own gravity. Front and rear see the same roll with opposite
+         * handedness, which is exactly why one shared operator roll could never fix both.
+         */
+        setCameraLevel(rollDegrees) {
+            const usable = Number.isFinite(rollDegrees);
+            state.autoFrontRoll = usable ? -rollDegrees : 0;
+            state.autoRearRoll = usable ? rollDegrees : 0;
+            state.levelled = usable;
+            draw();
+            return usable;
+        },
+        levelled: () => state.levelled === true,
         /** Adopt the camera's own circle geometry, in packed-preview pixels. */
         setLensGeometry(geometry) {
             if (!Array.isArray(geometry) || geometry.length !== 2) { state.lensLeft = state.lensRight = null; draw(); return false; }

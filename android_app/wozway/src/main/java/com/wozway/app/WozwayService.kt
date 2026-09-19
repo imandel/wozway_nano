@@ -562,6 +562,13 @@ class WozwayService : Service() {
         stream.startedAt?.let { message.put("streamStartTime", it) }
         stream.firstFrameCameraMs?.let { message.put("cameraTimestampMs", it) }
         stream.micRoute?.let { message.put("micRoute", it) }
+        // The camera's own horizon: the phone's IMU is on a different mount and cannot supply this.
+        stream.cameraOrientation?.let { o ->
+            message.put("cameraOrientation", JSONObject()
+                .put("rollDegrees", String.format("%.2f", o.rollDegrees).toDouble())
+                .put("pitchDegrees", String.format("%.2f", o.pitchDegrees).toDouble())
+                .put("samples", o.samples).put("layout", o.layout ?: JSONObject.NULL))
+        }
         // Bounded, and only what a projection needs: no identifiers, no free-form camera text.
         stream.calibration?.let { c ->
             message.put("calibration", JSONObject()

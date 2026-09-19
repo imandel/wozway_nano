@@ -199,7 +199,11 @@ function handleServerMessage(msg) {
         case 'device_connected':
         case 'device_disconnected':
         case 'device_state':
-        case 'state_snapshot':
+        case 'state_snapshot': {
+            const state = msg.type === 'state_snapshot' ? msg.deviceState : msg;
+            // The camera levels itself while it is publishing; nobody has to set the horizon.
+            if (state?.cameraOrientation) liveViewer.applyCameraLevel(state.cameraOrientation);
+        }
             deviceState = reduceDeviceState(deviceState, msg);
             if (msg.type === 'state_snapshot') cameraPanel.receive(msg.deviceConnected ? msg.cameraStatus : null, msg.cameraStatusAgeMs);
             else if (msg.type === 'device_connected' || msg.type === 'device_disconnected') cameraPanel.receive(null);
