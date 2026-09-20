@@ -47,9 +47,11 @@ class ExclusiveBoundary {
 
 /** Allowlisted diagnostic events only. Raw messages, SDK errors, prefs, URLs and identifiers have no path here. */
 class DiagnosticRing {
-    data class Entry(val at: Long, val event: String)
+    data class Entry(val at: Long, val event: String, val seq: Long = 0)
     private val events = ArrayDeque<Entry>()
     @Volatile private var store: java.io.File? = null
+    // Sequences survive restarts so a server copy can be ordered and its gaps counted.
+    private var nextSeq = 1L
 
     /**
      * Persist from here on, and reload what a previous process recorded first. A memory-only ring
@@ -61,12 +63,22 @@ class DiagnosticRing {
         events.clear()
         runCatching {
             file.takeIf { it.exists() }?.readLines()?.takeLast(128)?.forEach { line ->
-                val at = line.substringBefore(' ').toLongOrNull() ?: return@forEach
-                val event = line.substringAfter(' ', "")
-                if (event in ALLOWED) events.addLast(Entry(at, event))
+                val parts = line.split(' ', limit = 3)
+                val at = parts.getOrNull(0)?.toLongOrNull() ?: return@forEach
+                // Older files carry "at event"; newer ones carry "at seq event".
+                val seq = if (parts.size == 3) parts[1].toLongOrNull() ?: return@forEach else 0L
+                val event = if (parts.size == 3) parts[2] else parts.getOrNull(1) ?: return@forEach
+                if (event in ALLOWED) events.addLast(Entry(at, event, seq))
             }
         }
-        fresh.forEach { events.addLast(it) }
+        // A ring written before sequences existed is numbered once, in the order it was recorded.
+        if (events.any { it.seq <= 0 }) {
+            val renumbered = events.mapIndexed { index, entry -> entry.copy(seq = index + 1L) }
+            events.clear(); renumbered.forEach { events.addLast(it) }
+        }
+        nextSeq = (events.maxOfOrNull { it.seq } ?: 0L) + 1
+        // Entries recorded before the store was known keep their order and take the next sequences.
+        fresh.forEach { events.addLast(it.copy(seq = nextSeq++)) }
         while (events.size > 128) events.removeFirst()
         store = file
         flush()
@@ -78,7 +90,7 @@ class DiagnosticRing {
         val temporary = java.io.File(file.parentFile, file.name + ".tmp")
         try {
             java.io.FileOutputStream(temporary).use { output ->
-                output.write((events.joinToString("\n") { "${it.at} ${it.event}" } + "\n").toByteArray(Charsets.UTF_8))
+                output.write((events.joinToString("\n") { "${it.at} ${it.seq} ${it.event}" } + "\n").toByteArray(Charsets.UTF_8))
                 output.fd.sync()
             }
             java.nio.file.Files.move(temporary.toPath(), file.toPath(),
@@ -98,12 +110,13 @@ class DiagnosticRing {
             "discontinuity_capture_unowned", "discontinuity_publication_lost",
             "discontinuity_start_boundary_held")
         val ALLOWED = setOf("service_started", "service_stopped", "management_accepted", "management_refused",
-            "management_failed", "management_completed", "configuration_saved") + DISCONTINUITIES
+            "management_failed", "management_completed", "configuration_saved",
+            "usb_attached", "usb_detached", "camera_reconnect_attempt") + DISCONTINUITIES
     }
     @Synchronized fun add(event: String) {
         if (event !in ALLOWED) return
         if (events.size == 128) events.removeFirst()
-        events.addLast(Entry(System.currentTimeMillis(), event))
+        events.addLast(Entry(System.currentTimeMillis(), event, nextSeq++))
         flush()
     }
     @Synchronized fun snapshot() = events.toList()

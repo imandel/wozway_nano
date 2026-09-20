@@ -63,4 +63,31 @@ class PendingUpdateTest {
         assertTrue(runCatching { PendingUpdates.decode(PendingUpdates.encode(pending).put("expectedVersion", "61")) }.isFailure)
         assertTrue(runCatching { PendingUpdates.decode(PendingUpdates.encode(pending).put("sessionId", 12.5)) }.isFailure)
     }
+
+    @Test fun connectionResumeIsOptInVerifiedExpiringAndOneShot() {
+        assertNull(PendingUpdatePolicy.reserveConnectionResume(pending, installed, 2000))
+        val requested = pending.copy(resumeConnection = true)
+        val claimed = PendingUpdatePolicy.reserveConnectionResume(requested, installed, 2000)!!
+        assertTrue(claimed.resumeClaimed)
+        assertNull(PendingUpdatePolicy.reserveConnectionResume(PendingUpdates.decode(PendingUpdates.encode(claimed)), installed, 2001))
+        assertNull(PendingUpdatePolicy.reserveConnectionResume(requested, installed.copy(version = 60), 2000))
+        assertNull(PendingUpdatePolicy.reserveConnectionResume(requested, installed.copy(signerPins = setOf("b".repeat(64))), 2000))
+        assertNull(PendingUpdatePolicy.reserveConnectionResume(requested, installed, 999))
+        assertNull(PendingUpdatePolicy.reserveConnectionResume(requested, installed, 1001 + 15 * 60_000L))
+    }
+    @Test fun legacyRecordsNeverAcquireConnectionIntentAndInvalidFlagsFailClosed() {
+        val old = PendingUpdates.encode(pending)
+        old.remove("resumeConnection"); old.remove("resumeClaimed")
+        assertFalse(PendingUpdates.decode(old).resumeConnection)
+        assertNull(PendingUpdatePolicy.reserveConnectionResume(PendingUpdates.decode(old), installed, 2000))
+        assertTrue(runCatching { PendingUpdates.decode(PendingUpdates.encode(pending).put("resumeConnection", "true")) }.isFailure)
+        assertTrue(runCatching { PendingUpdates.decode(PendingUpdates.encode(pending).apply { remove("resumeClaimed") }) }.isFailure)
+    }
+
+    @Test fun explicitStopMissingUsbBusyOwnerOrUnreleasedMediaAllPreventResume() {
+        for (bits in 0 until 64) {
+            fun flag(n: Int) = bits and (1 shl n) != 0
+            assertEquals(bits == 63, PendingUpdatePolicy.canResumeConnection(flag(0),flag(1),flag(2),flag(3),flag(4),flag(5)))
+        }
+    }
 }

@@ -35,7 +35,7 @@ class CameraOperations(private val context: Context, private val scope: Coroutin
         scope.launch {
             owner.state.collect {
                 if (it.phase !in listOf(CameraConnectionOwner.Phase.CONNECTED, CameraConnectionOwner.Phase.SHUTTING_DOWN)) {
-                    book?.disconnected(); inventory = null; clock = null; calibration = null
+                    connectionLost()
                 }
                 publish()
             }
@@ -50,6 +50,11 @@ class CameraOperations(private val context: Context, private val scope: Coroutin
             }
         }
     }
+    /** Also called synchronously BEFORE allocating a replacement SDK, not just via conflating state flows. */
+    fun connectionLost() {
+        book?.disconnected(); inventory = null; clock = null; calibration = null
+    }
+
     fun managementJournalSafe(): Boolean = book?.state?.value?.let { b ->
         b.ownedId == null && b.error == null && b.recordings.all { it.phase == "finalized" }
     } == true
@@ -65,6 +70,15 @@ class CameraOperations(private val context: Context, private val scope: Coroutin
                 h.captureGeneration == session.controls.captureGeneration &&
                 System.currentTimeMillis() - h.sampledAt in 0..4999) { "Fresh camera IDLE required" }
         }
+    }
+
+    /** Network republishing is allowed only while capture ownership remains continuous. */
+    fun continuityFailure(): String? = when {
+        owner.state.value.phase != CameraConnectionOwner.Phase.CONNECTED ->
+            "Camera connection interrupted; SD recording state needs checking after reconnect."
+        book?.state?.value?.ownedId == null ->
+            "SD recording ownership lost; check the camera before starting another session."
+        else -> null
     }
 
     fun recordingConfirmed(): Boolean {

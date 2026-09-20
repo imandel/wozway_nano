@@ -5,11 +5,16 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class CameraCommandTest {
-    @Test fun transferPolicyOnlyAllowsUnmeteredNonVpnWifi() {
-        for (bits in 0..15) {
-            val allowed = wifiAllowed(bits and 1 != 0, bits and 2 != 0, bits and 4 != 0, bits and 8 != 0)
-            assertEquals(bits == 9, allowed)
-        }
+    @Test fun archiveUsesAndroidRoutingWithoutWifiOrVpnBypass() {
+        val client = archiveHttpClient()
+        try {
+            assertSame(okhttp3.Dns.SYSTEM, client.dns)
+            assertNull(client.proxy) // Android/system proxy selection, not forced direct sockets.
+            assertFalse(client.followRedirects)
+            assertFalse(client.followSslRedirects)
+            assertFalse(client.retryOnConnectionFailure)
+            assertEquals(90_000, client.callTimeoutMillis)
+        } finally { client.connectionPool.evictAll(); client.dispatcher.executorService.shutdownNow() }
     }
     @Test fun operationalVocabularyHasStrictParameters() {
         assertNull(Command.parse("start_recording"))

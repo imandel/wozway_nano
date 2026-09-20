@@ -17,6 +17,8 @@ class SessionWorkflow(
     /** Publication failed and is fully released, so a retry cannot overlap a live attempt. */
     private val mediaFailed: () -> Boolean = { false },
     private val delayFor: suspend (Long) -> Unit = { delay(it) },
+    /** A lost connection/capture lease cannot be repaired by publication retries. No SD mutation. */
+    private val continuityFailure: () -> String? = { null },
 ) {
     data class State(val phase: String = "idle", val error: String? = null)
     private val mutable = MutableStateFlow(State())
@@ -86,20 +88,31 @@ class SessionWorkflow(
      */
     private suspend fun republish() {
         var attempts = 0
+        fun requireContinuity() { continuityFailure()?.let { throw IllegalStateException(it) } }
         while (true) {
+            requireContinuity()
             val backoff = BACKOFF_MS.getOrElse(attempts) { BACKOFF_MS.last() }
             while (!mediaFailed()) {
+                requireContinuity()
                 currentCoroutineContext().ensureActive()
                 if (synchronized(this@SessionWorkflow) { ending } || mutable.value.phase != "active") return
                 delayFor(1_000)
             }
-            delayFor(backoff)
+            // Notice revoked capture authority even during the longest network-retry backoff.
+            var remaining = backoff
+            while (remaining > 0) {
+                requireContinuity()
+                val step = minOf(remaining, 1_000L)
+                delayFor(step)
+                remaining -= step
+            }
             currentCoroutineContext().ensureActive()
             // Decide and publish under the workflow lock: End must never race a retry into a
             // publication that outlives the master it was checked against.
             attempts++
             synchronized(this@SessionWorkflow) {
                 if (ending || mutable.value.phase != "active") return
+                requireContinuity()
                 if (!mediaFailed() || mediaBusy()) null else startMedia()
             } ?: continue
             // Still failing: say how long this has been going on, and that SD is unaffected.

@@ -138,3 +138,30 @@ starts SD before media, retains it through media failures, and finalizes on expl
 release. `MasterTransfer` implements bounded resumable, checksummed copy. Deletion and formatting are separate, explicit idle-only operations; sync never deletes SD files. Initial hardware gates now passed coupled streaming + SD, explicit finalization, an SFU
 outage retaining capture, and Android-driven copy/resume with five verified masters. SDK 2.1.5
 exposes battery/charging status but no supported charging enable/disable setter.
+
+### v64 startup-stall recovery
+
+The USB preparation wrapper now allows **one** fresh-instance retry for its own 20-second startup
+timeout, only after the prior SDK releases. Both attempts remain inside the owner's total startup
+budget. Outer cancellation, explicit SDK errors, failed release and established-connection loss do
+not authorize retry. Retired callbacks are ignored. This is not an ongoing reconnect loop or capture
+recovery. Physical enumeration is reported separately from SDK state. See
+[connection follow-up](../../docs/migration/connection-reliability-2026-09-21.md).
+
+**v65:** adapter release also checks real process USB handles before releasing `InstaSdkLease`.
+It waits at most five seconds, fails closed if inspection is unavailable or live handles remain,
+and does not reissue an acknowledged SDK release while waiting. Kernel-deleted nodes cannot
+control the current device and are distinguished from live handles. This is stronger than a
+cached SDK flag, but still not a claim that every proprietary worker thread has terminated.
+
+### v66 disconnect-teardown candidate (hardware validation pending)
+
+A preview-close timeout no longer skips full SDK release. The adapter retains preliminary
+errors, issues `CameraDevice.release()`, then verifies both the OS USB-handle barrier and the
+pinned SDK 2.1.5 local destruction barrier: destruction flag/mutex, completed parent job,
+closed preview channel and unbound USB provider. `release()` is asynchronous; `isConnected`
+and USB absence are not release proofs. Read-only reflection is layout-tested and guarded by
+consumer rules; any unsupported layout or unconfirmed release fails closed. An SDK upgrade
+requires renewed inspection and physical qualification, not just changing a dependency version.
+Only verified full teardown permits the old preview close to complete and a new SDK lease.
+See [incident and recovery candidate](../../docs/migration/session-drop-2026-09-21.md).

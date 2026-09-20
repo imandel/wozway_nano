@@ -172,6 +172,25 @@ class CameraConnectionOwnerTest {
         assertEquals(0, sessions[1].releases)
     }
 
+    @Test fun disconnectReasonSurvivesASecondaryCleanupFailure() = runTest {
+        val fake = Fake(releaseAction = { error("preview cleanup failed") })
+        val owner = CameraConnectionOwner(backgroundScope, { fake })
+        owner.start(); runCurrent(); fake.listener!!(IllegalStateException("USB bus removed")); runCurrent()
+        assertEquals(CameraConnectionOwner.Phase.RELEASE_FAILED, owner.state.value.phase)
+        assertTrue(owner.state.value.error!!.contains("USB bus removed"))
+        assertTrue(owner.state.value.error!!.contains("preview cleanup failed"))
+        assertFalse(owner.start())
+    }
+
+    @Test fun automaticUsbOnlyFactoryCannotFallThroughToWakeFactory() = runTest {
+        val direct = Fake(); var wakes = 0
+        val owner = CameraConnectionOwner(backgroundScope, { wakes++; Fake() })
+        assertTrue(owner.start { direct }); runCurrent()
+        assertEquals(1, direct.connects); assertEquals(0, wakes)
+        assertFalse(owner.start { error("must not allocate competing SDK") })
+        owner.stop(); runCurrent(); assertTrue(owner.start()); runCurrent(); assertEquals(1, wakes)
+    }
+
     @Test fun unexpectedCameraIdentityIsRejected() = runTest {
         val fake = Fake()
         val owner = CameraConnectionOwner(backgroundScope, { fake }, expectedSerial = "different-camera")

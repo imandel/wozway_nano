@@ -40,10 +40,11 @@ that dialog produced a truthful `FAILED: Timed out waiting for 45000 ms`, not a 
   recovered capture is never adopted or stopped. Uncertain capture needs manual camera reconciliation.
 - Select **Next session SD quality** in Android: 8K30, 5.7K30 or 5.7K60, subject to camera support.
   Changes are refused unless fresh camera and session state are idle.
-- Later, bring phone and camera to **unmetered Wi-Fi**, keep USB connected and tap **Sync recordings**
-  in Android. All finalized, not-yet-acknowledged masters for this camera are copied sequentially.
+- Keep camera USB connected and tap **Sync recordings** in Android. In v67, explicitly requested
+  uploads follow Android's normal routing, including VPN, metered Wi-Fi and cellular. Large uploads
+  can consume substantial mobile data. Finalized, not-yet-acknowledged masters are copied sequentially.
   Pause/network loss retains archive progress; tap Sync again to resume. Receipts are archive-address-
-  specific. No automatic uploads, cellular fallback or VPN bypass.
+  specific. No automatic uploads, forced Wi-Fi routing, VPN bypass or SD deletion.
 - Card maintenance is explicit and remote: `delete_archived_recordings` removes only masters this
   rig archived and verified (with their LRV proxies), and `format_storage` erases the card but
   requires the exact camera serial as confirmation. Both refuse unless the camera is connected,
@@ -53,7 +54,7 @@ that dialog produced a truthful `FAILED: Timed out waiting for 45000 ms`, not a 
   camera into its normal phone-pairing flow, which raises Wi-Fi and then reports a failed connection
   on the camera screen; this rig uses USB, so the radio is only heat and battery. Failure to turn it
   off is logged as best effort and never blocks the connection.
-- Dashboard controls include Start/Resume live, End session, idle-only quality, explicit Wi-Fi sync and guarded card maintenance. There are no independent SD Start/Stop controls.
+- Dashboard controls include Start/Resume live, End session, idle-only quality, explicit recording sync and guarded card maintenance. There are no independent SD Start/Stop controls.
 
 The atomic private journal is metadata, not stop authority. Native camera-clock samples retain their
 unknown SDK units and phone-query bracket. The first publication timestamp links into the master
@@ -81,9 +82,11 @@ are not measured power consumption; SDK 2.1.5 exposes charging status, not a cha
 
 Tailscale boot recovery was configured with Android Always-on VPN, lockdown **off**, and battery
 optimization exemption. A real reboot returned Tailscale and paired ADB without opening Tailscale.
-The existing sync policy still rejects an active VPN; pause it explicitly for direct Wi-Fi sync,
-then restore it. This was exercised, and Tailscale was restored after copying with Always-on still
-enabled and lockdown off. No silent VPN bypass was introduced.
+Earlier sync versions rejected VPN and required direct unmetered Wi-Fi. That policy was exercised
+with Tailscale restored afterwards. **v67 supersedes it:** the user authorized normal Android routing
+for sync, including Tailscale and cellular; no network-specific socket factory or forced DNS is used
+for archive uploads. Tailscale need not be disabled. The USB camera's local HTTP source remains a
+separate no-proxy, non-reused connection.
 
 ## Command API
 
@@ -311,3 +314,41 @@ assembly still passed with intentionally invalid optional signing settings. Evid
 `build/update-followup-build.log`, `build/update-baseline60-build.log`,
 `build/update-signing-path-check.log`, `build/update-debug-signing-independence.log`.
 Actual OTA/process-replacement delivery and audible/physical acceptance remain parent-run gates.
+
+## Connection-safe updates (v64)
+
+For an authorized paired-ADB debug update, use `bun android_app/tools/update-phone.mjs <device> <apk>`
+from the repository root (set `JAVA_HOME` to a working JDK). It preserves the **pre-maintenance**
+connection intent, checks signer/data/cleanup, and does not report camera readiness until identity
+and fresh IDLE health are verified. Explicitly disconnected cameras remain disconnected. It never
+starts capture. Historical uncertain records require an explicit flag and remain unchanged; the
+stricter in-app OTA journal guard is not relaxed.
+
+OTA maintenance no longer overwrites explicit-stop preferences. A matching verified installation
+can restore opted-in connection intent once, within 15 minutes, for an already-present camera.
+Old/unrelated install records, explicit Stop, missing USB, busy owner/media or unverified identities
+cannot resume it. No capture authority is restored. A service-instance cleanup receipt distinguishes
+actual joined release from merely seeing the service disappear.
+
+See [v64 evidence and qualification limits](../../docs/migration/connection-reliability-2026-09-21.md).
+
+## v66 bounded USB reconnection candidate (not yet deployed)
+
+With connection intent enabled, one camera present for two stable seconds can trigger a USB-only
+control connection. The service makes at most three attempts per fault episode (2/5/15-second
+backoffs); USB chatter does not reset that budget. Thirty connected seconds or an accepted manual
+Connect re-arms it. Timed recovery holds the wake lock; absent USB and exhausted retries do not.
+Intentional Disconnect, Stop service, End, maintenance and unresolved native/media release block
+recovery. Identity is still pinned to the configured serial; no BLE wake occurs automatically.
+
+Connection replacement synchronously revokes old capture authority. Fresh health is queried on
+the new connection, but it does **not** adopt SD capture or an old journal. Camera loss ends the
+publication retry loop with an explicit error; network-only publication recovery still retains its
+existing continuous-capture checks. End never reports finalization without valid stop authority.
+A genuinely unreleasable SDK requests attention/restart instead of clearing safety flags. The old
+v65 stuck process requires explicit operator-authorized process recovery after confirming the
+camera is not recording; normal update safety checks must not be bypassed silently.
+
+Unit tests and a successful build are not physical fault qualification. Camera-only unplug/return,
+repeated chatter, screen-off recovery, End/Disconnect during retry, wrong serial, and a longer actual-
+rig recording remain required. See the [incident record](../../docs/migration/session-drop-2026-09-21.md).

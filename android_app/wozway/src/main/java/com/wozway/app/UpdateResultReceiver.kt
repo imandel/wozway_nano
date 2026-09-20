@@ -8,7 +8,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 
-/** Reconciles own-package replacement without starting a foreground service or any camera work. */
+/** Reconciles own-package replacement; only a verified, opted-in update can restore connection. */
 class UpdateResultReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
         val replaced = intent.action == Intent.ACTION_MY_PACKAGE_REPLACED
@@ -28,6 +28,13 @@ class UpdateResultReceiver : BroadcastReceiver() {
                         WozwayService.installResult(nonce)
                         return@launch // active control connection reports after its commit job joins
                     }
+                }
+                val record = PendingUpdates.load(context)
+                if (record != null && PendingUpdatePolicy.reserveConnectionResume(record,
+                        PendingUpdates.installed(context), System.currentTimeMillis()) != null && !Prefs.usbAttachSuppressed(context)) {
+                    // ADB/unrelated replacement without a matching record stays control-only.
+                    // The service durably claims the nonce before its single connection attempt.
+                    runCatching { WozwayService.afterVerifiedUpdate(context, record.nonce) }
                 }
                 if (WozwayService.running.value) WozwayService.reportPendingUpdate()
                 else UpdateReporter.report(context.applicationContext, missingIntent = replaced)

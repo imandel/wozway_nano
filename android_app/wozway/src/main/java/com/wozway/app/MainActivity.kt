@@ -93,7 +93,7 @@ class MainActivity : Activity() {
                     }.setNegativeButton("Cancel", null).show()
             }
         }
-        ingestButton = command("Sync recordings over Wi-Fi", Command.SyncRecordings)
+        ingestButton = command("Sync recordings", Command.SyncRecordings)
         listOf(status, startService, connect, startSession, endSession, profileButton, operationsText,
             ingestButton, command("Pause sync (resume later)", Command.CancelIngest),
             command("Refresh camera health", Command.RefreshCamera), disconnect, shutdownCamera, shutdown,
@@ -235,7 +235,7 @@ class MainActivity : Activity() {
                 appendLine("Sync: "+it.optString("phase")+" · "+it.optLong("bytes")+" / "+it.optLong("total")+" verified bytes (current file set)")
                 if (!it.isNull("error")) appendLine(it.optString("error"))
             }
-            append("After the session, keep camera USB attached and bring both to unmetered Wi-Fi. Tap Sync here. No automatic uploads or SD deletion.")
+            append("After the session, keep camera USB attached and tap Sync here. Uploads use the current connection, including VPN or cellular, and may use substantial mobile data. No automatic uploads or SD deletion.")
         }
     }
 

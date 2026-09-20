@@ -68,7 +68,7 @@ class CameraConnectionOwner(
     }
     private class Request(val shutdown: (suspend () -> Unit)? = null, val operation: Operation? = null)
 
-    private class Attempt {
+    private class Attempt(val factory: () -> CameraSession) {
         lateinit var job: Job
         var session: CameraSession? = null
         var stopping = false
@@ -95,9 +95,9 @@ class CameraConnectionOwner(
     }
 
     /** False means busy, unresolved release, or a terminated owning scope. Never queues a start. */
-    fun start(): Boolean = synchronized(lock) {
+    fun start(sessionFactory: () -> CameraSession = factory): Boolean = synchronized(lock) {
         if (active != null || !scope.isActive) return false
-        val attempt = Attempt()
+        val attempt = Attempt(sessionFactory)
         active = attempt
         mutableState.value = State(Phase.CONNECTING)
         val job = scope.launch(start = CoroutineStart.LAZY) { runAttempt(attempt) }
@@ -224,13 +224,13 @@ class CameraConnectionOwner(
     private suspend fun runAttempt(attempt: Attempt) {
         try {
             currentCoroutineContext().ensureActive()
-            val session = factory()
+            val session = attempt.factory()
             synchronized(lock) { attempt.session = session }
             session.onDisconnected { error ->
                 synchronized(lock) {
                     if (active === attempt && !attempt.stopping && !attempt.powerOffIssued) {
                         attempt.failure = error ?: IllegalStateException("Camera disconnected")
-                        mutableState.value = State(Phase.STOPPING)
+                        mutableState.value = State(Phase.STOPPING, error = attempt.failure?.message)
                         attempt.job.cancel()
                     }
                 }
@@ -298,7 +298,8 @@ class CameraConnectionOwner(
         } finally {
             synchronized(lock) {
                 attempt.stopping = true
-                mutableState.value = State(if (attempt.shutdownComplete) Phase.SHUTTING_DOWN else Phase.STOPPING, mutableState.value.camera)
+                mutableState.value = State(if (attempt.shutdownComplete) Phase.SHUTTING_DOWN else Phase.STOPPING,
+                    mutableState.value.camera, error = attempt.failure?.message)
             }
             attempt.shutdownRequests.close()
             attempt.operation?.done?.complete(Result.failure(CancellationException("Camera disconnected")))
@@ -310,7 +311,11 @@ class CameraConnectionOwner(
                     session.release()
                     synchronized(lock) { attempt.session = null }
                 } catch (error: Exception) {
-                    synchronized(lock) { attempt.failure = error }
+                    synchronized(lock) {
+                        val original = attempt.failure
+                        attempt.failure = if (original == null || original === error) error
+                        else IllegalStateException("${original.message}; cleanup failed: ${error.message}", original).apply { addSuppressed(error) }
+                    }
                     // Keep the session and prevent creating a competing owner.
                 }
             }

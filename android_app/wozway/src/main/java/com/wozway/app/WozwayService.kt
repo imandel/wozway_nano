@@ -45,14 +45,15 @@ import org.json.JSONObject
  * Every operation is a [Command] handled by [handle]; the dashboard (control WebSocket), the local
  * activity and the debug broadcast are all just command sources.
  *
- * Intentional Stop stays stopped: there is no implicit reconnect here. A USB attach of the
- * configured camera re-enters through [ACTION_USB_ATTACHED] only, which is an explicit event.
+ * Intentional Stop stays stopped. While connection intent is enabled, stable USB can reconnect
+ * the configured camera after verified cleanup. Recovery never wakes or starts/adopts capture.
  */
 class WozwayService : Service() {
     companion object {
         const val ACTION_START = "com.wozway.app.START"
         const val ACTION_COMMAND = "com.wozway.app.COMMAND"
         const val ACTION_USB_ATTACHED = "com.wozway.app.USB_ATTACHED"
+        private const val ACTION_UPDATE_COMPLETE = "com.wozway.app.UPDATE_COMPLETE"
         const val EXTRA_ACTION = "action"
         const val EXTRA_TEXT = "text"
         const val EXTRA_SOURCE = "source"
@@ -100,6 +101,12 @@ class WozwayService : Service() {
             context.startForegroundService(Intent(context, WozwayService::class.java).setAction(ACTION_START))
         }
 
+        /** Internal, verified installer callback only; receiver/claim both check durable identity. */
+        fun afterVerifiedUpdate(context: Context, nonce: String) {
+            context.startForegroundService(Intent(context, WozwayService::class.java).setAction(ACTION_UPDATE_COMPLETE)
+                .putExtra("updateNonce", nonce))
+        }
+
         /** Delivers a command through the service, starting it if necessary. */
         fun send(context: Context, command: Command, source: CommandSource) {
             if (instance == null && configurationBoundary.isHeld()) {
@@ -128,6 +135,7 @@ class WozwayService : Service() {
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private var ownsConfigurationBoundary = false
+    private val serviceInstance = java.util.UUID.randomUUID().toString()
     private lateinit var owner: CameraConnectionOwner
     private var wakeLock: PowerManager.WakeLock? = null
     private var wifiLock: WifiManager.WifiLock? = null
@@ -138,12 +146,30 @@ class WozwayService : Service() {
     private var sensors: Sensors? = null
     private var speech: Speech? = null
     private val management = ExclusiveBoundary()
+    private val diagnosticUpload by lazy { DiagnosticUpload(applicationContext, diagnostics) }
     @Volatile private var releasedIdle = false
     @Volatile private var installing = false
     @Volatile private var installToken: String? = null
     private var managementJob: Job? = null
     @Volatile private var shuttingDown = false
     @Volatile private var disconnecting = false
+    private val reconnect = CameraReconnect()
+    @Volatile private var reconnectMessage: String? = null
+
+    private val usbPresenceReceiver = object : android.content.BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent) {
+            synchronized(this@WozwayService) {
+                reconnect.usbChanged()
+                if (!shuttingDown && !management.isHeld() && !Prefs.usbAttachSuppressed(this@WozwayService) &&
+                    InstaUsbSession.usbPresence(application) == "present" &&
+                    owner.state.value.phase in setOf(CameraConnectionOwner.Phase.IDLE, CameraConnectionOwner.Phase.FAILED))
+                    acquireWakeLock() // Keep the stability timer running with the screen off.
+            }
+            diagnostics.add(if (intent.action == android.hardware.usb.UsbManager.ACTION_USB_DEVICE_DETACHED) "usb_detached" else "usb_attached")
+            reportState()
+        }
+    }
+    private var observingUsb = false
 
     override fun onCreate() {
         super.onCreate()
@@ -158,24 +184,41 @@ class WozwayService : Service() {
             return
         }
         instance = this
+        runCatching { ConnectionRelease.write(this, serviceInstance, "running") }
+            .onFailure { Log.w(TAG, "Connection lifecycle receipt unavailable") }
         diagnostics.add("service_started")
+        // Backfill the ring to the rig server when the link allows; the phone copy stays authoritative.
+        scope.launch {
+            while (isActive) {
+                if (mutableControl.value == ControlClient.State.CONNECTED) runCatching { diagnosticUpload.run() }
+                delay(30_000)
+            }
+        }
         val serial = Prefs.expectedCameraSerial(this)
-        owner = CameraConnectionOwner(scope, { InstaUsbSession.createWithWake(application, serial) }, serial,
+        owner = CameraConnectionOwner(scope, { operations.connectionLost(); InstaUsbSession.createWithWake(application, serial) }, serial,
             startupTimeoutMs = 75_000) // 30 s wake/enumeration within a bounded total wake + USB startup.
         streaming = Streaming(scope, owner::connectedSession, PublishCredentialsClient(this)::fetch,
             { LiveKitPublisher(applicationContext, scope, Prefs.audioRoute(this)) }, ::enterMicrophoneForeground,
-            recordingFailure = { operations.recordingFailure() })
+            recordingFailure = { operations.recordingFailure() }, monotonicNanos = android.os.SystemClock::elapsedRealtimeNanos)
         scope.launch { owner.state.collect {
             if (it.phase == CameraConnectionOwner.Phase.SHUTDOWN) releasedIdle = true
             mutableCamera.value = it; updateNotification(it); reportState()
         } }
-        scope.launch { streaming.state.collect { if (it.stream == "error" && mutableStream.value.stream != "error") diagnostics.add("discontinuity_publication_lost"); mutableStream.value = it; if (::operations.isInitialized) it.startedAt?.let(operations::linkPublication); reportState() } }
+        scope.launch { streaming.state.collect {
+            val previous = mutableStream.value
+            if (it.stream == "error" && previous.stream != "error") diagnostics.add("discontinuity_publication_lost")
+            mutableStream.value = it
+            // IMU heartbeats must not enqueue redundant native owner/journal operations.
+            if (::operations.isInitialized && it.startedAt != previous.startedAt) it.startedAt?.let(operations::linkPublication)
+            reportState()
+        } }
         operations = CameraOperations(this, scope, owner, { streaming.state.value }, streaming::requireReleased, ::sendToControl)
         workflow = SessionWorkflow(scope,
             { streaming.requireReleased(); enterMicrophoneForeground() }, operations::prepareSession, streaming::start,
             { streaming.stop() }, streaming::stopAndRequireReleased, operations::endSession,
             { streaming.state.value.stream in listOf("starting", "live", "stopping") },
-            { streaming.state.value.stream == "error" && runCatching { streaming.requireReleased(); true }.getOrDefault(false) })
+            { streaming.state.value.stream == "error" && runCatching { streaming.requireReleased(); true }.getOrDefault(false) },
+            continuityFailure = operations::continuityFailure)
         scope.launch { workflow.state.collect { mutableSession.value = it; reportState() } }
         operations.start()
         scope.launch { operations.state.collect { mutableOperations.value = it } }
@@ -184,6 +227,51 @@ class WozwayService : Service() {
         speech = Speech(this, ::sendToControl)
         sensors = Sensors(this, ::sendToControl)
         startDiscontinuityWatch()
+        androidx.core.content.ContextCompat.registerReceiver(this, usbPresenceReceiver, android.content.IntentFilter().apply {
+            addAction(android.hardware.usb.UsbManager.ACTION_USB_DEVICE_ATTACHED)
+            addAction(android.hardware.usb.UsbManager.ACTION_USB_DEVICE_DETACHED)
+        }, androidx.core.content.ContextCompat.RECEIVER_NOT_EXPORTED)
+        observingUsb = true
+        startCameraRecovery()
+    }
+
+    /** One serialized control-only retry loop; USB_ATTACH does not bypass its stability/budget. */
+    private fun startCameraRecovery() = scope.launch {
+        while (isActive) {
+            delay(500)
+            // A preview close can fail without a physical unplug. Retire that SDK connection too,
+            // but never try to recover a publisher/codec whose independent cleanup is unresolved.
+            synchronized(this@WozwayService) {
+                if (!shuttingDown && !disconnecting && !management.isHeld() &&
+                    owner.state.value.phase == CameraConnectionOwner.Phase.CONNECTED && streaming.needsCameraRelease())
+                    owner.stop()
+            }
+            if (owner.state.value.phase in setOf(CameraConnectionOwner.Phase.IDLE, CameraConnectionOwner.Phase.FAILED))
+                streaming.recoverReleasedPreview()
+            synchronized(this@WozwayService) {
+                val decision = reconnect.tick(android.os.SystemClock.elapsedRealtime(), CameraReconnect.Input(
+                    enabled = !Prefs.usbAttachSuppressed(this@WozwayService) && Prefs.expectedCameraSerial(this@WozwayService) != null,
+                    blocked = shuttingDown || disconnecting || management.isHeld(),
+                    usbPresent = InstaUsbSession.usbPresence(application) == "present",
+                    phase = owner.state.value.phase,
+                    mediaReleased = runCatching { streaming.requireReleased() }.isSuccess))
+                val changed = decision.message != reconnectMessage
+                reconnectMessage = decision.message
+                if (decision.keepAwake) acquireWakeLock()
+                else if (owner.state.value.phase in setOf(CameraConnectionOwner.Phase.IDLE, CameraConnectionOwner.Phase.FAILED) &&
+                    runCatching { streaming.requireReleased() }.isSuccess) releaseWakeLock()
+                if (decision.connect) {
+                    // Unlike explicit Connect, automatic recovery MUST NOT emit a BLE wake.
+                    if (owner.start { operations.connectionLost(); InstaUsbSession.create(application) }) {
+                        releasedIdle = false
+                        acquireWakeLock()
+                        diagnostics.add("camera_reconnect_attempt")
+                        Log.i(TAG, "Automatic USB reconnect attempt ${decision.attempt}")
+                    } else reconnect.rejected()
+                }
+                if (changed) reportState()
+            }
+        }
     }
 
     private fun sendToControl(message: JSONObject) { control?.send(message) }
@@ -263,10 +351,22 @@ class WozwayService : Service() {
                 if (command == null) Log.w(TAG, "invalid command intent") else handle(command, source)
             }
             ACTION_USB_ATTACHED -> handle(Command.ConnectCamera, CommandSource.USB_ATTACH)
+            ACTION_UPDATE_COMPLETE -> resumeAfterUpdate(intent.getStringExtra("updateNonce"))
             else -> {}
         }
         // Not sticky: after a process death the user or a USB attach decides, not a stale intent.
         return START_NOT_STICKY
+    }
+
+    @Synchronized private fun resumeAfterUpdate(nonce: String?) {
+        if (nonce == null || shuttingDown || management.isHeld()) return
+        val claimed = runCatching { PendingUpdates.claimConnectionResume(this, nonce) }.getOrDefault(false)
+        // Claim even when an explicit Stop superseded the old intent. Never replay it later.
+        if (PendingUpdatePolicy.canResumeConnection(claimed, !Prefs.usbAttachSuppressed(this),
+                InstaUsbSession.usbPresence(application) == "present", owner.state.value.phase == CameraConnectionOwner.Phase.IDLE,
+                runCatching { streaming.requireReleased() }.isSuccess, workflow.state.value.phase == "idle"))
+            handle(Command.ConnectCamera, CommandSource.UPDATE)
+        // Absent camera: no Bluetooth wake. A later physical attach uses the unchanged preference.
     }
 
     /** The only entry point for operations. Safe to call from any thread; never blocks on camera work. */
@@ -279,15 +379,28 @@ class WozwayService : Service() {
         when (command) {
             Command.RebootPhone, is Command.UpdateApp, is Command.SetVolume -> manage(command)
             Command.ConnectCamera -> {
-                if (source == CommandSource.USB_ATTACH && Prefs.usbAttachSuppressed(this)) return
+                if (source in listOf(CommandSource.USB_ATTACH, CommandSource.UPDATE) && Prefs.usbAttachSuppressed(this)) return
+                // The loop observes attach even if it precedes completion of old native cleanup.
+                if (source == CommandSource.USB_ATTACH) {
+                    if (owner.state.value.phase in setOf(CameraConnectionOwner.Phase.IDLE, CameraConnectionOwner.Phase.FAILED)) acquireWakeLock()
+                    reportState(); return
+                }
+                if (runCatching { streaming.requireReleased() }.isFailure) {
+                    operations.reject("Media cleanup unresolved; wait for camera recovery before Connect")
+                    return
+                }
                 releasedIdle = false
-                if (!disconnecting && owner.start()) {
-                    if (source != CommandSource.USB_ATTACH) Prefs.suppressUsbAttach(this, false)
+                val accepted = !disconnecting && if (source == CommandSource.UPDATE)
+                    owner.start { operations.connectionLost(); InstaUsbSession.create(application) } else owner.start()
+                if (accepted) {
+                    reconnect.reset(); reconnectMessage = null
+                    if (source != CommandSource.UPDATE) Prefs.suppressUsbAttach(this, false)
                     acquireWakeLock()
                 } else Log.w(TAG, "connect not accepted: ${owner.state.value.phase}")
             }
             Command.DisconnectCamera -> {
                 Prefs.suppressUsbAttach(this, true)
+                reconnect.reset(); reconnectMessage = null
                 if (disconnecting) return
                 disconnecting = true
                 streaming.stop()
@@ -315,6 +428,7 @@ class WozwayService : Service() {
             is Command.Speak -> speech?.speak(command.text)
             Command.ShutdownCamera -> {
                 Prefs.suppressUsbAttach(this, true)
+                reconnect.reset(); reconnectMessage = null
                 if (disconnecting || !owner.shutdown { streaming.stopAndRequireReleased() }) {
                     Log.w(TAG, "shutdown not accepted: ${owner.state.value.phase}")
                 }
@@ -351,7 +465,8 @@ class WozwayService : Service() {
         streaming::stopAndRequireReleased, releaseCamera = {
             if (owner.state.value.phase == CameraConnectionOwner.Phase.CONNECTED) {
                 releasedIdle = false
-                check(Prefs.suppressUsbAttach(this, true)) { "Could not suppress auto-attach" }
+                // The management reservation already refuses attach/commands. Do not persist an
+                // operator Disconnect as a side effect of a temporary update/reboot release.
                 owner.stop()
                 val terminal = withTimeout(30_000) { owner.state.first { it.phase != CameraConnectionOwner.Phase.STOPPING } }
                 check(terminal.phase == CameraConnectionOwner.Phase.IDLE) { "Camera cleanup failed" }
@@ -431,11 +546,14 @@ class WozwayService : Service() {
         try {
             val info = JSONObject().put("versionCode", packageManager.getPackageInfo(packageName, 0).longVersionCode)
                 .put("cameraPhase", owner.state.value.phase.name).put("mediaPhase", streaming.state.value.stream)
+                .put("cameraUsb", InstaUsbSession.usbPresence(application)).put("cameraAutoConnect", !Prefs.usbAttachSuppressed(this@WozwayService))
                 .put("sessionPhase", workflow.state.value.phase).put("deviceOwner", DeviceAdmin.isDeviceOwner(this@WozwayService))
                 .put("micRoute", streaming.state.value.micRoute?.takeIf { it in listOf("phone", "bluetooth", "wired") } ?: "unknown")
                 .put("configuredAudioRoute", Prefs.audioRoute(this@WozwayService).takeIf { it in listOf("auto", "phone", "bluetooth") } ?: "auto")
                 .put("configurationBoundaryHeld", configurationBoundary.isHeld())
                 .put("diagnosticStorageError", diagnostics.persistenceError ?: JSONObject.NULL)
+                .put("diagnosticBacklog", pendingDiagnostics(diagnostics.snapshot(), diagnosticUpload.acked).size)
+                .put("diagnosticUploadError", diagnosticUpload.lastError ?: JSONObject.NULL)
                 .put("protections", protections().let { p ->
                     JSONObject().put("wakeLock", p.wakeLockHeld).put("wifiLock", p.wifiLockHeld)
                         .put("onWifi", p.onWifi).put("batteryOptimizationExempt", p.batteryOptimizationExempt)
@@ -448,6 +566,7 @@ class WozwayService : Service() {
                 .put("sessionError", workflow.state.value.error?.take(200) ?: JSONObject.NULL)
                 .put("journal", journalSummary())
                 // Bounded, observation-only evidence; this does not identify a wire layout.
+                .put("cameraUp", cameraUpJson(streaming.state.value.cameraUp))
                 .put("frameShape", streaming.state.value.frameShape?.let { s ->
                     JSONObject().put("type", s.type.name).put("samples", s.samples)
                         .put("sizes", JSONArray(s.sizes.take(16))).put("firstBytesHex", s.firstBytesHex)
@@ -569,6 +688,13 @@ class WozwayService : Service() {
         }
     }
 
+    private fun cameraUpJson(report: com.wozway.camera.CameraLevelEstimator.Report?): Any = report?.let { r ->
+        JSONObject().put("profile", r.profile).put("status", r.status)
+            .put("up", r.up?.let { JSONArray(listOf(it.x,it.y,it.z)) } ?: JSONObject.NULL)
+            .put("cameraTimeMs", r.cameraTimeMs ?: JSONObject.NULL)
+            .put("alignmentTimeMs", r.alignmentTimeMs ?: JSONObject.NULL)
+    } ?: JSONObject.NULL
+
     private fun reportState() {
         val client = control ?: return
         val camera = owner.state.value
@@ -586,24 +712,31 @@ class WozwayService : Service() {
         val message = JSONObject().put("type", "device_state").put("camera", cameraState).put("stream", stream.stream)
             .put("timestamp", System.currentTimeMillis())
             .put("session", mutableSession.value.phase)
+            .put("cameraUsb", InstaUsbSession.usbPresence(application))
+            .put("cameraPhase", camera.phase.name)
+            .put("cameraAutoConnect", !Prefs.usbAttachSuppressed(this))
         if (::operations.isInitialized) JSONObject(operations.state.value).optString("ownedId").takeIf { it.isNotBlank() && it != "null" }?.let { message.put("masterRecordingId", it) }
         if (battery in 0..100) message.put("phoneBattery", battery)
         stream.startedAt?.let { message.put("streamStartTime", it) }
         stream.firstFrameCameraMs?.let { message.put("cameraTimestampMs", it) }
+        stream.videoTrackId?.let { message.put("videoTrackId", it) }
+        message.put("cameraUp", cameraUpJson(stream.cameraUp))
         stream.micRoute?.let { message.put("micRoute", it) }
         // Bounded, and only what a projection needs: no identifiers, no free-form camera text.
         stream.calibration?.let { c ->
             message.put("calibration", JSONObject()
-                .put("offsetV1", c.offsetV1?.take(400) ?: JSONObject.NULL)
-                .put("offsetV2", c.offsetV2?.take(400) ?: JSONObject.NULL)
-                .put("offsetV3", c.offsetV3?.take(400) ?: JSONObject.NULL)
-                .put("offsetV6", c.offsetV6?.take(400) ?: JSONObject.NULL)
+                .put("offsetV1", c.offsetV1?.takeIf { it.length <= 400 } ?: JSONObject.NULL)
+                .put("offsetV2", c.offsetV2?.takeIf { it.length <= 400 } ?: JSONObject.NULL)
+                .put("offsetV3", c.offsetV3?.takeIf { it.length <= 400 } ?: JSONObject.NULL)
+                .put("offsetV6", c.offsetV6?.takeIf { it.length <= 400 } ?: JSONObject.NULL)
                 .put("state", c.state).put("detectedType", c.detectedType)
                 .put("srcWidth", c.srcWidth).put("srcHeight", c.srcHeight)
                 .put("dstWidth", c.dstWidth).put("dstHeight", c.dstHeight)
-                .put("cropOffsetX", c.cropOffsetX).put("cropOffsetY", c.cropOffsetY))
+                .put("cropOffsetX", c.cropOffsetX).put("cropOffsetY", c.cropOffsetY)
+                .put("stabOffset", c.stabOffset?.takeIf { it.length <= 400 } ?: JSONObject.NULL)
+                .put("previewWidth", c.previewWidth).put("previewHeight", c.previewHeight).put("previewFps", c.previewFps))
         }
-        (camera.error ?: mutableSession.value.error ?: stream.error)?.let { error ->
+        (reconnectMessage ?: camera.error ?: mutableSession.value.error ?: stream.error)?.let { error ->
             // A dead publication with a hot camera is a cause, not a coincidence: say both.
             val thermal = if (::operations.isInitialized) operations.thermalNote() else null
             message.put("error", if (thermal != null && stream.stream == "error") "$error · $thermal" else error)
@@ -614,6 +747,7 @@ class WozwayService : Service() {
     /** Stop the connection and service (not camera power); nothing may restart it implicitly. */
     private fun shutdown() {
         Prefs.suppressUsbAttach(this, true)
+        reconnect.reset(); reconnectMessage = null
         shuttingDown = true
         streaming.stop()
         scope.launch {
@@ -632,6 +766,7 @@ class WozwayService : Service() {
     override fun onDestroy() {
         if (!ownsConfigurationBoundary) { scope.cancel(); super.onDestroy(); return }
         mutableRunning.value = false
+        if (observingUsb) { unregisterReceiver(usbPresenceReceiver); observingUsb = false }
         diagnostics.add("service_stopped")
         if (instance === this) instance = null
         sensors?.stop(); sensors = null
@@ -645,9 +780,12 @@ class WozwayService : Service() {
         // cleanup has joined; failed cleanup deliberately retains the lock until process restart.
         CoroutineScope(Dispatchers.Default).launch {
             scope.coroutineContext[Job]?.join()
+            // Owner destruction may have superseded an earlier preview-close timeout.
+            streaming.recoverReleasedPreview()
             File(cacheDir, "staged-update.apk").delete()
-            val released = runCatching { streaming.requireReleased() }.isSuccess &&
-                owner.state.value.phase in listOf(CameraConnectionOwner.Phase.IDLE, CameraConnectionOwner.Phase.FAILED, CameraConnectionOwner.Phase.SHUTDOWN)
+            val released = ConnectionRelease.confirmed(owner.state.value.phase.name, runCatching { streaming.requireReleased() }.isSuccess)
+            runCatching { ConnectionRelease.write(this@WozwayService, serviceInstance, if (released) "released" else "unconfirmed") }
+                .onFailure { Log.w(TAG, "Connection lifecycle receipt unavailable") }
             if (released) configurationBoundary.leave()
         }
         releaseWakeLock()

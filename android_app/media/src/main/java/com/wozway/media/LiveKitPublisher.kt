@@ -110,7 +110,7 @@ class LiveKitPublisher(private val context: Context, private val scope: Coroutin
                 r.events.collect { event ->
                     when (event) {
                         is RoomEvent.Reconnecting -> update { if (phase == PublishPhase.PUBLISHING) copy(phase = PublishPhase.RECONNECTING) else this }
-                        is RoomEvent.Reconnected -> update { if (phase == PublishPhase.RECONNECTING) copy(phase = PublishPhase.PUBLISHING) else this }
+                        is RoomEvent.Reconnected -> update { if (phase == PublishPhase.RECONNECTING) copy(phase = PublishPhase.PUBLISHING, videoTrackId = videoTrack?.sid) else this }
                         is RoomEvent.Disconnected -> if (mutableState.value.phase != PublishPhase.STOPPING) update { copy(phase = PublishPhase.FAILED, error = "disconnected: ${event.reason}") }
                         is RoomEvent.TrackSubscribed -> if (event.track.kind == Track.Kind.AUDIO) {
                             remoteAudio.add(event.track)
@@ -151,7 +151,7 @@ class LiveKitPublisher(private val context: Context, private val scope: Coroutin
             check(r.localParticipant.setMicrophoneEnabled(true)) { "Microphone publication rejected" }
             withTimeout(10_000) { state.first { (it.audioCapturing && it.micRoute != null) || it.phase == PublishPhase.FAILED } }
             check(state.value.phase != PublishPhase.FAILED) { state.value.error ?: "Media failed" }
-            update { if (phase == PublishPhase.FAILED) this else copy(phase = PublishPhase.PUBLISHING) }
+            update { if (phase == PublishPhase.FAILED) this else copy(phase = PublishPhase.PUBLISHING, videoTrackId = video.sid) }
         } catch (error: Exception) {
             if (error !is CancellationException) fail("Publish startup failed: ${error.javaClass.simpleName}")
             // The caller's finally block always invokes stop(), including startup cancellation.

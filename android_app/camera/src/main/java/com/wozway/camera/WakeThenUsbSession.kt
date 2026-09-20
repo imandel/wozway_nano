@@ -4,6 +4,9 @@ import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.NonCancellable
 
 /** The SDK success callback means advertising started, not that the camera acknowledged wake. */
 interface WakeBroadcast {
@@ -18,15 +21,19 @@ class WakeThenUsbSession(
     private val wakeFactory: (serial: String) -> WakeBroadcast,
     private val usbFactory: () -> CameraSession,
     private val wakeTimeoutMs: Long = 30_000,
+    private val usbAttemptTimeoutMs: Long = 20_000,
+    private val retryDelayMs: Long = 500,
+    private val onUsbRetry: () -> Unit = {},
 ) : CameraSession {
     private var wake: WakeBroadcast? = null
-    private var usb: CameraSession? = null
-    private var listener: ((Throwable?) -> Unit)? = null
+    @Volatile private var usb: CameraSession? = null
+    @Volatile private var listener: ((Throwable?) -> Unit)? = null
     private var released = false
+    @Volatile private var acceptingCallbacks = false
 
     override fun onDisconnected(listener: ((Throwable?) -> Unit)?) {
         this.listener = listener
-        usb?.onDisconnected(listener)
+        // Per-USB callbacks below reject retired SDK instances, including late release callbacks.
     }
 
     override suspend fun prepare(onWaking: () -> Unit) {
@@ -50,10 +57,26 @@ class WakeThenUsbSession(
     override suspend fun connect(): CameraInfo {
         check(!released && wake == null) { "Wake cleanup must finish before USB connection" }
         currentCoroutineContext().ensureActive()
-        check(usbReady()) { "Camera USB interface disappeared before connection" }
-        val session = usbFactory().also { usb = it }
-        session.onDisconnected(listener)
-        return session.connect()
+        // A cold SDK USB open can succeed at the OS level but never synchronize its protocol.
+        // Retry startup ONCE, with a fresh SDK instance, only after the timed-out one releases.
+        // Never retry an established connection, an explicit SDK error, or parent cancellation.
+        repeat(2) { attempt ->
+            check(usbReady()) { "Camera USB interface disappeared before connection" }
+            val session = usbFactory().also { usb = it }
+            acceptingCallbacks = true
+            session.onDisconnected { error ->
+                if (acceptingCallbacks && usb === session) listener?.invoke(error)
+            }
+            val info = withTimeoutOrNull(usbAttemptTimeoutMs) { session.connect() }
+            currentCoroutineContext().ensureActive()
+            if (info != null) return info
+            withContext(NonCancellable) { releaseUsb() }
+            currentCoroutineContext().ensureActive()
+            if (attempt == 1) error("Camera USB detected, but SDK handshake timed out after two attempts")
+            onUsbRetry()
+            delay(retryDelayMs)
+        }
+        error("Camera connection unavailable")
     }
 
     override val controls: CameraControls get() = checkNotNull(usb).controls
@@ -64,11 +87,22 @@ class WakeThenUsbSession(
 
     override suspend fun shutdown(expectedSerial: String, onIssuing: () -> Unit) = checkNotNull(usb).shutdown(expectedSerial, onIssuing)
 
+    private suspend fun releaseUsb() {
+        val session = usb ?: return
+        acceptingCallbacks = false
+        var failure: Exception? = null
+        try { session.onDisconnected(null) } catch (e: Exception) { failure = e }
+        try { session.release(); usb = null } catch (e: Exception) {
+            if (failure == null) failure = e else failure.addSuppressed(e)
+        }
+        failure?.let { throw it }
+    }
+
     override suspend fun release() {
         if (released) return
         // Failed cleanup leaves the resource attached, so CameraConnectionOwner blocks restart.
         wake?.let { it.release(); wake = null }
-        usb?.let { it.release(); usb = null }
+        releaseUsb()
         released = true
     }
 

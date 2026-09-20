@@ -8,7 +8,7 @@ import org.json.JSONObject
 import java.io.File
 import java.security.MessageDigest
 
-/** One bounded atomic private record. No re-commit/reboot/reconnect/capture authority survives. */
+/** One bounded atomic private record. No re-commit, reboot or capture authority survives. */
 object PendingUpdates {
     private fun file(context: Context) = AtomicFile(File(context.noBackupFilesDir, "pending-update.json"))
     fun installed(context: Context): InstalledIdentity {
@@ -37,7 +37,8 @@ object PendingUpdates {
         check(previous == null || context.packageManager.packageInstaller.getSessionInfo(previous.sessionId) == null) { "Previous installer session unresolved" }
         val current = installed(context)
         check(version > current.version && current.signerPins.isNotEmpty())
-        save(context, PendingUpdate(nonce, sessionId, current.packageName, version, current.signerPins, System.currentTimeMillis()))
+        save(context, PendingUpdate(nonce, sessionId, current.packageName, version, current.signerPins, System.currentTimeMillis(),
+            resumeConnection = !Prefs.usbAttachSuppressed(context)))
     }
     /** Unmatched/late callbacks cannot alter a newer intent or abandon its session. */
     @Synchronized fun callback(context: Context, nonce: String?, sessionId: Int, failed: Boolean): Boolean {
@@ -55,6 +56,17 @@ object PendingUpdates {
         save(context, reserved) // reserve before network I/O: process death cannot cause unbounded retry
         return outcome
     }
+    @Synchronized fun cancelConnectionResume(context: Context) {
+        val p = load(context) ?: return
+        if (p.resumeConnection && !p.resumeClaimed) save(context, p.copy(resumeClaimed = true))
+    }
+    /** Claim before issuing anything. Explicit Disconnect still wins at the service boundary. */
+    @Synchronized fun claimConnectionResume(context: Context, nonce: String): Boolean {
+        val p = load(context)?.takeIf { it.nonce == nonce } ?: return false
+        val next = PendingUpdatePolicy.reserveConnectionResume(p, installed(context), System.currentTimeMillis()) ?: return false
+        save(context, next)
+        return true
+    }
     fun message(outcome: UpdateOutcome) = JSONObject().put("type", "management_result").put("action", "update_app")
         .put("status", outcome.status).put("code", outcome.code)
 
@@ -62,8 +74,11 @@ object PendingUpdates {
         .put("packageName", p.packageName).put("expectedVersion", p.expectedVersion)
         .put("signerPins", JSONArray(p.signerPins.sorted())).put("createdAt", p.createdAt)
         .put("installerFailed", p.installerFailed).put("lastReport", p.lastReport).put("reportAttempts", p.reportAttempts)
+        .put("resumeConnection", p.resumeConnection).put("resumeClaimed", p.resumeClaimed)
     fun decode(j: JSONObject): PendingUpdate {
-        require(j.keys().asSequence().toSet() == setOf("nonce", "sessionId", "packageName", "expectedVersion", "signerPins", "createdAt", "installerFailed", "lastReport", "reportAttempts"))
+        val oldKeys = setOf("nonce", "sessionId", "packageName", "expectedVersion", "signerPins", "createdAt", "installerFailed", "lastReport", "reportAttempts")
+        require(j.keys().asSequence().toSet() in listOf(oldKeys, oldKeys + setOf("resumeConnection", "resumeClaimed")))
+        fun flag(k: String) = if (!j.has(k)) false else j.get(k) as? Boolean ?: error("Invalid pending update intent")
         fun text(k: String) = j.get(k) as? String ?: error("Invalid pending update intent")
         fun integer(k: String): Long { val v = j.get(k); require(v is Int || v is Long); return (v as Number).toLong() }
         val sessionId = integer("sessionId"); val attempts = integer("reportAttempts")
@@ -72,7 +87,8 @@ object PendingUpdates {
         require(pins.length() in 1..4)
         return PendingUpdate(text("nonce"), sessionId.toInt(), text("packageName"), integer("expectedVersion"),
             (0 until pins.length()).map { pins.get(it) as? String ?: error("Invalid signer pin") }.toSet(), integer("createdAt"),
-            j.get("installerFailed") as? Boolean ?: error("Invalid pending update intent"), text("lastReport"), attempts.toInt())
+            j.get("installerFailed") as? Boolean ?: error("Invalid pending update intent"), text("lastReport"), attempts.toInt(),
+            flag("resumeConnection"), flag("resumeClaimed"))
             .also(PendingUpdatePolicy::validate)
     }
 }

@@ -59,6 +59,20 @@ object Prefs {
 
     fun sharedSecret(context: Context): String? = prefs(context).getString(SHARED_SECRET, null)?.takeIf { it.isNotBlank() }
 
+    /** Stable identity for this phone's diagnostic stream, so the server can order and dedupe it. */
+    fun diagnosticRingId(context: Context): String {
+        val existing = prefs(context).getString("pref_diagnostic_ring", null)
+        if (existing != null && Regex("^[a-f0-9-]{36}$").matches(existing)) return existing
+        val fresh = java.util.UUID.randomUUID().toString()
+        prefs(context).edit().putString("pref_diagnostic_ring", fresh).commit()
+        return fresh
+    }
+    private fun ackKey(base: String) = "pref_diagnostic_acked_" + MasterTransfer.sha256(base.trimEnd('/').toByteArray())
+    fun diagnosticAcked(context: Context, base: String) = prefs(context).getLong(ackKey(base), 0)
+    fun setDiagnosticAcked(context: Context, base: String, seq: Long) {
+        prefs(context).edit().putLong(ackKey(base), seq).apply()
+    }
+
     /** Control WebSocket URL from an explicitly configured origin. */
     fun controlUrl(context: Context): String? {
         val raw = serverUrl(context).trim().ifBlank { return null }
@@ -74,7 +88,12 @@ object Prefs {
 
     /** Stop may race the physical boot caused by BLE. Do not let its later attach undo Stop. */
     fun usbAttachSuppressed(context: Context) = prefs(context).getBoolean(USB_ATTACH_SUPPRESSED, false)
-    fun suppressUsbAttach(context: Context, suppressed: Boolean) = prefs(context).edit().putBoolean(USB_ATTACH_SUPPRESSED, suppressed).commit()
+    fun suppressUsbAttach(context: Context, suppressed: Boolean): Boolean {
+        val saved = prefs(context).edit().putBoolean(USB_ATTACH_SUPPRESSED, suppressed).commit()
+        // Stop supersedes any unconsumed installer callback, even if Connect is pressed later.
+        if (suppressed) runCatching { PendingUpdates.cancelConnectionResume(context) }
+        return saved
+    }
 
     /** Expected camera identity; null accepts any single Insta360 camera. Set once the rig is known. */
     fun expectedCameraSerial(context: Context): String? = prefs(context).getString(CAMERA_SERIAL, null)?.takeIf { it.isNotBlank() }

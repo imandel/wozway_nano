@@ -15,9 +15,11 @@ class SessionWorkflowTest {
         var publish = true
         var cleanup: suspend () -> Unit = { media = false; events += "media-released" }
         var failed = false   // publication released after a failure, ready for a bounded retry
+        var continuityError: String? = null
         fun workflow(scope: CoroutineScope) = SessionWorkflow(scope, { preflight(); events += "preflight" }, { prepare() },
             { check(sd); events += "publish"; media = publish; failed = !publish; publish }, { events += "stop-media" },
-            { cleanup() }, { check(!media); events += "finalize-sd"; sd = false }, { media }, { failed })
+            { cleanup() }, { check(!media); events += "finalize-sd"; sd = false }, { media }, { failed },
+            continuityFailure = { continuityError })
     }
     @Test fun sdStartsBeforeMediaAndExplicitEndFinalizesAfterMediaRelease() = runTest {
         val r = Rig(); val s = r.workflow(backgroundScope)
@@ -71,6 +73,27 @@ class SessionWorkflowTest {
     @Test fun emergencyCancellationDoesNotFinalizeCapture() = runTest {
         val r = Rig(); val s = r.workflow(backgroundScope); s.start(); runCurrent(); s.cancelAndJoin()
         assertTrue(r.sd); assertFalse(r.events.contains("finalize-sd"))
+    }
+
+    @Test fun lostCameraLeaseEndsPublicationRetriesWithoutTouchingSdOrClaimingItContinues() = runTest {
+        val r = Rig(); val s = r.workflow(backgroundScope); s.start(); runCurrent()
+        r.media = false; r.failed = true; r.continuityError = "Camera interrupted; recording state needs checking"
+        advanceTimeBy(1_001); runCurrent()
+        assertEquals("error", s.state.value.phase)
+        assertEquals(r.continuityError, s.state.value.error)
+        r.continuityError = null // USB returns, but there is no implicit Start or SD adoption.
+        advanceTimeBy(120_000); runCurrent()
+        assertEquals(1, r.events.count { it == "publish" }); assertEquals(1, r.starts)
+        assertTrue(r.sd); assertFalse(r.events.contains("finalize-sd"))
+    }
+
+    @Test fun continuityLostDuringBackoffCannotRepublishAfterReconnect() = runTest {
+        val r = Rig(); val s = r.workflow(backgroundScope); s.start(); runCurrent()
+        r.media = false; r.failed = true; advanceTimeBy(1_001); runCurrent()
+        r.continuityError = "capture ownership lost"
+        advanceTimeBy(6_000); runCurrent()
+        assertEquals("error", s.state.value.phase); assertEquals(1, r.events.count { it == "publish" })
+        assertTrue(r.sd)
     }
 
     /** A Wi-Fi/cellular handover drops publication; the rig retries its own, never the master. */

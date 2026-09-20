@@ -23,6 +23,8 @@ import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 
@@ -35,7 +37,9 @@ class InstaUsbSession internal constructor(
     private val previewResolution: StreamResolution = StreamResolution.STREAM_1920_960_30FPS,
 ) : CameraSession {
     private var disconnectListener: DisconnectListener? = null
-    private var released = false
+    @Volatile private var released = false
+    private var nativeReleased = false
+    private val releaseMutex = Mutex()
     private val preview = AtomicReference<SdkPreviewStream?>(null)
     private val operational = lazy { InstaCameraControls(device, { preview.get() != null }, { released }) }
     override val controls: CameraControls get() = operational.value
@@ -44,7 +48,10 @@ class InstaUsbSession internal constructor(
         disconnectListener?.let { device.unregisterDisconnectListener(it) }
         disconnectListener = listener?.let { callback ->
             object : DisconnectListener {
-                override fun onDisconnect(throwable: Throwable?) = callback(throwable)
+                override fun onDisconnect(throwable: Throwable?) {
+                    Log.w("InstaUsbSession", "Camera disconnected: ${throwable?.javaClass?.simpleName ?: "SDK callback"}")
+                    callback(throwable)
+                }
             }
         }
         disconnectListener?.let { device.registerDisconnectListener(it) }
@@ -85,6 +92,11 @@ class InstaUsbSession internal constructor(
                     device.capture.functionMode.setValue(FunctionMode.VIDEO_NORMAL).getOrThrow()
                 }
             }
+            sink.onGyroProfile(cameraGyroProfile(
+                device.system.getCameraType().getOrNull()?.name,
+                device.system.getFirmwareRevision().getOrNull(),
+                device.capture.lensType.getValue().getOrNull() == SensorMode.ALL,
+                device.capture.functionMode.getValue().getOrNull() == FunctionMode.VIDEO_NORMAL))
             device.preview.init(app)
             device.preview.registerCameraStreamListener(stream.listener)
             stream.registered = true
@@ -103,7 +115,10 @@ class InstaUsbSession internal constructor(
             stream.open = true
             return stream
         } catch (error: Throwable) {
-            withContext(NonCancellable) { stream.shutdown(notify = false) }
+            withContext(NonCancellable) {
+                try { stream.shutdown(notify = false) }
+                catch (cleanup: Exception) { if (cleanup !== error) error.addSuppressed(cleanup) }
+            }
             throw if (error is PreviewException) error else PreviewException("Preview open failed: ${error.message}", error)
         }
     }
@@ -134,7 +149,9 @@ class InstaUsbSession internal constructor(
                         state = offsets?.offsetState ?: -1, detectedType = offsets?.offsetDetectedType ?: -1,
                         srcWidth = crop?.src_width ?: 0, srcHeight = crop?.src_height ?: 0,
                         dstWidth = crop?.dst_width ?: 0, dstHeight = crop?.dst_height ?: 0,
-                        cropOffsetX = crop?.crop_offset_x ?: 0, cropOffsetY = crop?.crop_offset_y ?: 0))
+                        cropOffsetX = crop?.crop_offset_x ?: 0, cropOffsetY = crop?.crop_offset_y ?: 0,
+                        stabOffset = update.stabOffset, previewWidth = update.previewWidth,
+                        previewHeight = update.previewHeight, previewFps = update.previewFps))
                 }
             }
             override fun onStreamDataNotify(frame: PreviewStreamFrame) {
@@ -152,9 +169,14 @@ class InstaUsbSession internal constructor(
 
         override fun requestKeyframe() { if (open) device.preview.requestStreamIframe() }
 
-        override suspend fun close() = shutdown(notify = false)
+        override suspend fun close() {
+            // Full SDK destruction is a stronger barrier than the camera's missing idle ACK.
+            // Streaming can retry ONLY this old preview close after the session releases.
+            if (!released) shutdown(notify = false)
+        }
 
         suspend fun shutdown(notify: Boolean) {
+            if (released) return
             if (!closing.compareAndSet(false, true)) { closed.await(); return }
             open = false
             try {
@@ -208,18 +230,36 @@ class InstaUsbSession internal constructor(
         // USB disappearance is our observable completion, not a measurement of power consumption.
     }
 
-    override suspend fun release() {
-        if (released) return
-        preview.get()?.let { withContext(NonCancellable) { it.shutdown(notify = true) } }
-        // release() includes disconnect; do not send a second disconnect command.
-        // isConnected() reads a cached flag which can remain true after release destroys
-        // the SDK's event collector. Never use that dead object as a teardown barrier.
-        // Hardware tests check rapid reopen and eventual closure of process USB fds;
-        // this API return alone is not proof that every private SDK worker has joined.
-        if (operational.isInitialized()) operational.value.close()
-        device.release()
-        released = true
-        sdkLease?.close()
+    override suspend fun release() = withContext(NonCancellable) {
+        releaseMutex.withLock {
+            if (released) return@withLock
+            val preliminary = releaseCameraResources(
+                closePreview = { preview.get()?.shutdown(notify = true) },
+                closeControls = { if (operational.isInitialized()) operational.value.close() },
+                releaseDevice = {
+                    // Includes disconnect. Even a preview-idle timeout MUST reach full SDK release.
+                    if (!nativeReleased) { device.release(); nativeReleased = true }
+                },
+                verifyReleased = {
+                    if (application != null) {
+                        SdkReleaseBarrier.awaitReleased(device)
+                        verifyUsbRelease {
+                            val entries = java.io.File("/proc/self/fd").list() ?: error("Native USB descriptor inspection unavailable")
+                            entries.mapNotNull { name ->
+                                try { android.system.Os.readlink("/proc/self/fd/$name") }
+                                catch (e: android.system.ErrnoException) {
+                                    if (e.errno == android.system.OsConstants.ENOENT) null
+                                    else throw IllegalStateException("Native USB descriptor inspection unavailable", e)
+                                }
+                            }
+                        }
+                    }
+                })
+            preview.set(null)
+            released = true
+            sdkLease?.close()
+            if (preliminary != null) Log.w("InstaUsbSession", "Preview close failed; full SDK and USB release verified", preliminary)
+        }
     }
 
     companion object {
@@ -232,15 +272,21 @@ class InstaUsbSession internal constructor(
             usbReady = { usbReady(application) },
             wakeFactory = { InstaBleWake.create(application, it) },
             usbFactory = { create(application) },
+            onUsbRetry = { Log.w("InstaUsbSession", "USB handshake stalled; previous SDK released; retrying startup once") },
         )
 
-        /** Charging/bootstrap enumeration is not an SDK camera; reject multiple ready cameras. */
-        fun usbReady(application: Application): Boolean {
-            val count = application.getSystemService(UsbManager::class.java).deviceList.values.count {
+        /** Physical enumeration is not proof that the camera protocol is connected or healthy. */
+        fun usbPresence(application: Application): String = runCatching {
+            when (application.getSystemService(UsbManager::class.java).deviceList.values.count {
                 it.vendorId == 0x2e1a || it.vendorId == 0x4255
-            }
-            check(count <= 1) { "Multiple Insta360 USB cameras attached" }
-            return count == 1
+            }) { 0 -> "absent"; 1 -> "present"; else -> "multiple" }
+        }.getOrDefault("unknown")
+
+        fun usbReady(application: Application): Boolean {
+            val presence = usbPresence(application)
+            check(presence != "multiple") { "Multiple Insta360 USB cameras attached" }
+            check(presence != "unknown") { "Camera USB presence unavailable" }
+            return presence == "present"
         }
 
         fun create(application: Application): InstaUsbSession {

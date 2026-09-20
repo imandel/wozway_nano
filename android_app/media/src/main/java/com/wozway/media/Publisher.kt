@@ -45,6 +45,8 @@ data class PublishState(
     val audioCapturing: Boolean = false,
     /** A remote audio subscription exists, not proof of speaker audibility. */
     val remoteAudioSubscribed: Boolean = false,
+    /** Exact publication identity for preview calibration provenance. */
+    val videoTrackId: String? = null,
 )
 
 /**
