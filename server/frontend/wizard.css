@@ -1,6 +1,7 @@
 :root {
     color-scheme: light;
     --paper: #f0ecdf; --ink: #20271f; --muted: #596151; --line: #c4c7b9;
+    --warning-ink: #795000; --live-mic-ink: #9d3027;
     --field: #fffdf6; --hover: #e4e3d5; --accent: #345333; --danger: #9d3027;
     --surface: #141a16; --view-ink: #e6e9df; --view-muted: #bbc4b5; --view-line: #556250; --amber: #e7bb66;
     font: 13px/1.4 'Avenir Next', 'Trebuchet MS', sans-serif;
@@ -88,7 +89,7 @@ pre { font: 12px/1.5 'SFMono-Regular', Consolas, monospace; white-space: pre-wra
 #listen[aria-pressed=true] { border-color: var(--amber); color: var(--amber); }
 #talk[data-state=requesting] { border-color: var(--amber); }
 #talk[data-locked=true] { background: #c2482f; border-color: #c2482f; color: #fff; }
-#talk-lock[aria-pressed=true] { border-color: #c2482f; color: #ffb3a5; }
+#talk-lock[aria-pressed=true] { border-color: var(--live-mic-ink); color: var(--live-mic-ink); }
 .setting-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 8px; }
 .calibration { font-size: 12px; }
 .calibration p { color: var(--muted); }
@@ -180,7 +181,7 @@ pre { font: 12px/1.5 'SFMono-Regular', Consolas, monospace; white-space: pre-wra
 .viewer-receive[data-fault='yes'] { color: var(--amber); font-weight: 600; }
 
 /* The card is about to fill: the one thing the camera will do by itself, mid-drive. */
-#sd-state[data-warning='true'] { color: var(--amber); font-weight: 600; }
+#sd-state[data-warning='true'] { color: var(--warning-ink); font-weight: 600; }
 
 /* Speed from a network fix is not a speed. */
 #speed-value[data-untrusted='true'] { color: var(--muted); }

@@ -169,7 +169,7 @@ class WozwayService : Service() {
             if (it.phase == CameraConnectionOwner.Phase.SHUTDOWN) releasedIdle = true
             mutableCamera.value = it; updateNotification(it); reportState()
         } }
-        scope.launch { streaming.state.collect { mutableStream.value = it; if (::operations.isInitialized) it.startedAt?.let(operations::linkPublication); reportState() } }
+        scope.launch { streaming.state.collect { if (it.stream == "error" && mutableStream.value.stream != "error") diagnostics.add("discontinuity_publication_lost"); mutableStream.value = it; if (::operations.isInitialized) it.startedAt?.let(operations::linkPublication); reportState() } }
         operations = CameraOperations(this, scope, owner, { streaming.state.value }, streaming::requireReleased, ::sendToControl)
         workflow = SessionWorkflow(scope,
             { streaming.requireReleased(); enterMicrophoneForeground() }, operations::prepareSession, streaming::start,
@@ -274,9 +274,10 @@ class WozwayService : Service() {
     fun handle(command: Command, source: CommandSource) {
         Log.i(TAG, "command ${command.action} from $source (camera=${owner.state.value.phase})")
         if (shuttingDown) { Log.w(TAG, "ignored during shutdown"); return }
+        if (command == Command.CollectDiagnostics) { collectDiagnostics(); return }
         if (management.isHeld()) { managementResult(command.action, "refused", "management_busy"); return }
         when (command) {
-            Command.RebootPhone, Command.CollectDiagnostics, is Command.UpdateApp, is Command.SetVolume -> manage(command)
+            Command.RebootPhone, is Command.UpdateApp, is Command.SetVolume -> manage(command)
             Command.ConnectCamera -> {
                 if (source == CommandSource.USB_ATTACH && Prefs.usbAttachSuppressed(this)) return
                 releasedIdle = false
@@ -372,7 +373,6 @@ class WozwayService : Service() {
         // why state jumped: an unclean previous run, a camera that vanished, capture it cannot own.
         scope.launch {
             var lastCamera = owner.state.value.phase
-            var lastStream = streaming.state.value.stream
             var sawUnowned = false
             var lastProtection: String? = null
             var lastThermal: String? = null
@@ -396,13 +396,10 @@ class WozwayService : Service() {
                 if (lastCamera == CameraConnectionOwner.Phase.CONNECTED && camera != CameraConnectionOwner.Phase.CONNECTED &&
                     camera != CameraConnectionOwner.Phase.SHUTTING_DOWN) diagnostics.add("discontinuity_camera_lost")
                 lastCamera = camera
-                val stream = streaming.state.value.stream
-                if (lastStream == "live" && stream == "error") diagnostics.add("discontinuity_publication_lost")
-                lastStream = stream
                 val journal = journalSummary()
                 val unowned = journal.optString("captureState") == "RECORDING" && !journal.optBoolean("owned")
                 if (unowned && !sawUnowned) diagnostics.add("discontinuity_capture_unowned")
-                if (!unowned && sawUnowned) diagnostics.add("discontinuity_capture_reclaimed")
+
                 sawUnowned = unowned
             }
         }
@@ -413,7 +410,7 @@ class WozwayService : Service() {
         }
     }
 
-    /** Bounded, identifier-free view of the journal: counts, ownership and reclaimability. */
+    /** Bounded, identifier-free view of the journal: counts and ownership. */
     private fun journalSummary(): JSONObject {
         val state = runCatching { JSONObject(operations.state.value) }.getOrNull() ?: return JSONObject().put("available", false)
         val phases = runCatching {
@@ -429,6 +426,42 @@ class WozwayService : Service() {
             .put("captureState", runCatching { state.getJSONObject("health").optString("capture") }.getOrDefault("unknown"))
     }
 
+    /** Read-only snapshot: never reserves the mutation/installer boundary. */
+    private fun collectDiagnostics() = scope.launch {
+        try {
+            val info = JSONObject().put("versionCode", packageManager.getPackageInfo(packageName, 0).longVersionCode)
+                .put("cameraPhase", owner.state.value.phase.name).put("mediaPhase", streaming.state.value.stream)
+                .put("sessionPhase", workflow.state.value.phase).put("deviceOwner", DeviceAdmin.isDeviceOwner(this@WozwayService))
+                .put("micRoute", streaming.state.value.micRoute?.takeIf { it in listOf("phone", "bluetooth", "wired") } ?: "unknown")
+                .put("configuredAudioRoute", Prefs.audioRoute(this@WozwayService).takeIf { it in listOf("auto", "phone", "bluetooth") } ?: "auto")
+                .put("configurationBoundaryHeld", configurationBoundary.isHeld())
+                .put("diagnosticStorageError", diagnostics.persistenceError ?: JSONObject.NULL)
+                .put("protections", protections().let { p ->
+                    JSONObject().put("wakeLock", p.wakeLockHeld).put("wifiLock", p.wifiLockHeld)
+                        .put("onWifi", p.onWifi).put("batteryOptimizationExempt", p.batteryOptimizationExempt)
+                        .put("backgroundDataRestricted", p.backgroundDataRestricted)
+                        .put("standbyBucket", p.standbyBucket).put("thermal", p.thermal)
+                        .put("warnings", JSONArray(p.warnings().take(6)))
+                })
+                .put("cameraError", owner.state.value.error?.take(200) ?: JSONObject.NULL)
+                .put("mediaError", streaming.state.value.error?.take(200) ?: JSONObject.NULL)
+                .put("sessionError", workflow.state.value.error?.take(200) ?: JSONObject.NULL)
+                .put("journal", journalSummary())
+                // Bounded, observation-only evidence; this does not identify a wire layout.
+                .put("frameShape", streaming.state.value.frameShape?.let { s ->
+                    JSONObject().put("type", s.type.name).put("samples", s.samples)
+                        .put("sizes", JSONArray(s.sizes.take(16))).put("firstBytesHex", s.firstBytesHex)
+                } ?: JSONObject.NULL)
+                .put("events", JSONArray(diagnostics.snapshot().map { JSONObject().put("at", it.at).put("event", it.event) }))
+            val message = JSONObject().put("type", "diagnostics").put("diagnostics", info)
+            check(message.toString().toByteArray(Charsets.UTF_8).size <= 64 * 1024)
+            check(control?.send(message) == true) { "Authenticated control unavailable" }
+            managementResult(Command.CollectDiagnostics.action, "completed", "diagnostics_sent")
+        } catch (_: Exception) {
+            managementResult(Command.CollectDiagnostics.action, "failed", "diagnostics_unavailable")
+        }
+    }
+
     private fun manage(command: Command) {
         if (!management.enter()) {
             Log.w(TAG, "Management busy; refused ${command.action}")
@@ -441,67 +474,36 @@ class WozwayService : Service() {
             // Installs legitimately take a while; nothing legitimately takes longer than this.
             val watchdog = launch { delay(MANAGEMENT_TIMEOUT_MS); Log.w(TAG, "Management timed out: ${command.action}"); managementJob?.cancel() }
             try {
-                if (command == Command.CollectDiagnostics) {
-                    val info = JSONObject().put("versionCode", packageManager.getPackageInfo(packageName, 0).longVersionCode)
-                        .put("cameraPhase", owner.state.value.phase.name).put("mediaPhase", streaming.state.value.stream)
-                        .put("sessionPhase", workflow.state.value.phase).put("deviceOwner", DeviceAdmin.isDeviceOwner(this@WozwayService))
-                        .put("micRoute", streaming.state.value.micRoute?.takeIf { it in listOf("phone", "bluetooth", "wired") } ?: "unknown")
-                        .put("configuredAudioRoute", Prefs.audioRoute(this@WozwayService).takeIf { it in listOf("auto", "phone", "bluetooth") } ?: "auto")
-                        .put("configurationBoundaryHeld", configurationBoundary.isHeld())
-                        .put("protections", protections().let { p ->
-                            JSONObject().put("wakeLock", p.wakeLockHeld).put("wifiLock", p.wifiLockHeld)
-                                .put("onWifi", p.onWifi).put("batteryOptimizationExempt", p.batteryOptimizationExempt)
-                                .put("backgroundDataRestricted", p.backgroundDataRestricted)
-                                .put("standbyBucket", p.standbyBucket).put("thermal", p.thermal)
-                                .put("warnings", JSONArray(p.warnings().take(6)))
-                        })
-                        .put("cameraError", owner.state.value.error?.take(200) ?: JSONObject.NULL)
-                        .put("mediaError", streaming.state.value.error?.take(200) ?: JSONObject.NULL)
-                        .put("sessionError", workflow.state.value.error?.take(200) ?: JSONObject.NULL)
-                        .put("journal", journalSummary())
-                        // Unparsed payload shapes (the camera's own IMU frames) so a single short
-                        // session identifies the layout instead of guessing at it.
-                        .put("frameShape", streaming.state.value.frameShape?.let { s ->
-                            JSONObject().put("type", s.type.name).put("samples", s.samples)
-                                .put("sizes", JSONArray(s.sizes.take(16))).put("firstBytesHex", s.firstBytesHex)
-                        } ?: JSONObject.NULL)
-                        .put("events", JSONArray(diagnostics.snapshot().map { JSONObject().put("at", it.at).put("event", it.event) }))
-                    val message = JSONObject().put("type", "diagnostics").put("diagnostics", info)
-                    check(message.toString().toByteArray(Charsets.UTF_8).size <= 64 * 1024)
-                    check(control?.send(message) == true) { "Authenticated control unavailable" }
-                    managementResult(command.action, "completed", "diagnostics_sent")
+                check(DeviceAdmin.isDeviceOwner(this@WozwayService)) { "Device owner required" }
+                if (command is Command.SetVolume) {
+                    require(command.percent in 0..100)
+                    val audio = getSystemService(android.media.AudioManager::class.java)
+                    check(!audio.isVolumeFixed) { "Volume fixed" }
+                    val max = audio.getStreamMaxVolume(android.media.AudioManager.STREAM_MUSIC)
+                    val min = audio.getStreamMinVolume(android.media.AudioManager.STREAM_MUSIC)
+                    audio.setStreamVolume(android.media.AudioManager.STREAM_MUSIC, (max * command.percent / 100).coerceIn(min, max), 0)
+                    managementResult(command.action, "completed", "media_volume_set")
                 } else {
-                    check(DeviceAdmin.isDeviceOwner(this@WozwayService)) { "Device owner required" }
-                    if (command is Command.SetVolume) {
-                        require(command.percent in 0..100)
-                        val audio = getSystemService(android.media.AudioManager::class.java)
-                        check(!audio.isVolumeFixed) { "Volume fixed" }
-                        val max = audio.getStreamMaxVolume(android.media.AudioManager.STREAM_MUSIC)
-                        val min = audio.getStreamMinVolume(android.media.AudioManager.STREAM_MUSIC)
-                        audio.setStreamVolume(android.media.AudioManager.STREAM_MUSIC, (max * command.percent / 100).coerceIn(min, max), 0)
-                        managementResult(command.action, "completed", "media_volume_set")
-                    } else {
-                        val safety = maintenance()
-                        safety.prepare()
-                        managementResult(command.action, "accepted", "idle_verified")
-                        val updater = AppUpdater(this@WozwayService)
-                        if (command is Command.UpdateApp) staged = updater.stage(command.releaseId)
-                        safety.release()
-                        when (command) {
-                            Command.RebootPhone -> {
-                                managementResult(command.action, "accepted", "reboot_requested")
-                                getSystemService(android.app.admin.DevicePolicyManager::class.java).reboot(android.content.ComponentName(this@WozwayService, DeviceAdmin::class.java))
-                                // Keep the reservation if the platform returns before reboot.
-                                installing = true
-                            }
-                            is Command.UpdateApp -> {
-                                installing = true
-                                val token = java.util.UUID.randomUUID().toString().also { installToken = it }
-                                withContext(Dispatchers.IO) { updater.install(checkNotNull(staged), token) }
-                                managementResult(command.action, "accepted", "install_committed")
-                            }
-                            else -> error("Invalid management operation")
+                    val safety = maintenance()
+                    safety.prepare()
+                    managementResult(command.action, "accepted", "idle_verified")
+                    val updater = AppUpdater(this@WozwayService)
+                    if (command is Command.UpdateApp) staged = updater.stage(command.releaseId)
+                    safety.release()
+                    when (command) {
+                        Command.RebootPhone -> {
+                            managementResult(command.action, "accepted", "reboot_requested")
+                            getSystemService(android.app.admin.DevicePolicyManager::class.java).reboot(android.content.ComponentName(this@WozwayService, DeviceAdmin::class.java))
+                            // Keep the reservation if the platform returns before reboot.
+                            installing = true
                         }
+                        is Command.UpdateApp -> {
+                            installing = true
+                            val token = java.util.UUID.randomUUID().toString().also { installToken = it }
+                            withContext(Dispatchers.IO) { updater.install(checkNotNull(staged), token) }
+                            managementResult(command.action, "accepted", "install_committed")
+                        }
+                        else -> error("Invalid management operation")
                     }
                 }
             } catch (_: Exception) {
@@ -511,8 +513,21 @@ class WozwayService : Service() {
                 watchdog.cancel()
                 staged?.file?.delete()
                 if (!installing) { installToken = null; management.leave() }
+                else watchManagementConfirmation(command)
             }
         }.also { it.start() }
+    }
+
+    private var confirmationWatch: Job? = null
+    /** A submitted platform operation can outlive its coroutine. Never silently retain its lease. */
+    private fun watchManagementConfirmation(command: Command) {
+        confirmationWatch?.cancel()
+        confirmationWatch = scope.launch {
+            delay(MANAGEMENT_TIMEOUT_MS)
+            val token = installToken
+            if (command is Command.UpdateApp && token != null) onInstallResult(token)
+            else if (installing) managementResult(command.action, "failed", "reboot_confirmation_unresolved")
+        }
     }
 
     private fun onInstallResult(attempt: String) {
@@ -526,9 +541,23 @@ class WozwayService : Service() {
                 if (!installing || attempt != installToken) return@synchronized
                 // Installer STATUS_SUCCESS alone is not proof across package/process replacement.
                 // The durable intent and current PackageManager identity determine the report.
+                val pending = runCatching { PendingUpdates.load(this@WozwayService) }.getOrNull()
+                val outcome = runCatching { pending?.let { p -> PendingUpdatePolicy.outcome(p,
+                    PendingUpdates.installed(this@WozwayService),
+                    packageManager.packageInstaller.getSessionInfo(p.sessionId) != null, System.currentTimeMillis()) } }.getOrNull()
                 reportStoredUpdate()
+                if (outcome?.status !in listOf("completed", "failed")) {
+                    managementResult("update_app", "failed", "install_confirmation_unresolved")
+                    return@synchronized // An uncertain platform commit is not permission to mutate the rig.
+                }
+                confirmationWatch?.cancel(); confirmationWatch = null
                 installing = false; installToken = null
                 management.leave()
+                if (!shuttingDown) {
+                    if (speech == null) speech = Speech(this@WozwayService, ::sendToControl)
+                    if (sensors == null) sensors = Sensors(this@WozwayService, ::sendToControl)
+                    enterForeground()
+                }
             }
         }
     }
@@ -562,13 +591,6 @@ class WozwayService : Service() {
         stream.startedAt?.let { message.put("streamStartTime", it) }
         stream.firstFrameCameraMs?.let { message.put("cameraTimestampMs", it) }
         stream.micRoute?.let { message.put("micRoute", it) }
-        // The camera's own horizon: the phone's IMU is on a different mount and cannot supply this.
-        stream.cameraOrientation?.let { o ->
-            message.put("cameraOrientation", JSONObject()
-                .put("rollDegrees", String.format("%.2f", o.rollDegrees).toDouble())
-                .put("pitchDegrees", String.format("%.2f", o.pitchDegrees).toDouble())
-                .put("samples", o.samples).put("layout", o.layout ?: JSONObject.NULL))
-        }
         // Bounded, and only what a projection needs: no identifiers, no free-form camera text.
         stream.calibration?.let { c ->
             message.put("calibration", JSONObject()

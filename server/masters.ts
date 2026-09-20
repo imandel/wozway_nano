@@ -144,7 +144,7 @@ export class MasterArchive {
                     if (bytes.length !== expected || expected <= 0) throw new HttpError(400, 'Incorrect chunk length');
                     const digest = createHash('sha256').update(bytes).digest('hex');
                     if (digest !== req.headers.get('x-chunk-sha256')) throw new HttpError(422, 'Chunk checksum mismatch');
-                    const fs = await statfs(dir); if (fs.bavail * fs.bsize < bytes.length + 64 * 1024 ** 2) throw new HttpError(507, 'Archive storage low');
+                    const fs = await statfs(dir); if (fs.bavail * fs.bsize < bytes.length + 2 * 1024 ** 3) throw new HttpError(507, 'Archive storage low');
                     await this.regular(part, true);
                     const output = await open(part, constants.O_RDWR | constants.O_CREAT | constants.O_NOFOLLOW, 0o600);
                     try {

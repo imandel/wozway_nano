@@ -37,15 +37,13 @@ interface PreviewSink {
     fun onFrame(frame: PreviewFrame)
     fun onParams(width: Int, height: Int, fps: Int) {}
     fun onCalibration(calibration: PreviewCalibration) {}
-    /** Reported once per stream for payloads we do not yet parse; bounded and identifier-free. */
-    fun onFrameShape(shape: FrameShape) {}
     /** Stream ended without [PreviewStream.close]; error null means the camera went idle on its own. */
     fun onEnded(error: Throwable?) {}
 }
 
 interface PreviewStream {
     fun requestKeyframe()
-    /** Idempotent. Returns once the SDK reports idle or the wait times out; never throws for a stream that already ended. */
+    /** Idempotent barrier. Unconfirmed native cleanup throws and must block a competing preview. */
     suspend fun close()
 }
 

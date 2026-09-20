@@ -24,17 +24,17 @@ export function receiveFault(previous, current) {
     const lost = (current.packetsLost ?? 0) - (previous.packetsLost ?? 0);
     const loss = packets + lost > 0 ? (100 * lost) / (packets + lost) : 0;
     if (frozen > seconds + 0.5) return null;              // impossible: the baseline predates this window
-    if (frozen >= 0.5) return `Video froze ${frozen.toFixed(1)}s of the last ${Math.round(seconds)}s · SD unaffected`;
-    if (packets === 0) return `No video arriving for ${Math.round(seconds)}s · SD unaffected`;
-    if (fps < 5) return `Video at ${fps.toFixed(1)} fps · SD unaffected`;
-    if (loss >= 3) return `Losing ${loss.toFixed(1)}% of video packets · SD unaffected`;
-    if (fps < 15) return `Video slow: ${fps.toFixed(0)} fps · SD unaffected`;
+    if (frozen >= 0.5) return `Video froze ${frozen.toFixed(1)}s of the last ${Math.round(seconds)}s · SD independent`;
+    if (packets === 0) return `No video arriving for ${Math.round(seconds)}s · SD independent`;
+    if (fps < 5) return `Video at ${fps.toFixed(1)} fps · SD independent`;
+    if (loss >= 3) return `Losing ${loss.toFixed(1)}% of video packets · SD independent`;
+    if (fps < 15) return `Video slow: ${fps.toFixed(0)} fps · SD independent`;
     return null;
 }
 
 export function previewMessage({ key, connected, phonePresent, age, hidden = false }) {
     if (!key) return 'No video · key required';
-    if (!connected) return 'Viewer offline · SD unchanged';
+    if (!connected) return 'Viewer offline · SD independent';
     if (!phonePresent) return 'No phone upload';
     if (hidden) return 'Rendering paused · this tab is hidden';
     if (age === null) return 'Awaiting video';
@@ -50,8 +50,8 @@ export function createLiveViewer({ root, auxiliaryRoot = root, video, stream = '
     el('projection-controls').innerHTML = projectionControls({ zoom: false, calibration: false });
     let room = null, generation = 0, abort = null, key = '', disposed = false, selectedVideo = null;
     let lastFrame = null, frameCount = 0, audioBytes = 0, audioRoute = 'not reported';
-    let health = null, lastStat = null, lensOffset = null; const receiveFaults = [];
-    let videoWatch = null, videoMissingSince = null, lastRejoinAt = 0;
+    let health = null, lastStat = null; const receiveFaults = [];
+    let videoWatch = null, videoMissingSince = null, lastRejoinAt = 0, retryTimer = null, wantView = false;
     let mediaReady = false, phonePresent = false, viewPhase = 'idle';
     // User mute is independent from temporary PTT ducking and browser autoplay permission.
     let userMuted = false, talking = false, playbackBlocked = false, videoBlocked = false, unlockPending = false, playbackError = '';
@@ -103,11 +103,18 @@ export function createLiveViewer({ root, auxiliaryRoot = root, video, stream = '
      * A publication that restarts under us must not leave the operator staring at nothing. If the
      * phone is present but no video track is attached for long enough, rejoin once, bounded.
      */
+    function scheduleRetry() {
+        if (disposed || !wantView || !key || retryTimer) return;
+        retryTimer = setTimeout(() => {
+            retryTimer = null;
+            if (!disposed && wantView && key) { lastRejoinAt = Date.now(); void join(key); }
+        }, Math.max(REJOIN_INTERVAL_MS, REJOIN_INTERVAL_MS - (Date.now() - lastRejoinAt)));
+    }
     function watchForMissingVideo() {
         if (videoWatch) clearInterval(videoWatch);
         videoWatch = setInterval(() => {
             if (disposed || monitor || room?.state !== ConnectionState.Connected || !phonePresent) { videoMissingSince = null; return; }
-            if (selectedVideo) { videoMissingSince = null; return; }
+            if (tabHidden() || playbackBlocked || selectedVideo && lastFrame !== null && performance.now() - lastFrame < VIDEO_MISSING_MS) { videoMissingSince = null; return; }
             videoMissingSince ??= Date.now();
             const missingFor = Date.now() - videoMissingSince;
             if (missingFor < VIDEO_MISSING_MS || Date.now() - lastRejoinAt < REJOIN_INTERVAL_MS) return;
@@ -127,16 +134,17 @@ export function createLiveViewer({ root, auxiliaryRoot = root, video, stream = '
             let inbound = null;
             try { (await receiver.getStats()).forEach(r => { if (r.type === 'inbound-rtp' && r.kind === 'video') inbound = r; }); }
             catch { return; }
-            if (!inbound) return;
+            if (!inbound || selectedVideo !== track) return;
             const current = { at: Date.now(), hidden: tabHidden(), framesReceived: inbound.framesReceived ?? 0,
                 totalFreezesDuration: inbound.totalFreezesDuration ?? 0,
                 packetsReceived: inbound.packetsReceived ?? 0, packetsLost: inbound.packetsLost ?? 0,
                 jitter: inbound.jitter ?? 0, nackCount: inbound.nackCount ?? 0 };
-            const fault = receiveFault(lastStat, current);
+            const previous = lastStat;
+            const fault = receiveFault(previous, current);
             lastStat = current;
             if (fault) {
                 const jitterMs = Math.round(1000 * (current.jitter ?? 0));
-                const nacks = (current.nackCount ?? 0) - (lastStat?.nackCount ?? current.nackCount ?? 0);
+                const nacks = (current.nackCount ?? 0) - (previous?.nackCount ?? current.nackCount ?? 0);
                 receiveFaults.unshift({ at: current.at, fault, detail: `jitter ${jitterMs}ms · ${nacks} retransmits` });
                 receiveFaults.length = Math.min(receiveFaults.length, 40);
                 paintFaultLog();
@@ -153,7 +161,7 @@ export function createLiveViewer({ root, auxiliaryRoot = root, video, stream = '
         const log = el('viewer-fault-log');
         if (!log) return;
         log.textContent = receiveFaults.length
-            ? receiveFaults.map(f => `${new Date(f.at).toLocaleTimeString()}  ${f.fault.replace(' · SD unaffected', '')}  (${f.detail})`).join('\n')
+            ? receiveFaults.map(f => `${new Date(f.at).toLocaleTimeString()}  ${f.fault.replace(' · SD independent', '')}  (${f.detail})`).join('\n')
             : 'No reception faults this session.';
     }
 
@@ -161,7 +169,7 @@ export function createLiveViewer({ root, auxiliaryRoot = root, video, stream = '
         const node = el('viewer-receive');
         if (!node) return;
         node.dataset.fault = fault || absent ? 'yes' : '';
-        node.textContent = absent ? `${absent} · SD unaffected` : fault ? fault
+        node.textContent = absent ? `${absent} · SD independent` : fault ? fault
             : receiveFaults.length ? `receiving normally · last fault ${new Date(receiveFaults[0].at).toLocaleTimeString()}: ${receiveFaults[0].fault.split(' · ')[0]}`
             : 'receiving normally';
     }
@@ -226,7 +234,9 @@ export function createLiveViewer({ root, auxiliaryRoot = root, video, stream = '
         lastFrame = null; frameCount = 0; audioBytes = 0;
         playbackBlocked = false; videoBlocked = false; unlockPending = false; playbackError = '';
     }
-    async function leave() {
+    async function leave(manual = true) {
+        if (manual) wantView = false;
+        clearTimeout(retryTimer); retryTimer = null;
         const current = ++generation; abort?.abort(); abort = null; viewPhase = 'leaving';
         const old = room, pending = connectionPending; room = null; connectionPending = null; clearMedia();
         status('Viewer offline');
@@ -239,7 +249,8 @@ export function createLiveViewer({ root, auxiliaryRoot = root, video, stream = '
     }
     async function join(nextKey = key) {
         key = nextKey;
-        const leaving = leave(), current = generation;
+        const leaving = leave(false), current = generation;
+        wantView = !!key;
         viewPhase = 'joining'; status('Connecting…');
         await leaving;
         if (current !== generation || disposed) return;
@@ -247,11 +258,11 @@ export function createLiveViewer({ root, auxiliaryRoot = root, video, stream = '
         if (!key) { viewPhase = 'idle'; status('Not connected'); return; }
         setupProjection(); status('Connecting…');
         const request = new AbortController(); abort = request;
-        let joining = null;
+        let joining = null, retryable = true;
         const active = () => current === generation && !disposed;
         try {
             const response = await fetch(`/api/viewer-credentials?stream=${encodeURIComponent(stream)}`, { headers: { Authorization: `Bearer ${key}` }, signal: request.signal, cache: 'no-store', credentials: 'same-origin' });
-            if (!response.ok) throw new Error('credentials');
+            if (!response.ok) { retryable = response.status !== 401 && response.status !== 403; throw new Error('credentials'); }
             const credentials = await response.json();
             if (!active()) return;
             if (typeof credentials.url !== 'string' || !/^wss?:\/\//.test(credentials.url) || typeof credentials.token !== 'string' || credentials.room !== stream || typeof credentials.identity !== 'string') throw new Error('contract');
@@ -261,7 +272,7 @@ export function createLiveViewer({ root, auxiliaryRoot = root, video, stream = '
                 updateTalkAvailability();
                 if (track.kind === Track.Kind.Video && monitor) {
                     // Drop it straight back; the publication's existence is what we watch instead.
-                    publication.setSubscribed(false).catch(() => {});
+                    publication.setSubscribed(false);
                     paintReceive(null, 'monitor mode · video not pulled to this laptop');
                     return;
                 }
@@ -290,10 +301,13 @@ export function createLiveViewer({ root, auxiliaryRoot = root, video, stream = '
             joining.on(RoomEvent.TrackSubscriptionFailed, () => { if (active()) error('A media track could not be subscribed. Talk released; rejoin or check the publisher.'); });
             joining.on(RoomEvent.ParticipantConnected, participant => { if (active() && participant.identity === 'phone') { phonePresent = true; updateTalkAvailability(); } });
             joining.on(RoomEvent.ParticipantDisconnected, participant => { if (active() && participant.identity === 'phone') { phonePresent = false; updateTalkAvailability(); status('Phone upload offline'); } });
+            if (monitor) joining.on(RoomEvent.TrackPublished, (publication, participant) => {
+                if (active() && participant.identity === 'phone' && publication.kind === Track.Kind.Audio) publication.setSubscribed(true);
+            });
             joining.on(RoomEvent.TrackUnpublished, (publication, participant) => {
                 if (!active() || !monitor || participant.identity !== 'phone' || publication.kind !== Track.Kind.Video) return;
-                const fault = 'Phone stopped publishing video · SD unaffected';
-                receiveFaults.unshift({ at: Date.now(), fault, detail: 'monitor mode · publication gone' }); paintFaultLog(); paintReceive(fault);
+                const fault = 'Phone stopped publishing video · SD independent';
+                receiveFaults.unshift({ at: Date.now(), fault, detail: 'monitor mode · publication gone' }); receiveFaults.length = Math.min(receiveFaults.length,40); paintFaultLog(); paintReceive(fault);
                 fetch('/api/viewer-faults', { method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${key}` },
                     body: JSON.stringify({ fault, detail: 'monitor mode · publication gone', stream }) }).catch(() => {});
             });
@@ -302,13 +316,18 @@ export function createLiveViewer({ root, auxiliaryRoot = root, video, stream = '
             }
             joining.on(RoomEvent.Reconnecting, () => { if (!active()) return; viewPhase = 'reconnecting'; mediaReady = false; updateTalkAvailability(); status('Reconnecting'); });
             joining.on(RoomEvent.Reconnected, () => { if (!active()) return; viewPhase = 'connected'; mediaReady = true; phonePresent = joining.remoteParticipants?.has('phone') === true; playbackBlocked = videoBlocked || joining.canPlaybackAudio === false; applyAudioMute(); status('Viewer connected'); updateTalkAvailability(); });
-            joining.on(RoomEvent.Disconnected, () => { if (!active()) return; clearMedia(); viewPhase = 'idle'; abort = null; status('Viewer offline'); });
+            joining.on(RoomEvent.Disconnected, () => { if (!active()) return; clearMedia(); viewPhase = 'idle'; abort = null; status('Viewer offline'); scheduleRetry(); });
             joining.on(RoomEvent.AudioPlaybackStatusChanged, () => { if (active()) { playbackBlocked = videoBlocked || joining.canPlaybackAudio === false; paintAudio(); } });
             joining.on(RoomEvent.MediaDevicesError, () => { if (active()) { talk.halt(); error('Media device failed. Talk released; check microphone permissions.'); } });
             status('Joining live view…');
             watchForMissingVideo();
-            connectionPending = joining.connect(credentials.url, credentials.token, { autoSubscribe: true })
-                .then(() => { if (joining.remoteParticipants?.has('phone')) { phonePresent = true; updateTalkAvailability(); paintPresence(); } });
+            connectionPending = joining.connect(credentials.url, credentials.token, { autoSubscribe: !monitor })
+                .then(() => {
+                    if (!active()) return;
+                    if (monitor) for (const publication of joining.remoteParticipants?.get('phone')?.trackPublications?.values() ?? [])
+                        if (publication.kind === Track.Kind.Audio) publication.setSubscribed(true);
+                    if (monitor) paintReceive(null, 'monitor mode · audio only');
+                    if (joining.remoteParticipants?.has('phone')) { phonePresent = true; updateTalkAvailability(); paintPresence(); } });
             await connectionPending;
             if (!active()) { await joining.disconnect(true); return; }
             if (joining.name !== credentials.room || joining.localParticipant.identity !== credentials.identity) throw new Error('room mismatch');
@@ -317,7 +336,7 @@ export function createLiveViewer({ root, auxiliaryRoot = root, video, stream = '
             status('Viewer connected'); updateTalkAvailability();
         } catch {
             if (joining) await joining.disconnect(true).catch(() => {});
-            if (active()) { clearMedia(); room = null; abort = null; viewPhase = 'idle'; status('Viewer unavailable'); error('Could not join live view. Check the key in Setup and your connection, then Join view. The camera session is unchanged.'); }
+            if (active()) { clearMedia(); room = null; abort = null; viewPhase = 'idle'; status('Viewer unavailable'); error('Could not join live view. Check the key and connection. Camera session independent.'); if (retryable) scheduleRetry(); }
         }
     }
     video.addEventListener('error', () => { if (room) { talk.halt(); error('Video decoder failed. Talk released; rejoin or check browser codec support. Camera session is unchanged.'); } },  { signal: events.signal });
@@ -361,18 +380,11 @@ export function createLiveViewer({ root, auxiliaryRoot = root, video, stream = '
     }, 1000);
     return {
         setKey: value => join(value),
-        updateDevice(message) { const d = message.type === 'state_snapshot' ? message.deviceState : message; if (d?.type === 'device_state') audioRoute = String(d.micRoute || d.audioRoute || d.audioInput || d.audioSource || 'not reported').slice(0, 160); },
-        /** The camera's own horizon. Applied to both lenses; manual roll still corrects on top. */
-        applyCameraLevel(orientation) {
-            const roll = orientation?.rollDegrees;
-            if (!Number.isFinite(roll) || !(orientation.samples >= 50)) return false;
-            return projection?.setCameraLevel(roll) === true;
-        },
+        updateDevice(message) { const d = message.type === 'state_snapshot' ? message.deviceState : message; if (d?.type === 'device_state') audioRoute = String(d.micRoute || 'not reported').slice(0, 160); },
         /** Camera-reported lens geometry for the packed preview; ignored if it cannot be mapped. */
         applyLensOffset(offset) {
             const geometry = lensGeometryForPreview(offset);
-            lensOffset = offset;
-            return geometry ? projection?.setLensGeometry(geometry) === true : false;
+            return projection?.setLensGeometry(geometry) === true;
         },
         pauseTalk: () => talk.halt(),
         dispose() { disposed = true; void leave(); clearInterval(stats); events.abort(); unbindTalk(); unbindProjection(); projection?.dispose(); },

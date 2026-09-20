@@ -85,18 +85,20 @@ class ControlClient(
                 synchronized(lock) { attempts = 0 }
                 mutableState.value = State.CONNECTED
                 Log.i(TAG, "control connected")
-                onConnected()
+                try { onConnected() } catch (e: Exception) { Log.e(TAG, "Control snapshot failed: ${e.javaClass.simpleName}"); webSocket.cancel() }
             }
             override fun onMessage(webSocket: WebSocket, text: String) {
                 if (!mine() || text.length > 64 * 1024) return
                 val json = try { JSONObject(text) } catch (_: Exception) { return }
                 when (json.optString("type")) {
                     "ping" -> webSocket.send(JSONObject().put("type", "pong").put("timestamp", System.currentTimeMillis()).toString())
-                    "command" -> Command.parse(json)?.let(onCommand) ?: Log.w(TAG, "invalid command")
+                    "command" -> try { Command.parse(json)?.let(onCommand) ?: Log.w(TAG, "invalid command") }
+                        catch (e: Exception) { Log.e(TAG, "Command handler failed: ${e.javaClass.simpleName}") }
                     "error" -> Log.w(TAG, "server reported error")
                     else -> {}
                 }
             }
+            override fun onClosing(webSocket: WebSocket, code: Int, reason: String) { webSocket.close(code, null) }
             override fun onClosed(webSocket: WebSocket, code: Int, reason: String) = ended(webSocket, "closed")
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) = ended(webSocket, "failure")
             private fun ended(webSocket: WebSocket, why: String) {

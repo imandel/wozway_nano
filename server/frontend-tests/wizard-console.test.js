@@ -33,7 +33,7 @@ test('preview empty and stale states never imply that camera recording has ended
     expect(previewMessage(p)).toBe('');
     expect(previewMessage({ ...p, age: null })).toBe('Awaiting video');
     expect(previewMessage({ ...p, age: 3.4 })).toContain('SD independent');
-    expect(previewMessage({ ...p, connected: false })).toContain('SD unchanged');
+    expect(previewMessage({ ...p, connected: false })).toContain('SD independent');
     expect(previewMessage({ ...p, phonePresent: false })).toBe('No phone upload');
     expect(previewMessage({ ...p, key: '' })).toContain('key required');
 });
@@ -107,7 +107,7 @@ test('saved and recent phrases stay visible as scrollable columns', async () => 
 test('card maintenance is offered only for a settled, owned, idle camera', async () => {
     const { storageActions } = await import('../frontend/camera-panel.js');
     const device = { connected: true, stateKnown: true, camera: 'connected', stream: 'idle', session: 'idle' };
-    const status = { recordTotal: 6, pendingSync: 1, ownedId: null, health: { serial: 'CAM123', capture: 'IDLE' } };
+    const status = { recordTotal: 6, archivedCount: 5, pendingSync: 1, ownedId: null, health: { serial: 'CAM123', capture: 'IDLE' } };
     const settled = storageActions(status, device, { fresh: true, idle: true, mediaIdle: true });
     expect(settled).toMatchObject({ archived: 5, pending: 1, canSync: true, canDelete: true, canFormat: true, serial: 'CAM123' });
     expect(settled.summary).toBe('6 on card · 5 archived · 1 unarchived');
@@ -135,7 +135,7 @@ test('diagnostics render every machine phase, the journal and a held setup bound
     // The state that made a refusing service look like a dead app must be impossible to miss.
     const stuck = rigPhases({ cameraPhase: 'IDLE', mediaPhase: 'idle', sessionPhase: 'idle', configurationBoundaryHeld: true,
         journal: { available: true, records: 1, owned: false, uncertain: 1, pendingSync: 1, captureState: 'RECORDING' } });
-    expect(stuck).toContain('SETUP BOUNDARY HELD');
+    expect(stuck).toContain('setup reserved by service');
     expect(stuck).toContain('unowned');
     expect(stuck).toContain('1 uncertain');
     expect(rigPhases({ cameraPhase: 'FAILED', mediaPhase: 'error', sessionPhase: 'error', mediaError: 'Microphone capture stopped' }))
@@ -177,7 +177,7 @@ test('a hidden tab reports paused rendering rather than stale video', async () =
     expect(previewMessage({ ...live, hidden: true })).toBe('Rendering paused · this tab is hidden');
     expect(previewMessage({ ...live, age: null, hidden: true })).toBe('Rendering paused · this tab is hidden');
     // A hidden tab never masks a real disconnection.
-    expect(previewMessage({ ...live, connected: false, hidden: true })).toContain('SD unchanged');
+    expect(previewMessage({ ...live, connected: false, hidden: true })).toContain('SD independent');
     expect(previewMessage({ ...live, phonePresent: false, hidden: true })).toBe('No phone upload');
 });
 test('the viewer names reception faults the operator cannot otherwise see', async () => {
@@ -190,16 +190,16 @@ test('the viewer names reception faults the operator cannot otherwise see', asyn
     expect(receiveFault(base, after({ framesReceived: 90, packetsReceived: 3000 }))).toBeNull();
     // A freeze is reported in seconds, because that is what was watched.
     expect(receiveFault(base, after({ framesReceived: 40, totalFreezesDuration: 1.4, packetsReceived: 2000 })))
-        .toBe('Video froze 1.4s of the last 3s · SD unaffected');
+        .toBe('Video froze 1.4s of the last 3s · SD independent');
     // Nothing arriving at all is distinct from arriving slowly.
-    expect(receiveFault(base, after({}))).toBe('No video arriving for 3s · SD unaffected');
-    expect(receiveFault(base, after({ framesReceived: 9, packetsReceived: 400 }))).toBe('Video at 3.0 fps · SD unaffected');
+    expect(receiveFault(base, after({}))).toBe('No video arriving for 3s · SD independent');
+    expect(receiveFault(base, after({ framesReceived: 9, packetsReceived: 400 }))).toBe('Video at 3.0 fps · SD independent');
     expect(receiveFault(base, after({ framesReceived: 60, packetsReceived: 1800, packetsLost: 120 })))
-        .toBe('Losing 6.3% of video packets · SD unaffected');
-    expect(receiveFault(base, after({ framesReceived: 30, packetsReceived: 1500 }))).toBe('Video slow: 10 fps · SD unaffected');
+        .toBe('Losing 6.3% of video packets · SD independent');
+    expect(receiveFault(base, after({ framesReceived: 30, packetsReceived: 1500 }))).toBe('Video slow: 10 fps · SD independent');
     // Every message says SD is unaffected: video trouble must never read as lost recording.
     for (const s of [{ totalFreezesDuration: 2 }, {}, { framesReceived: 9, packetsReceived: 400 }])
-        expect(receiveFault(base, after(s))).toContain('SD unaffected');
+        expect(receiveFault(base, after(s))).toContain('SD independent');
     // Missing or too-close samples are not evidence.
     expect(receiveFault(null, after({}))).toBeNull();
     expect(receiveFault(base, { ...base, at: at + 200 })).toBeNull();
@@ -214,7 +214,7 @@ test('the reception line never outlives the stream it describes', async () => {
     expect(source).toContain("paintReceive(null, 'no video track')");
     expect(source).toMatch(/receiveNode\.textContent = ''/);
     // Absence is reported as a fault, and still says SD is unaffected.
-    expect(source).toContain('`${absent} · SD unaffected`');
+    expect(source).toContain('`${absent} · SD independent`');
     void doc;
 });
 test('camera thermal state is reported, and silence reads as never reported', async () => {
@@ -253,7 +253,7 @@ test('paused rendering and stale baselines never masquerade as freezes', async (
     expect(receiveFault(base, { ...base, at: at + 3000, hidden: true, totalFreezesDuration: 2, packetsReceived: 100 })).toBeNull();
     // A real freeze inside a visible window is still reported, exactly as measured.
     expect(receiveFault(base, { ...base, at: at + 3000, totalFreezesDuration: 1.2, framesReceived: 40, packetsReceived: 2000 }))
-        .toBe('Video froze 1.2s of the last 3s · SD unaffected');
+        .toBe('Video froze 1.2s of the last 3s · SD independent');
 });
 test('a viewer left with no video after a republish rejoins itself, bounded', async () => {
     const source = await Bun.file(new URL('../frontend/live-viewer.js', import.meta.url)).text();
@@ -296,13 +296,6 @@ test('lens calibration is shown verbatim as evidence, never as a control', async
     // Values are printed as received, because their format is the camera's, not ours to interpret.
     expect(panel).toContain("Object.entries(calibration)");
 });
-test('a phone already in the room counts as present without waiting for an event', async () => {
-    // ParticipantConnected only fires for arrivals. The phone publishes before a wizard opens the
-    // console, so seeding from the room's own list is what makes talk and self-healing work at all.
-    const source = await Bun.file(new URL('../frontend/live-viewer.js', import.meta.url)).text();
-    expect(source).toMatch(/connect\([^)]*autoSubscribe: true \}\)\s*\n\s*\.then\(\(\) => \{ if \(joining\.remoteParticipants\?\.has\('phone'\)\)/);
-    expect(source).toContain("phonePresent = true; updateTalkAvailability(); paintPresence();");
-});
 test('the operator hears about a filling card while there is still time to act', async () => {
     const { sessionHint, CARD_WARNING_SECONDS } = await import('../frontend/camera-panel.js');
     const device = { connected: true, stateKnown: true, session: 'active', camera: 'connected' };
@@ -325,7 +318,7 @@ test('?monitor=1 spares a metered laptop link without changing anything the phon
     const source = await Bun.file(new URL('../frontend/live-viewer.js', import.meta.url)).text();
     // Video is dropped on the viewer side only: the publication is what gets watched instead.
     expect(source).toContain('publication.setSubscribed(false)');
-    expect(source).toContain("'Phone stopped publishing video · SD unaffected'");
+    expect(source).toContain("'Phone stopped publishing video · SD independent'");
     // The self-healing rejoin must not treat deliberate non-subscription as a fault to repair.
     expect(source).toMatch(/if \(disposed \|\| monitor \|\|/);
     // Nothing in the phone or server changed for this: it is a viewer flag, not a protocol change.
@@ -374,17 +367,6 @@ test('format warns and confirms; the serial the phone demands comes from the cam
     expect(panel).toContain("send('format_storage', { confirm: serial })");
     expect(panel).toContain('Erase the entire card?');
     expect(panel).toContain('This cannot be undone');
-});
-test('GPS plausibility is speed- and accuracy-aware and self-healing (source contract)', async () => {
-    const src = await Bun.file(new URL('../frontend/main.js', import.meta.url)).text();
-    // The fixed 50 m gate with no recovery is gone.
-    expect(src).not.toContain('GPS_MAX_JUMP_METERS');
-    expect(src).toContain('GPS_MAX_SPEED_MPS * Math.max(dtSeconds, 0)');
-    expect(src).toContain('rejectedRun >= GPS_REJECTS_BEFORE_TRUST) return true');
-    // Both fixes' reported accuracy widens the gate: a 248 m fix is allowed to be 248 m off.
-    expect(src).toMatch(/lastAccuracyM.*thisAccuracyM/s);
-    // Acceptance resets the rejection streak and records when/how well we last knew where we were.
-    expect(src).toContain('gpsRejectedRun = 0; gpsAcceptedAt = Date.now(); gpsAccuracy = locationData?.accuracy ?? null;');
 });
 test('protection warnings reach the operator through the relay', async () => {
     const { rigPhases } = await import('../frontend/management.js');

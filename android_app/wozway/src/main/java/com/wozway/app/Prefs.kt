@@ -5,8 +5,7 @@ import com.wozway.camera.RecordingProfile
 import com.wozway.camera.MasterTransfer
 
 /**
- * Reads the legacy app's default SharedPreferences (same application ID, same file), so
- * server/stream settings survive the shell rebuild. Keys mirror the old preference names.
+ * Stable installed preference file and keys; shell updates preserve configuration and receipts.
  */
 object Prefs {
     private const val AUTO_START = "pref_wizard_auto_start"
@@ -54,13 +53,13 @@ object Prefs {
             raw.startsWith("ws://") -> "http://" + raw.removePrefix("ws://")
             raw.startsWith("wss://") -> "https://" + raw.removePrefix("wss://")
             raw.startsWith("http://") || raw.startsWith("https://") -> raw
-            else -> "https://$raw"
+            else -> return null
         }
     }
 
     fun sharedSecret(context: Context): String? = prefs(context).getString(SHARED_SECRET, null)?.takeIf { it.isNotBlank() }
 
-    /** Control WebSocket URL; bare legacy hosts assume WSS, explicit schemes allow a local Bun port. */
+    /** Control WebSocket URL from an explicitly configured origin. */
     fun controlUrl(context: Context): String? {
         val raw = serverUrl(context).trim().ifBlank { return null }
         val path = java.net.URLEncoder.encode(streamPath(context), "UTF-8")
@@ -68,7 +67,7 @@ object Prefs {
             raw.startsWith("ws://") || raw.startsWith("wss://") -> raw.trimEnd('/')
             raw.startsWith("http://") -> "ws://" + raw.removePrefix("http://").trimEnd('/')
             raw.startsWith("https://") -> "wss://" + raw.removePrefix("https://").trimEnd('/')
-            else -> "wss://" + raw.trimEnd('/')
+            else -> return null
         }
         return "$base/?stream=$path&type=device"
     }

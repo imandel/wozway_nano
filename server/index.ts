@@ -1,4 +1,5 @@
 import { liveKitFromEnv, mintToken } from './livekit';
+import { ViewerFaultLog } from './viewer-faults';
 import { WebhookReceiver } from 'livekit-server-sdk';
 import { PreviewCapture, sdkEgress } from './egress';
 import { RecordingLibrary } from './library';
@@ -15,13 +16,14 @@ import type {
     StreamSession,
     DeviceState,
     SensorData,
+    SensorUpdateMessage,
     Command,
     LogEntry,
     SpeechEvent,
 } from './types';
 import { mkdir, exists, readdir, readFile } from 'fs/promises';
 import { Sessions, appendSessionLog } from './sessions';
-import { validateCommand, validateDeviceState, validateSensorData, validateSpeechEvent, validStreamId } from './validation';
+import { validCommandAction, validateCommand, validateDeviceState, validateSensorData, validateSpeechEvent, validStreamId } from './validation';
 import { join, resolve } from 'path';
 
 // =============================================================================
@@ -43,7 +45,8 @@ const connections = new Map<any, ConnectionInfo>();
 const sessions = new Sessions(config.recordingsPath);
 const streamSessions = sessions.active;
 const deviceStates = new Map<string, { state: DeviceState; receivedAt: number }>();
-const latestSensors = new Map<string, OutgoingMessage>();
+const latestSensors = new Map<string, SensorUpdateMessage>();
+const latestLocations = new Map<string, SensorUpdateMessage>();
 const cameraStatuses = new Map<string, { data: any; receivedAt: number }>();
 /** Runtime protections as reported by the phone: booleans, two short enums and bounded warning text. */
 function safeProtections(p: any): Record<string, unknown> | null {
@@ -65,8 +68,7 @@ function safeFrameShape(f: any): Record<string, unknown> | null {
     return { type: f.type, samples: f.samples, sizes, firstBytesHex: hex };
 }
 
-/** Recent viewer reception faults, newest first. Bounded, memory only, never written to disk. */
-const viewerFaults: Array<{ at: number; fault: string; kind: string; detail: string; stream: string }> = [];
+const viewerFaults = new ViewerFaultLog(config.recordingsPath);
 const masterArchive = new MasterArchive(Bun.env.MASTER_RECORDINGS_PATH ?? join(config.recordingsPath, 'masters'));
 let connectionCounter = 0;
 
@@ -77,7 +79,7 @@ const wizardConnections = new Map<string, Set<any>>(); // streamId -> set of wiz
 const liveKit = liveKitFromEnv(Bun.env);
 const sharedSecret = Bun.env.WIZARD_SHARED_SECRET || null;
 const previewRoot = Bun.env.PREVIEW_RECORDINGS_PATH ?? join(config.recordingsPath, 'previews');
-const capture = liveKit && sharedSecret && Bun.env.LIVEKIT_EGRESS_ENABLED === '1'
+let capture = liveKit && sharedSecret && Bun.env.LIVEKIT_EGRESS_ENABLED === '1'
     ? new PreviewCapture(previewRoot, Bun.env.EGRESS_OUTPUT_PATH ?? resolve(previewRoot), sdkEgress(liveKit, Bun.env.LIVEKIT_API_URL), async p => {
         broadcastToWizards(p.streamId, { type: 'preview_capture', preview: p, timestamp: Date.now() });
         if (p.sessionId) await sessions.notePreview(p.streamId,p.sessionId, { type: 'preview_capture', server_timestamp: Date.now(),
@@ -85,8 +87,9 @@ const capture = liveKit && sharedSecret && Bun.env.LIVEKIT_EGRESS_ENABLED === '1
             stream_start_time:p.streamStartTime, egress_started_at_ns:p.startedAt, egress_ended_at_ns:p.endedAt });
     }) : null;
 const webhookReceiver = liveKit ? new WebhookReceiver(liveKit.apiKey, liveKit.apiSecret) : null;
-const compatibility = new CompatibilityCopies(previewRoot,{ffmpeg:Bun.env.FFMPEG_PATH,ffprobe:Bun.env.FFPROBE_PATH});
-const library = new RecordingLibrary(config.recordingsPath, Bun.env.MASTER_RECORDINGS_PATH ?? join(config.recordingsPath, 'masters'), previewRoot, capture, sharedSecret, Bun.env.WIZARD_PUBLIC_ORIGIN, compatibility);
+let compatibility: CompatibilityCopies | undefined = new CompatibilityCopies(previewRoot,{ffmpeg:Bun.env.FFMPEG_PATH,ffprobe:Bun.env.FFPROBE_PATH});
+void compatibility.ready.catch(() => {});
+void capture?.ready.catch(() => {});
 function previewFailure(error: unknown) { console.error('Preview capture unavailable (SD untouched):', error); }
 
 // Heartbeat tracking
@@ -180,6 +183,9 @@ function sendSnapshot(ws: any, streamId: string): void {
         type: 'state_snapshot', streamId, deviceConnected: deviceConnections.has(streamId),
         deviceState: cached?.state ?? null, stateReceivedAt: cached?.receivedAt ?? null,
         sensor: latestSensors.get(streamId) ?? null,
+        sensorAgeMs: Date.now() - (Number(latestSensors.get(streamId)?.timestamp) || 0),
+        locationSensor: latestLocations.get(streamId) ?? null,
+        locationSensorAgeMs: Date.now() - (Number(latestLocations.get(streamId)?.timestamp) || 0),
         cameraStatus: cameraStatuses.get(streamId)?.data ?? null,
         cameraStatusAgeMs: cameraStatuses.has(streamId) ? Date.now() - cameraStatuses.get(streamId)!.receivedAt : null,
         session: session ? { sessionId: session.sessionId, streamStartTime: session.streamStartTime } : null,
@@ -240,6 +246,8 @@ async function handleDeviceMessage(ws: any, connInfo: ConnectionInfo, data: any)
 
     if (data.type === 'camera_status' && sharedSecret && validCameraStatus(data)) {
         cameraStatuses.set(streamId, { data, receivedAt: Date.now() });
+        const session = streamSessions.get(streamId);
+        if (session) void writeLogEntry(session, { type: 'camera_status', server_timestamp: Date.now(), data });
         broadcastToWizards(streamId, data);
         return;
     }
@@ -250,9 +258,9 @@ async function handleDeviceMessage(ws: any, connInfo: ConnectionInfo, data: any)
     }
 
     if (sharedSecret && (data.type === 'diagnostics' || data.type === 'management_result')) {
-        const actions = ['reboot_phone','collect_diagnostics','update_app','set_volume'];
+        const validAction = validCommandAction(data.action);
         let safe: any;
-        if (data.type === 'management_result' && actions.includes(data.action) && ['accepted','completed','refused','failed'].includes(data.status) && typeof data.code === 'string' && /^[A-Za-z0-9_-]{1,100}$/.test(data.code)) {
+        if (data.type === 'management_result' && validAction && ['accepted','completed','refused','failed'].includes(data.status) && typeof data.code === 'string' && /^[A-Za-z0-9_-]{1,100}$/.test(data.code)) {
             safe = { type: data.type, action: data.action, status: data.status, code: data.code };
         } else if (data.type === 'diagnostics' && data.diagnostics && typeof data.diagnostics === 'object') {
             const d = data.diagnostics;
@@ -265,6 +273,7 @@ async function handleDeviceMessage(ws: any, connInfo: ConnectionInfo, data: any)
                     // very projection; six discontinuities were recorded with no way to read their cause.
                     ...(safeProtections(d.protections) ? {protections:safeProtections(d.protections)} : {}),
                     ...(safeFrameShape(d.frameShape) ? {frameShape:safeFrameShape(d.frameShape)} : {}),
+                    ...(typeof d.diagnosticStorageError === 'string' && /^[A-Za-z0-9_]{1,100}$/.test(d.diagnosticStorageError) ? {diagnosticStorageError:d.diagnosticStorageError} : {}),
                     // Bounded, identifier-free: counts and phases only, never paths or ids.
                     ...(safeJournal(d.journal) ? {journal:safeJournal(d.journal)} : {}),
                     ...Object.fromEntries((['cameraError','mediaError','sessionError'] as const)
@@ -282,18 +291,17 @@ async function handleDeviceMessage(ws: any, connInfo: ConnectionInfo, data: any)
     if (data.type === 'device_state' && validateDeviceState(data)) {
         deviceStates.set(streamId, { state: { ...data }, receivedAt: Date.now() });
         const streamEvent = data.stream;
-        const isStreamActive = streamEvent === 'starting' || streamEvent === 'live' || streamEvent === 'stopping';
+        const isSessionActive = ['starting','active','ending','error'].includes(data.session ?? '') || !!data.masterRecordingId;
 
-        // Only create a session when the stream starts — JSONL files correspond to video sessions
+        // SD session identity survives publication retries. A new master, not a new encoder,
+        // starts a new log. Log failed media startup too, including before a master is owned.
         let session = streamSessions.get(streamId);
-        if (session && isStreamActive && session.streamStartTime !== null &&
-            ((data.stream === 'starting' && !data.streamStartTime) || (data.streamStartTime && data.streamStartTime !== session.streamStartTime))) {
-            sessions.end(session, 'new_stream_start');
+        if (session?.masterRecordingId && data.masterRecordingId && data.masterRecordingId !== session.masterRecordingId) {
+            sessions.end(session, 'new_master');
             session = undefined;
         }
-        if (!session && isStreamActive) {
-            session = getOrCreateSession(streamId);
-        }
+        if (!session && isSessionActive) session = getOrCreateSession(streamId);
+        if (session && data.masterRecordingId) session.masterRecordingId = data.masterRecordingId;
 
         if (session) {
             // Capture stream start time for video_ms calculation
@@ -309,6 +317,7 @@ async function handleDeviceMessage(ws: any, connInfo: ConnectionInfo, data: any)
                 type: 'stream_lifecycle',
                 server_timestamp: Date.now(),
                 event: streamEvent,
+                session_phase: data.session,
                 camera_state: data.camera,
                 ...(data.masterRecordingId ? { master_recording_id: data.masterRecordingId } : {}),
                 ...(data.cameraTimestampMs !== undefined ? { camera_timestamp_native: data.cameraTimestampMs } : {}),
@@ -327,18 +336,18 @@ async function handleDeviceMessage(ws: any, connInfo: ConnectionInfo, data: any)
                 // first-frame phone time includes elapsed publication time and is NOT skew.
             }
 
-            if (data.stream === 'error' && data.error) {
+            if (data.error) {
                 lifecycleEntry.error_message = data.error;
             }
 
             await writeLogEntry(session, lifecycleEntry);
             if (capture) await capture.bind(streamId, { sessionId: session.sessionId,
                 ...(data.masterRecordingId ? { masterRecordingId: data.masterRecordingId } : {}),
-                ...(session.streamStartTime ? { streamStartTime: session.streamStartTime } : {}) }).catch(previewFailure);
+                ...(data.streamStartTime ? { streamStartTime: data.streamStartTime } : {}) }).catch(previewFailure);
 
             // Publishing errors/control loss do not stop SD or finalize preview ownership.
             // Android session=idle is explicit owned finalization.
-            if (data.stream === 'idle' && (data.session === undefined || data.session === 'idle')) {
+            if (data.stream === 'idle' && data.session === 'idle') {
                 if (capture) await capture.stop(streamId).catch(previewFailure);
                 sessions.end(session, 'device_idle');
             }
@@ -377,18 +386,16 @@ async function handleDeviceMessage(ws: any, connInfo: ConnectionInfo, data: any)
             writeLogEntry(session, sensorEntry);
         }
 
-        const update: OutgoingMessage = {
+        const update: SensorUpdateMessage = {
             type: 'sensor_update',
             video_ms: videoMs,
             data: sensorData,
             timestamp: Date.now()
         };
-        latestSensors.set(streamId, update);
+        if (sensorData.location) latestLocations.set(streamId, update);
+        if (sensorData.imu) latestSensors.set(streamId, update);
         broadcastToWizards(streamId, update);
 
-        if (sensorData.location) {
-            console.log(`GPS: ${sensorData.location.lat.toFixed(6)}, ${sensorData.location.lng.toFixed(6)}`);
-        }
         return;
     }
 
@@ -449,7 +456,6 @@ function handleWizardMessage(ws: any, connInfo: ConnectionInfo, data: any): void
             ...(data.action === 'update_app' ? { releaseId: data.releaseId } : {}),
             ...(data.action === 'format_storage' ? { confirm: data.confirm } : {}) }; 
         const sent = sendToDevice(streamId, command);
-        if (sent && ['stop_stream','stop_service'].includes(data.action) && capture) void capture.stop(streamId).catch(previewFailure);
         if (!sent) {
             sendMessage(ws, {
                 type: 'error',
@@ -468,12 +474,19 @@ function handleWizardMessage(ws: any, connInfo: ConnectionInfo, data: any): void
 // =============================================================================
 
 await initializeRecordingsDirectory();
-await compatibility.ready;
+try { await compatibility.ready; } catch (e) { previewFailure(e); compatibility = undefined; }
 if (capture) {
-    await capture.ready; // corrupt/unreadable journal fails closed, never duplicates captures
-    for (const [stream,binding] of Object.entries(capture.bindings())) if (!binding.stopped)
-        await sessions.restore(stream,binding.sessionId,binding.streamStartTime);
+    try {
+        await capture.ready;
+        for (const [stream,binding] of Object.entries(capture.bindings())) if (!binding.stopped)
+            await sessions.restore(stream,binding.sessionId,binding.streamStartTime, binding.masterRecordingId);
+    } catch (e) {
+        previewFailure(e);
+        capture = null; // Disable optional capture, not authenticated control. Never replace its journal.
+    }
 }
+
+const library = new RecordingLibrary(config.recordingsPath, Bun.env.MASTER_RECORDINGS_PATH ?? join(config.recordingsPath, 'masters'), previewRoot, capture, sharedSecret, Bun.env.WIZARD_PUBLIC_ORIGIN, compatibility);
 
 const server = Bun.serve<WebSocketData, {}>({
     hostname: Bun.env.WIZARD_SERVER_HOST ?? '0.0.0.0',
@@ -526,24 +539,27 @@ const server = Bun.serve<WebSocketData, {}>({
         const privateRoute = url.pathname.startsWith('/api/') || url.pathname.startsWith('/hooks/') || url.pathname === '/status';
         if (privateRoute && !sharedSecretOk(req,sharedSecret)) return new Response('Unauthorized',{status:401,headers:{'Cache-Control':'no-store'}});
 
-        // Viewer-side reception faults: bounded, identifier-free, memory only. The console is the
+        // Viewer-side reception faults: bounded, identifier-free, persisted on disk. The console is the
         // only witness to what an operator saw, and a tab reload used to erase it.
         if (url.pathname === '/api/viewer-faults') {
-            if (req.method === 'GET') return Response.json({ faults: viewerFaults });
+            if (req.method === 'GET') {
+                try { return Response.json({ faults: await viewerFaults.list() }); }
+                catch { return Response.json({ error: 'Viewer fault journal unavailable' }, {status:503}); }
+            }
             if (req.method !== 'POST') return new Response('Method Not Allowed', { status: 405 });
             return (async () => {
                 const body = await req.json().catch(() => null) as any;
                 const fault = typeof body?.fault === 'string' ? body.fault.slice(0, 200) : null;
                 if (!fault) return new Response('Bad Request', { status: 400 });
-                viewerFaults.unshift({
+                try { const stored = await viewerFaults.append({
                     at: Date.now(), fault,
                     // 'script' is the console failing at its own job; 'reception' is the stream.
                     kind: body?.kind === 'script' ? 'script' : 'reception',
                     detail: typeof body?.detail === 'string' ? body.detail.slice(0, 120) : '',
                     stream: typeof body?.stream === 'string' ? body.stream.slice(0, 64) : '',
                 });
-                viewerFaults.length = Math.min(viewerFaults.length, 500);
-                return Response.json({ stored: viewerFaults.length });
+                return Response.json({ stored });
+                } catch { return Response.json({ error: 'Viewer fault persistence failed' }, {status:503}); }
             })();
         }
 
@@ -621,6 +637,8 @@ const server = Bun.serve<WebSocketData, {}>({
 
     websocket: {
         maxPayloadLength: 64 * 1024,
+        backpressureLimit: 1024 * 1024,
+        closeOnBackpressureLimit: true,
         open(ws) {
             const { streamId, type, connectionId } = ws.data as WebSocketData;
 
@@ -649,7 +667,7 @@ const server = Bun.serve<WebSocketData, {}>({
 
                 deviceConnections.set(streamId, ws);
                 deviceStates.delete(streamId);
-                latestSensors.delete(streamId);
+                latestSensors.delete(streamId); latestLocations.delete(streamId);
                 cameraStatuses.delete(streamId);
                 if (session) session.device = ws;
 
@@ -758,7 +776,7 @@ const server = Bun.serve<WebSocketData, {}>({
                     // Control loss is not media completion. Keep the session/sync point
                     // until an explicit stop or a new streamStartTime is observed.
                     deviceStates.delete(streamId);
-                    latestSensors.delete(streamId);
+                    latestSensors.delete(streamId); latestLocations.delete(streamId);
                     cameraStatuses.delete(streamId);
                 }
 
@@ -791,13 +809,14 @@ if (capture) {
     reconcile(); setInterval(reconcile, 15_000).unref();
 }
 for (const signal of ['SIGINT', 'SIGTERM'] as const) process.on(signal, async () => {
-    const compatibilityStop = compatibility.shutdown(); // stops only our derivative child; never Egress/SD
+    const compatibilityStop = compatibility?.shutdown(); // stops only our derivative child; never Egress/SD
     // Bounded: a socket the server closed for heartbeat timeout was observed to make
     // server.stop(true) never resolve. Logs are flushed regardless, then exit.
     await Promise.race([server.stop(true), Bun.sleep(2000)]);
     await Promise.race([compatibilityStop, Bun.sleep(3000)]);
     await Promise.race([capture?.flush(), Bun.sleep(2000)]);
-    await sessions.flush();
+    await Promise.race([viewerFaults.flush(), Bun.sleep(2000)]);
+    await Promise.race([sessions.flush(), Bun.sleep(3000)]);
     await Promise.race([masterArchive.flush(), Bun.sleep(2000)]);
     process.exit(0);
 });

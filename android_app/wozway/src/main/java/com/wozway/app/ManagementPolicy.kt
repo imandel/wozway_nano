@@ -71,14 +71,31 @@ class DiagnosticRing {
         store = file
         flush()
     }
-    private fun flush() { runCatching { store?.writeText(events.joinToString("\n") { "${it.at} ${it.event}" } + "\n") } }
+    @Volatile var persistenceError: String? = null
+        private set
+    private fun flush() {
+        val file = store ?: return
+        val temporary = java.io.File(file.parentFile, file.name + ".tmp")
+        try {
+            java.io.FileOutputStream(temporary).use { output ->
+                output.write((events.joinToString("\n") { "${it.at} ${it.event}" } + "\n").toByteArray(Charsets.UTF_8))
+                output.fd.sync()
+            }
+            java.nio.file.Files.move(temporary.toPath(), file.toPath(),
+                java.nio.file.StandardCopyOption.ATOMIC_MOVE, java.nio.file.StandardCopyOption.REPLACE_EXISTING)
+            java.nio.channels.FileChannel.open(file.parentFile!!.toPath(), java.nio.file.StandardOpenOption.READ).use { it.force(true) }
+            persistenceError = null
+        } catch (e: Exception) {
+            persistenceError = "diagnostic_store_${e.javaClass.simpleName}"
+        } finally { temporary.delete() }
+    }
     companion object {
         /**
          * Named discontinuities: moments the rig did not transition through but discovered
          * afterwards. They exist so an operator can see why state jumped, instead of inferring it.
          */
         val DISCONTINUITIES = setOf("discontinuity_camera_hot", "discontinuity_protection_missing", "discontinuity_unclean_restart", "discontinuity_camera_lost",
-            "discontinuity_capture_unowned", "discontinuity_capture_reclaimed", "discontinuity_publication_lost",
+            "discontinuity_capture_unowned", "discontinuity_publication_lost",
             "discontinuity_start_boundary_held")
         val ALLOWED = setOf("service_started", "service_stopped", "management_accepted", "management_refused",
             "management_failed", "management_completed", "configuration_saved") + DISCONTINUITIES

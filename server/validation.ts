@@ -5,12 +5,14 @@ const finite = (v: any): v is number => typeof v === 'number' && Number.isFinite
 const text = (v: any, max = 1024): v is string => typeof v === 'string' && v.length > 0 && v.length <= max && !/[\u0000-\u001f]/.test(v);
 export const validStreamId = (v: any): v is string => text(v, 200) && v.split('/').every(p => p !== '.' && p !== '..' && /^[\w.-]+$/.test(p));
 const battery = (v: any) => v == null || (finite(v) && v >= 0 && v <= 100);
-export function validateCommand(v: any): v is Command {
-    if (!object(v) || v.type !== 'command' || !['connect_camera','disconnect_camera','start_stream','stop_stream','stop_service','shutdown_camera','speak',
+export const commandActions: readonly string[] = ['connect_camera','disconnect_camera','start_stream','stop_stream','stop_service','shutdown_camera','speak',
         'refresh_camera','read_camera_clock','read_camera_calibration','list_camera_files','list_recordings','set_recording_profile','sync_recordings','cancel_ingest',
         'delete_archived_recordings','format_storage',
-        'reboot_phone','collect_diagnostics','update_app','set_volume'].includes(v.action)) return false;
-    // Formatting destroys the whole card, so the operator must retype the camera serial.
+        'reboot_phone','collect_diagnostics','update_app','set_volume'];
+export const validCommandAction = (value: unknown): value is string => typeof value === 'string' && commandActions.includes(value);
+export function validateCommand(v: any): v is Command {
+    if (!object(v) || v.type !== 'command' || !validCommandAction(v.action)) return false;
+    // Formatting requires explicit confirmation matching the configured camera serial.
     if (v.action === 'format_storage' ? !(typeof v.confirm === 'string' && /^[A-Za-z0-9]{7,64}$/.test(v.confirm)) : v.confirm !== undefined) return false;
     if (v.action === 'set_volume' ? !Number.isInteger(v.percent) || v.percent < 0 || v.percent > 100 : v.percent !== undefined) return false;
     if (v.action === 'update_app' ? typeof v.releaseId !== 'string' || !/^[A-Za-z0-9_-]{1,80}$/.test(v.releaseId) : v.releaseId !== undefined) return false;
@@ -30,17 +32,6 @@ export function validCalibration(c: any): boolean {
     return true;
 }
 
-/** The camera's own roll/pitch, in degrees, with the sample count that produced it. */
-export function validCameraOrientation(o: any): boolean {
-    if (o === undefined || o === null) return true;
-    if (!object(o)) return false;
-    const angle = (x: unknown) => typeof x === 'number' && Number.isFinite(x) && Math.abs(x) <= 360;
-    if (!angle(o.rollDegrees) || !angle(o.pitchDegrees)) return false;
-    if (!(Number.isSafeInteger(o.samples) && o.samples >= 0)) return false;
-    if (!(o.layout === null || o.layout === undefined || (typeof o.layout === 'string' && /^[0-9a-z+]{1,16}$/.test(o.layout)))) return false;
-    return true;
-}
-
 export function validateDeviceState(v: any): v is DeviceState {
     return object(v) && v.type === 'device_state' &&
         ['disconnected','connecting','connected','waking_up','shutting_down','shutdown'].includes(v.camera) &&
@@ -49,13 +40,14 @@ export function validateDeviceState(v: any): v is DeviceState {
         (v.cameraTimestampMs === undefined || (finite(v.cameraTimestampMs) && v.cameraTimestampMs >= 0)) &&
         (v.micRoute === undefined || ['phone', 'bluetooth', 'wired'].includes(v.micRoute)) &&
         validCalibration(v.calibration) &&
-        validCameraOrientation(v.cameraOrientation) &&
         (v.session === undefined || ['idle','starting','active','ending','error'].includes(v.session)) &&
         (v.masterRecordingId === undefined || typeof v.masterRecordingId === 'string' && /^[a-f0-9-]{36}$/.test(v.masterRecordingId)) &&
         battery(v.cameraBattery) && battery(v.phoneBattery) && (v.error === undefined || typeof v.error === 'string');
 }
 export function validateSensorData(v: any): v is SensorData {
     if (!object(v) || !finite(v.timestamp)) return false;
+    for (const key of ['ageMs', 'elapsedRealtimeMs'])
+        if (v[key] !== undefined && (!finite(v[key]) || v[key] < 0)) return false;
     if (v.location != null && (!object(v.location) || !finite(v.location.lat) || !finite(v.location.lng) ||
         Math.abs(v.location.lat) > 90 || Math.abs(v.location.lng) > 180 ||
         ['speed','bearing','accuracy','altitude'].some(k => v.location[k] != null && !finite(v.location[k])))) return false;

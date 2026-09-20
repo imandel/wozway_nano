@@ -2,7 +2,7 @@
 
 ## Migration and improvements
 
-See the [current integration/acceptance checkpoint](docs/migration/acceptance.md), [scoped plan](docs/migration/README.md) and [key findings](docs/migration/findings.md). The baseline is one camera, one packed upload and one viewer; five is a ceiling. SDK 2.1.5, SD-backed Android sessions, LiveKit dashboard/PTT, GPU front/rear/sphere views, preview recording and recording/archive interfaces are implemented locally. Short hardware gates passed; audible audio, cellular media, sustained operation and production cutover remain open. No new droplet deployment or push has occurred.
+See the [current integration/acceptance checkpoint](docs/migration/acceptance.md), [scoped plan](docs/migration/README.md) and [key findings](docs/migration/findings.md). The baseline is one camera, one packed upload and one viewer; five is a ceiling. SDK 2.1.5, SD-backed Android sessions, LiveKit dashboard/PTT, GPU front/rear/sphere views, preview recording and recording/archive interfaces are implemented locally. Short hardware gates passed; audible audio, cellular media, sustained operation and production cutover remain open. The droplet is deployed. See the [audit remediation](docs/migration/audit-remediation-2026-09-19.md) for current fixes and remaining gates; no push has occurred.
 
 ## Hardware
 - [Pixel 9A](https://store.google.com/product/pixel_9a)
@@ -13,14 +13,13 @@ Other android phones should work but have not been tested. Other Insta360 camera
 
 ## Current rig setup
 
-- Build/install [`android_app/wozway`](android_app/wozway/README.md), not the old vendor-demo `:app`.
+- Build/install [`android_app/wozway`](android_app/wozway/README.md), the only application module. The vendor-demo modules have been removed.
   Update with `adb install -r`; never uninstall to work around signer/version checks.
 - In Android, stop the service and open **Rig setup** to set the WSS backend origin, rig key,
   expected full camera serial and stream path. Grant microphone/location/Bluetooth permissions.
   Release builds require secure transport; device-owner management has separate idle/signer guards.
 - Connect the camera in Android USB mode. **Start session** confirms SD before publishing;
-  **End session** releases media then finalizes only continuously owned capture. Next-session
-  quality and later explicit unmetered Wi-Fi sync are Android controls.
+  **End session** releases media then finalizes only continuously owned capture. Quality selection is idle-only; later master sync explicitly requires unmetered Wi-Fi. Both are available from the console.
 - The [field console](server/frontend/VIEWER.md) uses the same rig key. Join/Leave affects only
   the viewer; raw/front/rear/sphere use GPU projection of the same packed track. PTT must be
   verified audibly on the actual phone/BT route.
@@ -39,7 +38,7 @@ SDK USB disappearance and electrical power consumption are different observation
 
 ## Console notes
 
-With Enable Wizard Remote on and the phone online, the console header reports the phone as connected.
+With the foreground service running and authenticated, the console header reports the phone as connected.
 
 Setup → Phrases accepts a `txt` upload or pasted text, one phrase per line; lines starting with `#` become collapsible sections in the console's **Saved** column.
 

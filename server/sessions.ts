@@ -3,10 +3,17 @@ import { join, resolve } from 'node:path';
 import { safeFile } from './storage';
 import type { LogEntry, StreamSession } from './types';
 
+const pendingBytes = new WeakMap<StreamSession, number>();
+const MAX_QUEUED_BYTES = 4 * 1024 * 1024;
+
 // One writer per session. Capture the entry now, serialize initialization and append,
 // and never truncate an existing recording log. Failed writes remain observable.
 export function appendSessionLog(session: StreamSession, entry: LogEntry): Promise<void> {
     const line = JSON.stringify(entry) + '\n';
+    const bytes = Buffer.byteLength(line);
+    const queued = pendingBytes.get(session) ?? 0;
+    if (queued + bytes > MAX_QUEUED_BYTES) return Promise.reject(Error('Session log queue full; event not persisted'));
+    pendingBytes.set(session, queued + bytes);
     const operation = session.logQueue.then(async () => {
         if (!session.headerWritten) {
             await mkdir(resolve(session.logFilePath, '..'), { recursive: true });
@@ -18,7 +25,7 @@ export function appendSessionLog(session: StreamSession, entry: LogEntry): Promi
         await appendFile(session.logFilePath, line);
     });
     // One rejected operation must not leave an unhandled/rejected queue tail.
-    session.logQueue = operation.catch(() => {});
+    session.logQueue = operation.catch(() => {}).finally(() => { pendingBytes.set(session, (pendingBytes.get(session) ?? bytes) - bytes); });
     return operation;
 }
 
@@ -37,10 +44,10 @@ export class Sessions {
     }
 
     /** Restore only the durable preview binding, not a guessed most-recent log. */
-    async restore(streamId: string, sessionId: string, streamStartTime?: number): Promise<StreamSession | undefined> {
+    async restore(streamId: string, sessionId: string, streamStartTime?: number, masterRecordingId?: string): Promise<StreamSession | undefined> {
         if (!/^[A-Za-z0-9_-]{1,100}$/.test(sessionId) || this.active.has(streamId)) return this.active.get(streamId);
         const session = await this.existing(streamId,sessionId); if (!session) return;
-        session.endedAt = null; session.streamStartTime = streamStartTime ?? null;
+        session.endedAt = null; session.streamStartTime = streamStartTime ?? null; session.masterRecordingId = masterRecordingId;
         this.active.set(streamId, session); return session;
     }
 

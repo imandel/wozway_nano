@@ -9,7 +9,8 @@ import { createCameraPanel } from './camera-panel.js';
 import { createSpeechPanel } from './speech-panel.js';
 import { distance } from "@turf/distance";
 import { point } from "@turf/helpers";
-import { initSensorPanel, destroySensorPanel, pushSpeed, pushAcceleration } from './sensors.js';
+import { GpsGate } from './gps.js';
+import { initSensorPanel, destroySensorPanel, resetSensors, invalidateSpeed, pushSpeed, pushAcceleration } from './sensors.js';
 
 // =============================================================================
 // CONFIGURATION
@@ -35,19 +36,7 @@ const params = new URLSearchParams(window.location.search);
 const wsStreamPath = params.get('wsStream') || 'live/stream';
 const GPS_DISTANCE_THRESHOLD_METERS = 5;
 const GPS_MIN_POINTS_BEFORE_FILTERING = 3;
-const GPS_MAX_SPEED_MPS = 70;          // ~250 km/h: anything faster is a fix error, not a car
-const GPS_MIN_JUMP_METERS = 50;        // floor for very short intervals
-const GPS_REJECTS_BEFORE_TRUST = 3;    // consecutive rejections that agree with each other win
-let gpsAcceptedAt = 0, gpsRejectedRun = 0, gpsAccuracy = null;
-
-/** Exported for tests: is this fix a plausible move from the last accepted one? */
-export function gpsPlausible(distanceM, dtSeconds, lastAccuracyM, thisAccuracyM, rejectedRun) {
-    if (rejectedRun >= GPS_REJECTS_BEFORE_TRUST) return true;   // the world moved; stop refusing it
-    const allowed = Math.max(GPS_MIN_JUMP_METERS, GPS_MAX_SPEED_MPS * Math.max(dtSeconds, 0))
-        + (Number.isFinite(lastAccuracyM) ? lastAccuracyM : 0) + (Number.isFinite(thisAccuracyM) ? thisAccuracyM : 0);
-    return distanceM <= allowed;
-}
-
+const gpsGate = new GpsGate((a,b) => distance(point(a),point(b), {units:'meters'}));
 console.log('Configuration:', {
     sensorServerUrl,
     wsStreamPath,
@@ -138,6 +127,7 @@ document.getElementById('rig-key-form').onsubmit = event => {
     event.preventDefault();
     rigKey = rigKeyInput.value.trim();
     try { sessionStorage.setItem('wozway-rig-key', rigKey); } catch { /* Memory-only. */ }
+    resetTracking(); sensorMasterId = null;
     deviceState = emptyDeviceState(); cameraPanel.receive(null); updateDeviceStatusUI(); sensorWs.reconnect();
     void liveViewer.setKey(rigKey); libraryPanel.reset();
     setup.open = !rigKey;
@@ -193,22 +183,27 @@ function handleServerMessage(msg) {
         case 'camera_status':
             cameraPanel.receive(msg);
             // The camera knows where its lens circles are; stop guessing as soon as it says.
-            if (msg.calibration?.mediaOffset) liveViewer.applyLensOffset(msg.calibration.mediaOffset);
+            liveViewer.applyLensOffset(msg.calibration?.mediaOffset ?? null);
             break;
 
         case 'device_connected':
         case 'device_disconnected':
         case 'device_state':
-        case 'state_snapshot': {
-            const state = msg.type === 'state_snapshot' ? msg.deviceState : msg;
-            // The camera levels itself while it is publishing; nobody has to set the horizon.
-            if (state?.cameraOrientation) liveViewer.applyCameraLevel(state.cameraOrientation);
-        }
+        case 'state_snapshot':
             deviceState = reduceDeviceState(deviceState, msg);
-            if (msg.type === 'state_snapshot') cameraPanel.receive(msg.deviceConnected ? msg.cameraStatus : null, msg.cameraStatusAgeMs);
-            else if (msg.type === 'device_connected' || msg.type === 'device_disconnected') cameraPanel.receive(null);
+            if (msg.type === 'state_snapshot') {
+                cameraPanel.receive(msg.deviceConnected ? msg.cameraStatus : null, msg.cameraStatusAgeMs);
+                liveViewer.applyLensOffset(msg.deviceConnected ? msg.cameraStatus?.calibration?.mediaOffset ?? null : null);
+            }
+            else if (msg.type === 'device_connected' || msg.type === 'device_disconnected') { cameraPanel.receive(null); liveViewer.applyLensOffset(null); }
             updateDeviceStatusUI();
-            if (msg.type === 'state_snapshot' && msg.deviceConnected && msg.sensor) handleSensorUpdate(msg.sensor);
+            const masterId = (msg.type === 'state_snapshot' ? msg.deviceState : msg)?.masterRecordingId;
+            if (masterId && masterId !== sensorMasterId) { resetTracking(); sensorMasterId = masterId; }
+            if (msg.type === 'device_disconnected') resetTracking();
+            if (msg.type === 'state_snapshot' && msg.deviceConnected) {
+                if (msg.sensor) handleSensorUpdate(msg.sensor, msg.sensorAgeMs ?? Infinity);
+                if (msg.locationSensor) handleSensorUpdate(msg.locationSensor, msg.locationSensorAgeMs ?? Infinity);
+            }
             break;
 
         case 'sensor_update':
@@ -277,25 +272,6 @@ function updateDeviceStatusUI() {
         shutdownBtn.disabled = !deviceState.connected || !deviceState.stateKnown || ['disconnected', 'shutdown'].includes(deviceState.camera);
     }
 
-    // Update button states
-    const connectBtn = document.getElementById('btn-connect-camera');
-    const disconnectBtn = document.getElementById('btn-disconnect-camera');
-    const startStreamBtn = document.getElementById('btn-start-stream');
-    const stopStreamBtn = document.getElementById('btn-stop-stream');
-
-    if (connectBtn) {
-        connectBtn.hidden = !deviceState.connected || !deviceState.stateKnown || !['disconnected', 'shutdown'].includes(deviceState.camera);
-        connectBtn.disabled = !deviceState.connected || !deviceState.stateKnown || !['disconnected', 'shutdown'].includes(deviceState.camera);
-    }
-    if (disconnectBtn) {
-        disconnectBtn.disabled = !deviceState.connected || !deviceState.stateKnown || ['disconnected', 'shutdown'].includes(deviceState.camera);
-    }
-    if (startStreamBtn) {
-        startStreamBtn.disabled = !deviceState.connected || deviceState.camera !== 'connected' || deviceState.stream !== 'idle';
-    }
-    if (stopStreamBtn) {
-        stopStreamBtn.disabled = !deviceState.connected || !['live','starting'].includes(deviceState.stream);
-    }
     cameraPanel.render();
 }
 
@@ -303,18 +279,19 @@ function updateDeviceStatusUI() {
 // SENSOR DATA HANDLING
 // =============================================================================
 
-function handleSensorUpdate(msg) {
+function handleSensorUpdate(msg, receiptAgeMs = 0) {
+    if (receiptAgeMs + (msg.data?.ageMs ?? 0) > 5000) return;
     const data = msg.data;
     const now = data?.timestamp || Date.now();
 
     if (data?.location) {
         const { lat, lng } = data.location;
-        updateGPSPosition(lng, lat, data.location);
+        const accepted = updateGPSPosition(lng, lat, data.location);
 
         // Feed speed into sensor panel (only if GPS fix was accepted)
-        if (data.location.speed != null) {
+        if (accepted && data.location.speed != null) {
             pushSpeed(now, data.location.speed, data.location.accuracy);
-        }
+        } else invalidateSpeed();
     }
 
     if (data?.imu?.accel) {
@@ -357,7 +334,13 @@ const locationTimer = setInterval(() => {
         : locationReceivedAt ? `GPS stale · ${Math.floor((Date.now() - locationReceivedAt) / 1000)}s` : 'GPS —';
     if (node.textContent !== text) node.textContent = text;
 }, 1000);
-let currentPosition = null;
+let currentPosition = null, sensorMasterId = null;
+function resetTracking() {
+    gpsGate.reset(); resetSensors(); currentPosition = null; lastTrailPoint = null; locationReceivedAt = 0;
+    gpsTrail.features[0].geometry.coordinates.length = 0;
+    map.getSource('gps-trail')?.setData(gpsTrail);
+    map.getSource('current-position')?.setData({type:'FeatureCollection',features:[]});
+}
 let lastTrailPoint = null;
 let isFollowing = true;
 
@@ -475,20 +458,7 @@ function updateGPSPosition(lng, lat, locationData) {
     if (!Number.isFinite(lng) || !Number.isFinite(lat) || Math.abs(lng) > 180 || Math.abs(lat) > 90) return;
     const coords = gpsTrail.features[0].geometry.coordinates;
 
-    if (currentPosition) {
-        const from = point(currentPosition);
-        const to = point([lng, lat]);
-        const dist = distance(from, to, { units: 'meters' });
-
-        const dt = gpsAcceptedAt ? (Date.now() - gpsAcceptedAt) / 1000 : 0;
-        if (!gpsPlausible(dist, dt, gpsAccuracy, locationData?.accuracy, gpsRejectedRun)) {
-            gpsRejectedRun++;
-            console.warn(`GPS spike rejected: ${dist.toFixed(1)}m in ${dt.toFixed(1)}s (${gpsRejectedRun}/${GPS_REJECTS_BEFORE_TRUST})`);
-            return;
-        }
-    }
-    gpsRejectedRun = 0; gpsAcceptedAt = Date.now(); gpsAccuracy = locationData?.accuracy ?? null;
-
+    if (!gpsGate.accept([lng,lat], locationData?.accuracy, Date.now())) return false;
     locationReceivedAt = Date.now();
 
     // Determine if we should add this point to the trail
@@ -509,6 +479,7 @@ function updateGPSPosition(lng, lat, locationData) {
     // Update trail if needed
     if (shouldAddToTrail) {
         coords.push([lng, lat]);
+        if (coords.length > 4096) coords.splice(0, coords.length - 4096);
         lastTrailPoint = [lng, lat];
 
         if (map.getSource('gps-trail')) {
@@ -542,6 +513,7 @@ function updateGPSPosition(lng, lat, locationData) {
             essential: false
         });
     }
+    return true;
 }
 
 // =============================================================================

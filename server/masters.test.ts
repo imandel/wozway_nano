@@ -162,9 +162,8 @@ test('dashboard offers session start/end and quality, never independent SD or in
     const [, setup] = html.split('<summary>Setup</summary>');
     expect(setup).toContain('id="recording-profile"');
     expect(await Bun.file(new URL('./frontend/camera-panel.js', import.meta.url)).text())
-        .toContain("h?.capture === 'IDLE' && !status?.ownedId");
+        .toContain("f.mediaIdle && d.session === 'idle' && !status?.ownedId");
     expect(html).toContain('id="btn-start-stream"'); expect(html).toContain('End session');
-    expect(html).toContain('Android app');
     for (const action of ['start_recording', 'stop_recording', 'ingest_masters']) expect(validateCommand({ type: 'command', action })).toBe(false);
     expect(validateCommand({ type: 'command', action: 'sync_recordings', recordingId: id })).toBe(false);
 });

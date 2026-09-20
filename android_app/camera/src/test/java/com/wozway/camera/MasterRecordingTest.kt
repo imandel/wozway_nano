@@ -123,11 +123,17 @@ class MasterRecordingTest {
             b.refresh(c); assertNull(b.state.value.ownedId); refuses { b.stop(c) }; assertEquals(0, c.stops)
         }
     }
-    @Test fun failedFreshStatusRevokesAuthority() = runTest {
+    @Test fun failedHealthSuspendsAuthorityWithoutInventingAReplacementCapture() = runTest {
         val c = FakeControls(); val b = MasterRecordingController(MemoryRecords(), "test-camera"); b.start(c, "live/rig", null)
+        val owned = b.state.value.ownedId
         c.healthAction = { error("query failed") }; refuses { b.refresh(c) }
-        assertNull(b.state.value.ownedId); assertNull(b.state.value.health)
-        c.healthAction = {}; refuses { b.stop(c) }; assertEquals(0, c.stops)
+        assertEquals(owned, b.state.value.ownedId); assertNull(b.state.value.health)
+        assertFalse(b.recordingConfirmed(c,1000)); refuses { b.stop(c) }; assertEquals(0, c.stops)
+        c.healthAction = {}; c.h = c.h.copy(capture = CaptureState.UNKNOWN)
+        b.refresh(c); assertEquals(owned,b.state.value.ownedId); assertFalse(b.recordingConfirmed(c,1000))
+        refuses { b.stop(c) }; assertEquals(0,c.stops)
+        c.h = c.h.copy(capture = CaptureState.RECORDING)
+        b.refresh(c); assertTrue(b.recordingConfirmed(c,1000)); b.stop(c); assertEquals(1,c.stops)
     }
     @Test fun failedStopIntentDoesNotStopAndFailedStopAckNeverRetries() = runTest {
         val store = MemoryRecords(); val c = FakeControls(); val b = MasterRecordingController(store, "test-camera")
@@ -187,40 +193,6 @@ class MasterRecordingTest {
     @Test fun unsafeSdkFilePathsAreRejected() {
         for (path in listOf("/DCIM/../secret", "/%2e%2e/secret", "/file.mp4?x=1", "/a\\b.mp4", "/")) assertTrue(runCatching { InstaCameraControls.sourcePath(path) }.isFailure)
         assertEquals("/DCIM/VID.insv", InstaCameraControls.sourcePath("http://127.0.0.1:9099/DCIM/VID.insv"))
-    }
-
-    /** An interrupted start must never leave the camera recording with nobody able to stop it. */
-    @Test fun anInterruptedStartIsReclaimedByTheSameConnectionAndCanThenBeStopped() = runTest {
-        val store = MemoryRecords(); val camera = FakeControls()
-        val b = MasterRecordingController(store, "test-camera")
-        camera.startAction = { throw kotlinx.coroutines.CancellationException("operator ended during start") }
-        runCatching { b.start(camera, "live/rig", null) }
-        assertEquals(CaptureState.RECORDING, camera.h.capture)   // the camera did start
-        assertNull(b.state.value.ownedId)
-        b.refresh(camera)
-        assertEquals(store.all().single().id, b.state.value.ownedId)   // reclaimed, not stranded
-        b.stop(camera)
-        assertEquals("finalized", store.all().single().phase)
-        assertEquals(CaptureState.IDLE, camera.h.capture)
-        assertEquals(1, camera.stops)
-    }
-
-    @Test fun reclaimRefusesAnotherConnectionAnOlderGenerationOrAStaleIntent() = runTest {
-        for (mutate in listOf<(FakeControls) -> Unit>(
-            { it.h = it.h.copy(connectionId = "another-connection") },
-            { it.h = it.h.copy(profile = RecordingProfile.MASTER_57K30) },
-            { it.h = it.h.copy(capture = CaptureState.IDLE) },
-        )) {
-            val store = MemoryRecords(); val camera = FakeControls()
-            val b = MasterRecordingController(store, "test-camera")
-            camera.startAction = { throw kotlinx.coroutines.CancellationException("interrupted") }
-            runCatching { b.start(camera, "live/rig", null) }
-            mutate(camera)
-            runCatching { b.refresh(camera) }
-            assertNull(b.state.value.ownedId)
-            refuses { b.stop(camera) }                            // no lease, so no stop authority
-            assertEquals(0, camera.stops)
-        }
     }
 
     /** A process restart drops the in-memory intent: recovered capture is never silently taken. */

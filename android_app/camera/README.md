@@ -1,6 +1,6 @@
 # Camera connection owner — SDK 2.1.5
 
-This library compiles against **SDK 2.1.5**. It is deliberately **not yet a dependency of `:app`**, which still uses 1.9.11. The two native SDK generations must not be packaged together. Kotlin was upgraded to 2.3.20 to read the new SDK's metadata; the existing app still builds and its JVM tests pass.
+This library compiles against **SDK 2.1.5**, with Kotlin 2.3.20, and is used by `:wozway` and `:media`. The vendor-demo modules and SDK 1.9.11 are removed.
 
 `CameraConnectionOwner` is the reusable connection-lifecycle core, not a replacement application or a streaming probe. Supply one application/service-scoped instance, on a background dispatcher, and share it between UI and remote commands when porting those callers.
 
@@ -9,7 +9,7 @@ This library compiles against **SDK 2.1.5**. It is deliberately **not yet a depe
 - Startup has a timeout. Errors become failed state rather than connected state.
 - Cleanup runs despite caller cancellation. Another start cannot overlap it; failed release retains the session and blocks restart. There is no automatic reconnect or silent failed-release reset.
 - `InstaUsbSession` uses the public SDK USB API, checks for exactly one supported USB device, supports expected-serial validation through the owner, and does not bind the process to Wi-Fi. An in-process lease prevents two SDK adapter instances from opening USB concurrently.
-- Raw record-compatible preview is exposed through `PreviewSink`/`PreviewStream`; `:media` handles publishing. There are **no recording, stop-capture, formatting or deletion calls** here. Idle-only camera shutdown is separately guarded below.
+- Raw record-compatible preview is exposed through `PreviewSink`/`PreviewStream`; `:media` handles publishing. The preview adapter is independent of the separately guarded SD operations in `CameraControls`. Idle-only camera shutdown is separately guarded below.
 - `:wozway` uses `InstaUsbSession.createWithWake`: when USB is unavailable, its owned preparation phase wakes the configured X5 over BLE before opening USB. Direct `create` remains USB-only for the existing hardware tests.
 
 The SDK's public `release()` includes disconnect, so the adapter calls it once. **Do not poll `isConnected()` after release:** SDK 2.1.5 can retain its cached connected flag after USB has closed and its event collector has been destroyed. That caused a false release failure in the first adapter version and is now covered by a regression test. Hardware tests instead exercise immediate reopen and eventual closure of process USB descriptors. This is **not proof that every private SDK worker has joined**. Failed-release retention is in-process only. SD control now uses an atomic journal plus a continuous in-memory capture lease; recovered metadata never grants stop authority.
@@ -94,10 +94,10 @@ From `android_app/`:
 
 ```sh
 ./gradlew :camera:testDebugUnitTest :camera:assembleDebugAndroidTest \
-  :app:testDebugUnitTest :app:assembleDebug
+  :wozway:testDebugUnitTest :wozway:assembleDebug
 ```
 
-The 15 owner tests cover ordering, pre-dispatch/in-flight cancellation, delayed non-cancellable callbacks, timeout, factory/connect failures, cleanup barriers, failed-release retention, unexpected/stale disconnects, identity rejection and scope shutdown. One adapter regression test checks idempotent release without querying the disposed SDK object. Twelve wake/USB sequencing tests and three SDK wake-cleanup tests originally brought this module to 31 JVM tests. Thirteen shutdown-owner tests, seven raw-status/SDK-layout tests and a battery-scale regression now bring it to **52 JVM tests**. The app's four network-handle tests remain separate.
+The 15 owner tests cover ordering, pre-dispatch/in-flight cancellation, delayed non-cancellable callbacks, timeout, factory/connect failures, cleanup barriers, failed-release retention, unexpected/stale disconnects, identity rejection and scope shutdown. One adapter regression test checks idempotent release without querying the disposed SDK object. Twelve wake/USB sequencing tests and three SDK wake-cleanup tests originally brought this module to 31 JVM tests. Thirteen shutdown-owner tests, seven raw-status/SDK-layout tests and a battery-scale regression now bring it to **52 JVM tests**. These are historical counts; use current Gradle reports for the current suite.
 
 ## First physical gates — passed
 
@@ -129,13 +129,12 @@ tests do not qualify those paths. See the [current acceptance checkpoint](../../
 `CameraControls` provides fresh health, safe profiles, bounded catalog, native-unit clock brackets
 and guarded start/stop. `MasterRecordingController` journals intent before mutation, confirms SD
 before publication and only stops a continuous connection/generation lease. Restart, callback
-changes, failed health queries or ambiguous acknowledgements revoke authority. Finalization
+changes or ambiguous acknowledgements revoke authority. Unknown/failed health suspends publication and stop until fresh same-lease evidence returns; it does not invent a replacement capture. Finalization
 requires confirmed idle and a stable master-file delta; LRV files are excluded.
 
 `CameraConnectionOwner.perform` awaits serialized work, including cancellation cleanup and short
 waits behind health queries. The [app workflow](../wozway/README.md#sessions-and-android-driven-sync)
 starts SD before media, retains it through media failures, and finalizes on explicit End after media
-release. `MasterTransfer` implements bounded resumable, checksummed copy. Neither API deletes SD
-files. Initial hardware gates now passed coupled streaming + SD, explicit finalization, an SFU
+release. `MasterTransfer` implements bounded resumable, checksummed copy. Deletion and formatting are separate, explicit idle-only operations; sync never deletes SD files. Initial hardware gates now passed coupled streaming + SD, explicit finalization, an SFU
 outage retaining capture, and Android-driven copy/resume with five verified masters. SDK 2.1.5
 exposes battery/charging status but no supported charging enable/disable setter.

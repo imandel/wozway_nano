@@ -31,9 +31,7 @@ dependencyResolutionManagement {
     }
 }
 
-rootProject.name = "sdkdemo2"
-include(":app")
-include(":lib")
+rootProject.name = "wozway"
 include(":camera")
 include(":wozway")
 include(":media")

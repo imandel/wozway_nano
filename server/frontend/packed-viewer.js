@@ -33,6 +33,7 @@ void main(){
   vec3 d=normalize(vec3(screen,1.));
   d=vec3(d.x,d.y*cos(pitch)+d.z*sin(pitch),d.z*cos(pitch)-d.y*sin(pitch));
   if(lower) d=vec3(-d.x,d.y,-d.z);
+  d=vec3(d.x*cos(yaw)+d.z*sin(yaw),d.y,d.z*cos(yaw)-d.x*sin(yaw));
   bool rear=d.z<0.; float theta=acos(clamp(abs(d.z),0.,1.)); float radius=theta/(lensFov*.5);
   if(radius>1.){gl_FragColor=vec4(.08,.08,.08,1.);return;}
   vec2 p=vec2(rear?-d.x:d.x,d.y); p=length(p)>.000001?normalize(p)*radius:vec2(0.);
@@ -63,15 +64,11 @@ void main(){
   vec3 lens=right?lensRight:lensLeft;
   sampleUV=vec2(lens.x,lens.y)+p*lens.z*vec2(1.,sourceSize.x/sourceSize.y);
  }
- vec2 texel=1./sourceSize;
- gl_FragColor=.25*(texture2D(source,sampleUV+texel*vec2(.19,.43))
-                  +texture2D(source,sampleUV+texel*vec2(-.43,.19))
-                  +texture2D(source,sampleUV+texel*vec2(-.19,-.43))
-                  +texture2D(source,sampleUV+texel*vec2(.43,-.19)));
+ gl_FragColor=texture2D(source,sampleUV);
 }`;
 
 // One decoded source; no second video element, canvas copy, CPU projection or animation timer.
-export function createPackedViewer(video, canvas, { onFrame = () => {}, onError = () => {} } = {}) {
+export function createPackedViewer(video, canvas, { onFrame = () => {}, onError = () => {}, mountHeading = true } = {}) {
     const gl = canvas.getContext('webgl', { alpha: false, antialias: false, preserveDrawingBuffer: false });
     if (!gl) throw new Error('WebGL unavailable');
     const shaders = [];
@@ -93,8 +90,8 @@ export function createPackedViewer(video, canvas, { onFrame = () => {}, onError 
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
     gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, true);
     const locations = Object.fromEntries(['source','viewport','sourceSize','mode','yaw','pitch','frontRoll','rearRoll','fov','lensFov','swapLens','mirrorLens','rotation','lensLeft','lensRight'].map(k => [k, gl.getUniformLocation(program, k)]));
-    const heading = loadHeading();
-    const state = { mode: 'raw', yaw: 0, pitch: 0, frontRoll: 0, rearRoll: 0, autoFrontRoll: 0, autoRearRoll: 0, levelled: false, fov: 90, ...DEFAULT_CALIBRATION };
+    const heading = mountHeading ? loadHeading() : NO_HEADING();
+    const state = { mode: 'raw', yaw: 0, pitch: 0, frontRoll: 0, rearRoll: 0, fov: 90, ...DEFAULT_CALIBRATION };
     let disposed = false, callback = null, uploaded = false, dirty = true, drag = null, failed = false;
     const events = new AbortController();
     const listen = (target, name, fn, options = {}) => target.addEventListener(name, fn, { ...options, signal: events.signal });
@@ -113,7 +110,7 @@ export function createPackedViewer(video, canvas, { onFrame = () => {}, onError 
         const right = state.lensRight ?? { cx: 0.75, cy: 0.5, radius: 0.25 };
         gl.uniform3f(locations.lensLeft, left.cx, left.cy, left.radius);
         gl.uniform3f(locations.lensRight, right.cx, right.cy, right.radius);
-        for (const [key, value] of Object.entries({ mode: state.mode === 'raw' ? 0 : state.mode === 'both' ? 2 : 1, yaw: radians(state.yaw + heading.yaw), pitch: radians(state.pitch + heading.pitch), frontRoll: radians(state.frontRoll + heading.frontRoll + (state.autoFrontRoll ?? 0)), rearRoll: radians(state.rearRoll + heading.rearRoll + (state.autoRearRoll ?? 0)), fov: radians(state.fov), lensFov: radians(state.lensFov), swapLens: +state.swap, mirrorLens: +state.mirror, rotation: radians(state.rotation) })) gl.uniform1f(locations[key], value);
+        for (const [key, value] of Object.entries({ mode: state.mode === 'raw' ? 0 : state.mode === 'both' ? 2 : 1, yaw: radians(state.yaw + heading.yaw), pitch: radians(state.pitch + heading.pitch), frontRoll: radians(state.frontRoll + heading.frontRoll), rearRoll: radians(state.rearRoll + heading.rearRoll), fov: radians(state.fov), lensFov: radians(state.lensFov), swapLens: +state.swap, mirrorLens: +state.mirror, rotation: radians(state.rotation) })) gl.uniform1f(locations[key], value);
         gl.drawArrays(gl.TRIANGLES, 0, 6);
     }
     function resize() {
@@ -167,10 +164,10 @@ export function createPackedViewer(video, canvas, { onFrame = () => {}, onError 
             heading.frontRoll = wrap(heading.frontRoll + state.frontRoll);
             heading.rearRoll = wrap(heading.rearRoll + state.rearRoll);
             state.yaw = state.mode === 'rear' ? 180 : 0; state.pitch = 0; state.frontRoll = 0; state.rearRoll = 0;
-            saveHeading(heading); draw();
+            if (mountHeading) saveHeading(heading); draw();
             return { ...heading };
         },
-        clearForward() { Object.assign(heading, NO_HEADING()); saveHeading(heading); state.yaw = state.mode === 'rear' ? 180 : 0; state.pitch = 0; state.frontRoll = 0; state.rearRoll = 0; draw(); },
+        clearForward() { Object.assign(heading, NO_HEADING()); if (mountHeading) saveHeading(heading); state.yaw = state.mode === 'rear' ? 180 : 0; state.pitch = 0; state.frontRoll = 0; state.rearRoll = 0; draw(); },
         /**
          * Roll the lens currently in view. Front and Rear are unambiguous; Both rolls the front
          * (roll the rear from Rear); Sphere rolls whichever lens the centre of view faces.
@@ -178,19 +175,6 @@ export function createPackedViewer(video, canvas, { onFrame = () => {}, onError 
         rollBy: rollLens,
         heading: () => ({ ...heading }),
         zoom(delta) { state.fov = Math.max(35, Math.min(120, state.fov + delta)); draw(); },
-        /**
-         * Level from the camera's own gravity. Front and rear see the same roll with opposite
-         * handedness, which is exactly why one shared operator roll could never fix both.
-         */
-        setCameraLevel(rollDegrees) {
-            const usable = Number.isFinite(rollDegrees);
-            state.autoFrontRoll = usable ? -rollDegrees : 0;
-            state.autoRearRoll = usable ? rollDegrees : 0;
-            state.levelled = usable;
-            draw();
-            return usable;
-        },
-        levelled: () => state.levelled === true,
         /** Adopt the camera's own circle geometry, in packed-preview pixels. */
         setLensGeometry(geometry) {
             if (!Array.isArray(geometry) || geometry.length !== 2) { state.lensLeft = state.lensRight = null; draw(); return false; }
@@ -221,14 +205,13 @@ export function bindProjectionControls(root, viewer) {
     root.querySelectorAll('[data-roll]').forEach(button =>
         button.addEventListener('click', () => viewer.rollBy(Number(button.dataset.roll)), { signal: events.signal }));
     const forward = root.querySelector('[data-forward]');
-    if (forward) forward.addEventListener('click', () => {
+    if (forward) forward.addEventListener('click', event => {
         // Shift-click clears it, so a wrong heading is never a trap.
-        const h = forward.dataset.armed === 'clear' ? (viewer.clearForward(), viewer.heading()) : viewer.setForward();
+        const h = event.shiftKey ? (viewer.clearForward(), viewer.heading()) : viewer.setForward();
         forward.title = h.yaw || h.pitch || h.frontRoll || h.rearRoll
             ? `Mount ${Math.round(h.yaw)}° yaw, ${Math.round(h.pitch)}° pitch · front roll ${Math.round(h.frontRoll)}°, rear roll ${Math.round(h.rearRoll)}° · shift-click to clear`
             : 'Forward is the camera default';
     }, { signal: events.signal });
-    if (forward) forward.addEventListener('pointerdown', e => { forward.dataset.armed = e.shiftKey ? 'clear' : ''; }, { signal: events.signal });
     root.querySelectorAll('[data-calibration]').forEach(input => input.addEventListener('input', () => viewer.calibrate({ [input.dataset.calibration]: input.type === 'checkbox' ? input.checked : Number(input.value) }), { signal: events.signal }));
     return () => events.abort();
 }

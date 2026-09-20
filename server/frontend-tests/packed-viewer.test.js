@@ -112,35 +112,13 @@ test('each lens rolls on its own, because a sideways mount rolls them opposite w
     expect(perLens.length).toBe(2);   // the stacked panes and the single projected view
 });
 
-test('projection supersamples, because a single tap aliases where it minifies', async () => {
-    const { FRAGMENT_SHADER } = await import('../frontend/packed-viewer.js');
-    const taps = FRAGMENT_SHADER.match(/texture2D\(source,sampleUV/g) ?? [];
-    expect(taps.length).toBe(4);
-    // Offsets are sub-texel and on a rotated grid, not axis-aligned, so edges do not crawl.
-    expect(FRAGMENT_SHADER).toContain('vec2 texel=1./sourceSize');
-    expect(FRAGMENT_SHADER).toContain('.25*(');
-    // Geometry is proportional so it stays correct when the stream is rescaled mid-session.
+test('raw sampling is not blurred by unrelated source-UV taps', () => {
+    expect((FRAGMENT_SHADER.match(/texture2D\(source,sampleUV/g) ?? []).length).toBe(1);
     expect(FRAGMENT_SHADER).toContain('sourceSize.x/sourceSize.y');
-    expect(FRAGMENT_SHADER).not.toContain('sourceSize.x*.5');
 });
-
-test('the camera levels itself, and the operator still gets the last word', async () => {
-    const { FRAGMENT_SHADER } = await import('../frontend/packed-viewer.js');
-    const src = await Bun.file(new URL('../frontend/packed-viewer.js', import.meta.url)).text();
-    // Automatic roll is added to, not substituted for, the manual roll: a wrong sensor is correctable.
-    expect(src).toContain('state.frontRoll + heading.frontRoll + (state.autoFrontRoll ?? 0)');
-    expect(src).toContain('state.rearRoll + heading.rearRoll + (state.autoRearRoll ?? 0)');
-    // Front and rear see the same gravity with opposite handedness.
-    expect(src).toMatch(/autoFrontRoll = usable \? -rollDegrees : 0/);
-    expect(src).toMatch(/autoRearRoll = usable \? rollDegrees : 0/);
-    // A non-finite angle levels nothing rather than tilting the world.
-    expect(src).toContain('const usable = Number.isFinite(rollDegrees)');
-    expect(FRAGMENT_SHADER).toContain('float lensRoll=rear?rearRoll:frontRoll;');
-});
-
-test('a horizon is only trusted once it has settled', async () => {
-    const src = await Bun.file(new URL('../frontend/live-viewer.js', import.meta.url)).text();
-    // Two readings would swing with every pothole; the phone withholds until 50 samples and so does this.
-    expect(src).toContain('!(orientation.samples >= 50)');
-    expect(src).toContain('Number.isFinite(roll)');
+test('the unqualified IMU cannot change manual projection', () => {
+    const f = fixture();
+    expect(f.viewer.setCameraLevel).toBeUndefined();
+    f.viewer.setMode('front'); f.viewer.rollBy(15);
+    expect(f.uniforms.frontRoll).toBeCloseTo(Math.PI / 12);
 });

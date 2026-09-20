@@ -1,4 +1,4 @@
-// Read-only SD status. Quality and post-session Wi-Fi sync are Android-app controls.
+// SD status and guarded idle-only controls.
 export function cameraFlags(status, device, receivedAt, now = Date.now()) {
     const age = status?.health ? status.timestamp - status.health.sampledAt + now - receivedAt : Infinity;
     const fresh = device.connected && device.camera === 'connected' && age >= 0 && age < 15_000;
@@ -13,7 +13,7 @@ export const CARD_WARNING_SECONDS = 10 * 60;
 export function sessionHint(device, flags, status) {
     if (!device.connected) return 'Phone offline';
     if (!device.stateKnown) return 'State pending';
-    if (device.session === 'unknown') return 'Legacy app · SD session unavailable';
+    if (device.session === 'unknown') return 'SD session state unavailable';
     if (device.session === 'ending') return 'SD finalization';
     if (device.session === 'starting') return 'Starting SD → live';
     if (status?.ownedId) {
@@ -31,10 +31,11 @@ export function sessionHint(device, flags, status) {
 // Storage mutations need a connected phone, a released session and a camera this rig actually owns.
 export function storageActions(status, device, flags) {
     const total = status?.recordTotal ?? 0, pending = status?.pendingSync ?? 0;
+    const archived = Number.isSafeInteger(status?.archivedCount) ? Math.max(0, Math.min(total, status.archivedCount)) : 0;
     const settled = device.connected && flags.idle && !status?.ownedId && flags.mediaIdle && device.session === 'idle';
-    return { total, pending, archived: Math.max(0, total - pending),
-        summary: status ? `${total} on card · ${Math.max(0, total - pending)} archived · ${pending} unarchived` : '—',
-        canSync: settled && pending > 0, canDelete: settled && total - pending > 0, canFormat: settled,
+    return { total, pending, archived,
+        summary: status ? `${total} on card · ${archived} archived · ${pending} unarchived` : '—',
+        canSync: settled && pending > 0, canDelete: settled && archived > 0, canFormat: settled,
         serial: flags.fresh ? status.health.serial : null };
 }
 /** Card headroom in recording time, which is what an operator actually plans against. */
@@ -65,7 +66,7 @@ export function createCameraPanel(root, device, controlHint = () => null, send =
         if (el('sd-profile')) el('sd-profile').textContent = h?.profile?.toUpperCase() || '—';
         const quality = el('recording-profile');
         if (quality) {
-            const idle = d?.connected === true && h?.capture === 'IDLE' && !status?.ownedId;
+            const idle = d?.connected === true && f.idle && f.mediaIdle && d.session === 'idle' && !status?.ownedId;
             // Never yank the control out from under an operator mid-selection.
             if (typeof document === 'undefined' || document.activeElement !== quality) quality.value = status?.configuredProfile ?? h?.profile ?? '';
             quality.disabled = !idle;
@@ -77,13 +78,13 @@ export function createCameraPanel(root, device, controlHint = () => null, send =
             : 'No lens calibration read yet.';
         el('camera-health').textContent = h ? `SD ${h.freeBytes == null ? 'unknown' : `${(h.freeBytes / 1024 ** 3).toFixed(2)} GiB free`}\nBattery ${h.batteryPercent == null ? 'unknown' : `${h.batteryPercent}%`}${h.charging ? ' + charging' : ''}\nQuality ${h.profile ?? 'unknown'}${status?.configuredProfile && status.configuredProfile !== h.profile ? ` · next session ${status.configuredProfile}` : ''}\nTemperature ${h.temperature ?? 'not reported'}${h.temperatureAgeMs == null ? '' : ` · ${Math.round(h.temperatureAgeMs / 1000)}s ago`}` : 'Camera health unknown.';
         const noteworthy = ['sync_recordings', 'delete_archived_recordings', 'format_storage', 'start_session', 'end_session', 'shutdown_camera'];
-        announce('camera-operation', d.connected && d.session === 'unknown' ? 'Update Android before starting an SD-backed session.'
+        announce('camera-operation', d.connected && d.session === 'unknown' ? 'SD session state unavailable.'
             : noteworthy.includes(status?.operation) ? `${status.operation.replaceAll('_', ' ')}…` : '');
         announce('camera-ops-error', d.error || status?.error || '');
         const starting = ['starting','ending'].includes(d.session);
         el('btn-start-stream').disabled = !d.connected || d.session === 'unknown' || d.camera !== 'connected' || !f.mediaIdle || starting || status?.operation === 'sync_recordings';
         el('btn-start-stream').textContent = status?.ownedId ? 'Resume live' : 'Start session';
-        el('btn-stop-stream').textContent = d.connected && d.session === 'unknown' ? 'Stop live (legacy app)' : 'End session';
+        el('btn-stop-stream').textContent = 'End session';
         el('btn-stop-stream').disabled = !d.connected || d.session === 'ending' ||
             !(status?.ownedId || ['starting','active','error'].includes(d.session) || ['live','starting','stopping'].includes(d.stream));
         const battery = root.querySelector('#summary-camera-battery .battery-value');

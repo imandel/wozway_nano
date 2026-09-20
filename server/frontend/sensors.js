@@ -5,13 +5,13 @@ import * as Plot from '@observablehq/plot';
 // =============================================================================
 
 const WINDOW_SIZE_MS = 20000; // 20-second rolling window
-const RENDER_INTERVAL = 100;  // 10fps UI updates
+const RENDER_INTERVAL = 250;  // 4fps chart updates; sensor acquisition remains independent
 export function sensorWindow(speedSamples, accelSamples) {
     const end = Math.max(speedSamples.at(-1)?.time ?? 0, accelSamples.at(-1)?.time ?? 0);
     return [end - WINDOW_SIZE_MS, end];
 }
 const GRAVITY = 9.81;
-/** Gravity direction settles over this long; braking and cornering are far quicker than that. */
+/** Slow gravity estimate; sustained vehicle acceleration biases it. Not a signed braking measurement. */
 const GRAVITY_TAU = 2.5;
 let gravity = null;            // low-passed accelerometer vector, ≈ g in the phone's frame
 
@@ -56,7 +56,7 @@ class TimeBuffer {
         this.data.push({ time, value });
         // Evict data older than the window
         const cutoff = time - this.maxAgeMs;
-        while (this.data.length > 0 && this.data[0].time < cutoff) {
+        while (this.data.length > 2048 || this.data.length > 0 && this.data[0].time < cutoff) {
             this.data.shift();
         }
     }
@@ -139,11 +139,18 @@ export const SPEED_TRUST_ACCURACY_M = 50;
 export const SPEED_HOLD_MS = 2000;
 let speedAccuracyM = null;
 
+export function invalidateSpeed() { streams.speed.currentValue = null; }
+export function resetSensors() {
+    for (const stream of Object.values(streams)) { stream.buffer.data.length = 0; stream.currentValue = null; }
+    gravity = null; lastAccelTimestamp = null; lastAccelValue = 0; speedReceivedAt = accelReceivedAt = 0;
+    for (const plot of [els.speedPlot, els.accelPlot]) if (plot) { plot.replaceChildren(); lastPlot.delete(plot); }
+}
+export const trustedSpeedAccuracy = accuracy => Number.isFinite(accuracy) && accuracy >= 0 && accuracy <= SPEED_TRUST_ACCURACY_M;
 export function pushSpeed(timestampMs, speedMs, accuracyM = null) {
     if (!Number.isFinite(timestampMs) || !Number.isFinite(speedMs)) return;
     speedReceivedAt = Date.now();
     speedAccuracyM = Number.isFinite(accuracyM) ? accuracyM : null;
-    streams.speed.buffer.push(timestampMs, speedMs);
+    if (trustedSpeedAccuracy(accuracyM)) streams.speed.buffer.push(timestampMs, speedMs);
     streams.speed.currentValue = speedMs;
 }
 
@@ -197,10 +204,10 @@ function renderAll() {
     // Update Text Labels
     // GPS speed is already Doppler-smoothed by the chipset; holding it longer only adds lag when the car stops.
     const speedFresh = streams.speed.currentValue !== null && Date.now() - speedReceivedAt < SPEED_HOLD_MS;
-    const speedTrusted = speedAccuracyM === null || speedAccuracyM <= SPEED_TRUST_ACCURACY_M;
+    const speedTrusted = trustedSpeedAccuracy(speedAccuracyM);
     els.speedValue.textContent = speedFresh && speedTrusted ? speedUnits.convert(streams.speed.currentValue).toFixed(1) : '—';
     // A fix hundreds of metres wide has no Doppler speed; say so instead of showing a confident number.
-    els.speedUnit.textContent = speedFresh && !speedTrusted ? `${speedUnits.label} · fix ±${Math.round(speedAccuracyM)} m` : speedUnits.label;
+    els.speedUnit.textContent = speedFresh && !speedTrusted ? `${speedUnits.label} · ${speedAccuracyM === null ? 'accuracy unknown' : `fix ±${Math.round(speedAccuracyM)} m`}` : speedUnits.label;
     els.speedValue.dataset.untrusted = String(speedFresh && !speedTrusted);
 
     els.accelValue.textContent = streams.acceleration.currentValue !== null && Date.now() - accelReceivedAt < 5000

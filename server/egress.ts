@@ -93,8 +93,13 @@ export class PreviewCapture {
             if (old?.stopped && (old.sessionId === binding.sessionId ||
                 old.streamStartTime !== undefined && old.streamStartTime === binding.streamStartTime)) binding.stopped = true;
             if (old?.sessionId === binding.sessionId) binding = { ...old, ...binding };
+            if (JSON.stringify(old) === JSON.stringify(binding)) return;
             this.state.bindings[stream] = binding;
-            for (const p of this.state.previews) if (p.streamId === stream && !terminal(p) && (!p.sessionId || p.sessionId === binding.sessionId)) Object.assign(p, binding);
+            for (const p of this.state.previews) if (p.streamId === stream && !terminal(p) && (!p.sessionId || p.sessionId === binding.sessionId)) {
+                p.sessionId ??= binding.sessionId;
+                p.masterRecordingId ??= binding.masterRecordingId;
+                p.streamStartTime ??= binding.streamStartTime;
+            }
             await this.save();
         });
     }
@@ -103,15 +108,23 @@ export class PreviewCapture {
             if (!this.state.bindings[stream] && Object.keys(this.state.bindings).length >= 64) throw new Error('Preview stream capacity reached');
             const binding = this.state.bindings[stream] ?? {sessionId:''}; binding.stopped = true;
             this.state.bindings[stream] = binding;
-            await this.save();
+            let persistenceFailure: unknown;
+            try { await this.save(); } catch (e) { persistenceFailure = e; }
             for (const p of this.state.previews.filter(p => p.streamId === stream && !terminal(p))) await this.stopOne(p);
+            if (persistenceFailure) throw persistenceFailure;
         });
     }
     private async stopOne(p: Preview) {
         if (!p.egressId) return; // uncertain intent must first be recovered from official list API
-        p.status = 'ending'; p.updatedAt = Date.now(); await this.save();
-        try { await this.apply(p, await this.services.stop(p.egressId)); }
-        catch { p.error = 'Egress stop unconfirmed; reconciliation will retry'; await this.save(); await this.onChange(p); }
+        p.status = 'ending'; p.updatedAt = Date.now();
+        // A full disk must not prevent stopping an already identified optional writer.
+        let persistenceFailure: unknown;
+        try { await this.save(); } catch (e) { persistenceFailure = e; }
+        let info: unknown;
+        try { info = await this.services.stop(p.egressId); }
+        catch { p.error = 'Egress stop unconfirmed; reconciliation will retry'; await this.save(); await this.onChange(p); return; }
+        await this.apply(p, info);
+        if (persistenceFailure) throw persistenceFailure;
     }
     async webhook(req: Request, receiver: WebhookReceiver) {
         if (req.method !== 'POST') throw new HttpError(405, 'POST required');
@@ -140,6 +153,7 @@ export class PreviewCapture {
     }
     private async apply(p: Preview, info: any) {
         if (terminal(p)) return; // duplicated/delayed updates cannot regress finalized result
+        const before = JSON.stringify(p);
         if (typeof info.egressId !== 'string' || !/^[A-Za-z0-9_-]{1,128}$/.test(info.egressId) || info.roomName !== p.streamId) return;
         if (p.egressId && p.egressId !== info.egressId) throw new Error('Egress identity conflict');
         p.egressId = info.egressId;
@@ -157,10 +171,13 @@ export class PreviewCapture {
             p.status = 'failed'; p.error = text(info.error) || 'Egress aborted or resource limit reached';
         } else if (status === EgressStatus.EGRESS_ENDING) p.status = 'ending';
         else if (status === EgressStatus.EGRESS_ACTIVE && p.status !== 'ending') { p.status = 'active'; delete p.error; }
+        if (JSON.stringify(p) === before) return;
         p.updatedAt = Date.now(); await this.save(); await this.onChange(structuredClone(p));
     }
     private async reconcileInner() {
         let warning: string | null = null;
+        const space = await statfs(this.root);
+        const storageLow = space.bavail * space.bsize < 1024 ** 3;
         const rooms = (await this.services.rooms()).filter(r => validStreamId(r.name));
         const names = new Set([...rooms.map(r => r.name), ...this.state.previews.filter(p => !terminal(p)).map(p => p.streamId)]);
         if (names.size > 64) throw new Error('Preview room capacity reached');
@@ -172,6 +189,11 @@ export class PreviewCapture {
                 if (matches[0]) await this.apply(p, matches[0]);
                 else if (Date.now() - p.createdAt > 60_000) { p.status = 'uncertain'; p.error = 'Egress outcome unavailable; no automatic duplicate start'; await this.save(); }
                 if (this.state.bindings[name]?.stopped && !terminal(p)) await this.stopOne(p);
+            }
+            if (storageLow) {
+                warning = 'Preview storage below 1 GiB reserve; SD independent';
+                for (const p of this.state.previews.filter(p => p.streamId === name && !terminal(p))) await this.stopOne(p);
+                continue;
             }
             if (this.state.bindings[name]?.stopped) continue;
             const room = rooms.find(r => r.name === name); if (!room) continue;

@@ -237,8 +237,9 @@ encoder held resolution and starved frame rate to 0.7 fps. Measured after: **166
 **Preview recording.** Egress is deployed and enabled. Its first attempt failed with
 `pipeline frozen`: it had been given one CPU against a documented minimum of four, and said so at
 startup in a line that was missed. The host was resized to 4 vCPU / 8 GB and Egress given the full
-allocation. **No preview file has yet been produced** — recording remains unverified until a session
-runs to completion on the resized host.
+allocation. **No preview file has yet been produced** — recording remains unverified. The audit also found UID1001 could not write the output directory;
+that directory is now scoped to UID1001 and a service-user write probe passes. Neither CPU sizing
+nor a write probe proves a finalized, playable recording.
 
 ### Camera inertial data and automatic horizon
 
@@ -247,37 +248,25 @@ was confirmed rather than assumed, on 23 minutes of real drive telemetry — 26,
 gravity `[-1.30, -1.84, 9.22]`, |g| = 9.49, drift under 1° between ten-second samples. A clean
 horizon, for the phone's bracket, and irrelevant to the camera.
 
-The camera's own inertial frames arrive in the preview stream and were being discarded. They are now
-decoded live. **Their layout is undocumented**, so rather than trust one guess, seven plausible
-packings are tried — doubles and floats, both byte orders, with and without timestamps — and a
-result is accepted only if it is physically possible: acceleration between 3 and 40 m/s², rotation
-under 35 rad/s, all values finite, every sample in the buffer valid. A layout that cannot produce one
-gravity is not the layout, and nothing is reported rather than feeding a confident wrong horizon into
-the projection. Undecodable payloads fall through to the frame-shape probe, which reports type,
-sizes and a 48-byte prefix through `Collect diagnostics`, so an unrecognised packing still teaches
-us something.
+**Correction after the implementation audit:** the live byte layout has never been verified.
+The speculative decoder and automatic horizon correction are removed. Physical plausibility does
+not establish packing, timestamps, units or axes. Only three guessed packings had successful test
+coverage, not seven; fifty samples did not prove settling, and sustained acceleration caused more
+than 15° of false roll. Gyro data was not used by that estimator.
 
-From camera gravity the console levels **both lenses automatically, with opposite handedness** —
-which is why a single shared operator roll could never level front and rear together. Manual roll
-still adds on top, so a wrong sensor is correctable rather than a trap. The horizon is withheld until
-50 samples have settled, and survives hard braking in test.
+The remaining probe observes only the first eight GYRO payloads per publication attempt, reporting
+sizes and a 48-byte prefix. It cannot influence rendering. Stop retains the last bounded probe for
+Collect diagnostics; a new attempt resets it. Manual per-lens roll and Set forward remain.
 
-**Not derivable from gravity: yaw.** Which way is forward needs either a motion correlation or an
-operator gesture. The correlation was tested against the drive data and is impractical here: of 915
-GPS fixes only 42 had accuracy ≤ 50 m, and only **3** coincided with a real acceleration event. City
-driving under cover does not produce enough evidence. **Set forward** remains, for yaw only.
-
-**Unverified.** The decoder has not yet seen a real camera payload — all seven layouts are covered by
-unit tests, but which one the X5 uses, or whether any does, is unknown until a session runs with the
-new build installed. `Collect diagnostics` will name the layout it identified, or report the shape it
-could not decode.
+Live camera IMU needs real payload/axis/time evidence, sustained-motion replay, stale/reset tests
+and rendered horizon acceptance before it can return. Phone IMU cannot substitute for it.
 
 ### Console fixes found on the road
 
 - **GPS froze by our own filter.** A fixed 50 m spike gate with no recovery: one coarse fix under
   cover, and every true fix 200 m away was "a spike" for the rest of the drive. Plausibility now
   scales with elapsed time and both fixes' reported accuracy, and three rejections that agree are
-  accepted — the world moved, not the fix.
+  accepted. The audit found this was initially only a counter; remediation now checks agreement.
 - **Acceleration was `|a| − g`**, which understates real driving acceleration by `a²/2g` and rings at
   full size for a pothole. A 2 m/s² brake read as 0.2. Gravity is now estimated and subtracted, and
   the horizontal remainder shown.

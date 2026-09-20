@@ -33,7 +33,7 @@ async function client(stream: string, type: 'device' | 'wizard') {
         wait: (match: (v: any) => boolean) => until(() => messages.find(match), v => v !== undefined) };
 }
 const state = (stream: string, time: number | null = null, camera = 'connected') => ({
-    type: 'device_state', camera, stream, streamStartTime: time, timestamp: Date.now(), cameraBattery: 70, phoneBattery: 50,
+    type: 'device_state', camera, stream, session: stream === 'idle' ? 'idle' : 'active', streamStartTime: time, timestamp: Date.now(), cameraBattery: 70, phoneBattery: 50,
 });
 async function session(stream: string): Promise<any> {
     const status: any = await (await fetch(base + '/status', { headers: { authorization:'Bearer s3cret' } })).json();
@@ -75,8 +75,8 @@ test('control disconnect preserves session; replacement sends unknown state unti
     await freshViewer.wait(m => m.type === 'device_state' && m.stream === 'live');
     expect((await session('control-loss')).sessionId).toBe(initial.sessionId);
     replacement.send(state('starting'));
-    const next = await until(() => session('control-loss'), s => s && s.sessionId !== initial.sessionId);
-    expect(next.streamStartTime).toBeNull();
+    await freshViewer.wait(m => m.type === 'device_state' && m.stream === 'starting');
+    expect((await session('control-loss')).sessionId).toBe(initial.sessionId);
 });
 
 test('concurrent WebSocket events survive log initialization and invalid messages do not reach the device', async () => {
@@ -299,16 +299,21 @@ test('unparsed camera payload shapes are relayed as shapes, never as data', asyn
     expect(second.diagnostics.frameShape).toBeUndefined();
 });
 
-test('the camera-reported horizon is validated as angles, not accepted as text', async () => {
-    const { validCameraOrientation, validateDeviceState } = await import('./validation');
-    expect(validCameraOrientation({ rollDegrees: 89.4, pitchDegrees: -3.2, samples: 900, layout: '6d+i64le' })).toBe(true);
-    expect(validCameraOrientation(undefined)).toBe(true);
-    // Nonsense angles, counts and layout names are refused rather than tilting an operator's world.
-    expect(validCameraOrientation({ rollDegrees: 'sideways', pitchDegrees: 0, samples: 60 })).toBe(false);
-    expect(validCameraOrientation({ rollDegrees: 1e9, pitchDegrees: 0, samples: 60 })).toBe(false);
-    expect(validCameraOrientation({ rollDegrees: 0, pitchDegrees: 0, samples: -1 })).toBe(false);
-    expect(validCameraOrientation({ rollDegrees: 0, pitchDegrees: 0, samples: 60, layout: '../../etc' })).toBe(false);
-    const state = { type: 'device_state', camera: 'connected', stream: 'live', timestamp: Date.now() };
-    expect(validateDeviceState({ ...state, cameraOrientation: { rollDegrees: 90, pitchDegrees: 0, samples: 100 } })).toBe(true);
-    expect(validateDeviceState({ ...state, cameraOrientation: { rollDegrees: NaN, pitchDegrees: 0, samples: 100 } })).toBe(false);
+
+test('a new publication timestamp stays inside the same SD session and busy refusals are delivered',async()=>{
+    const device=await client('retry-master','device'), wiz=await client('retry-master','wizard');
+    const master='00000000-0000-4000-8000-000000000001';
+    device.send({...state('error'),session:'active',masterRecordingId:master});
+    const first=await until(()=>session('retry-master'),Boolean);
+    device.send({...state('live',12345),masterRecordingId:master});
+    await wiz.wait(m=>m.type==='device_state'&&m.streamStartTime===12345);
+    device.send({...state('live',67890),masterRecordingId:master});
+    await wiz.wait(m=>m.type==='device_state'&&m.streamStartTime===67890);
+    expect((await session('retry-master')).sessionId).toBe(first.sessionId);
+    device.send({type:'management_result',action:'stop_stream',status:'refused',code:'management_busy'});
+    expect((await wiz.wait(m=>m.type==='management_result')).code).toBe('management_busy');
+    const rows=await logRows('retry-master',first.sessionId);
+    expect(rows.filter(r=>r.type==='stream_lifecycle').length).toBe(3);
+    device.send({...state('live',70000),masterRecordingId:'00000000-0000-4000-8000-000000000002'});
+    expect((await until(()=>session('retry-master'),s=>s&&s.sessionId!==first.sessionId)).sessionId).not.toBe(first.sessionId);
 });

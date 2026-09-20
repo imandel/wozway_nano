@@ -1,7 +1,7 @@
 # `:wozway` — thin app shell
 
-Replacement for the vendor-demo-based `:app`. Same application ID (`com.wozway.app`), so
-`adb install -r` replaces the legacy build and keeps app data and preferences.
+The only app module. Application ID remains `com.wozway.app`; same-signer
+`adb install -r` preserves app data and preferences. The vendor-demo modules are removed.
 
 - `WozwayService`: the one process-wide camera owner (foreground, `connectedDevice|location`, plus
   `microphone` while publishing). Local UI and
@@ -11,7 +11,7 @@ Replacement for the vendor-demo-based `:app`. Same application ID (`com.wozway.a
 - `BootReceiver`: starts the service at boot when enabled; connecting waits for an allowed USB
   attach or explicit Connect. An explicit Disconnect/Stop service suppresses later USB auto-attach
   until the next accepted dashboard/local/debug Connect.
-- `Prefs`: reads the legacy preference keys.
+- `Prefs`: preserves the installed preference keys.
 
 Implemented: control WebSocket, sensors, TTS and the initial [`:media` publisher](../media/README.md).
 `Streaming` owns credential acquisition, preview and publication as one cancellable attempt;
@@ -21,7 +21,7 @@ status, first delivered camera timestamp and selected mic route.
 
 Guarded phone management and fresh-install setup are implemented below. Management installation/
 reboot, audible audio, sustained operation and preview Egress acceptance remain hardware/operator
-gates; build/JVM tests are not physical acceptance. `:app` remains independently buildable.
+gates; build/JVM tests are not physical acceptance.
 
 Hardware so far (2026-09-15, Pixel 9a / X5): connect and disconnect through the service work;
 first connect needed the USB permission dialog because the package changed. A slow answer to
@@ -39,7 +39,7 @@ that dialog produced a truthful `FAILED: Timed out waiting for 45000 ms`, not a 
 - Disconnect, process death and ambiguous SDK acknowledgements revoke stop authority. External/
   recovered capture is never adopted or stopped. Uncertain capture needs manual camera reconciliation.
 - Select **Next session SD quality** in Android: 8K30, 5.7K30 or 5.7K60, subject to camera support.
-  A change during recording only saves the next-session preference.
+  Changes are refused unless fresh camera and session state are idle.
 - Later, bring phone and camera to **unmetered Wi-Fi**, keep USB connected and tap **Sync recordings**
   in Android. All finalized, not-yet-acknowledged masters for this camera are copied sequentially.
   Pause/network loss retains archive progress; tap Sync again to resume. Receipts are archive-address-
@@ -53,8 +53,7 @@ that dialog produced a truthful `FAILED: Timed out waiting for 45000 ms`, not a 
   camera into its normal phone-pairing flow, which raises Wi-Fi and then reports a failed connection
   on the camera screen; this rig uses USB, so the radio is only heat and battery. Failure to turn it
   off is logged as best effort and never blocks the connection.
-- Dashboard controls are Start/Resume live, End session and **read-only SD health**, not independent
-  SD/quality/ingest controls. The shared dispatcher/API remains available.
+- Dashboard controls include Start/Resume live, End session, idle-only quality, explicit Wi-Fi sync and guarded card maintenance. There are no independent SD Start/Stop controls.
 
 The atomic private journal is metadata, not stop authority. Native camera-clock samples retain their
 unknown SDK units and phone-query bracket. The first publication timestamp links into the master

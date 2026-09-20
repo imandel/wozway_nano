@@ -31,7 +31,7 @@ if (signedReleaseRequested) {
 }
 
 // Thin app shell: one foreground service owns the camera; UI and remote commands call it.
-// Same application ID as the legacy :app so `adb install -r` replaces it and keeps app data.
+// Stable application ID and debug signer: `adb install -r` preserves installed app data.
 android {
     namespace = "com.wozway.app"
     compileSdk = 35
@@ -40,7 +40,7 @@ android {
         applicationId = "com.wozway.app"
         minSdk = 29
         targetSdk = 35
-        versionCode = providers.environmentVariable("WOZWAY_VERSION_CODE").orNull?.toInt()?.also { require(it >= 60) } ?: 61
+        versionCode = providers.environmentVariable("WOZWAY_VERSION_CODE").orNull?.toInt()?.also { require(it >= 60) } ?: 62
         versionName = libs.versions.wozway.get()
         ndk { abiFilters += listOf("arm64-v8a") }
     }

@@ -2,9 +2,7 @@ package com.wozway.app
 
 import com.wozway.camera.CameraSession
 import com.wozway.camera.PreviewFrame
-import android.util.Log
-import com.wozway.camera.CameraImu
-import com.wozway.camera.CameraOrientation
+import com.wozway.camera.GyroShapeProbe
 import com.wozway.camera.FrameShape
 import com.wozway.camera.PreviewCalibration
 import com.wozway.camera.PreviewFrameType
@@ -46,13 +44,9 @@ class Streaming(
         /** The camera's own lens calibration and sensor-to-preview crop, as reported for this stream. */
         val calibration: PreviewCalibration? = null,
         /** First-look shape of a payload we do not parse yet, such as the camera's IMU frames. */
-        val frameShape: FrameShape? = null,
-        /** The camera's own horizon, derived from its inertial frames. Null until it settles. */
-        val cameraOrientation: CameraLevel? = null)
-
-    /** Roll and pitch of the camera itself, in degrees, with the evidence behind them. */
-    data class CameraLevel(val rollDegrees: Double, val pitchDegrees: Double, val samples: Long, val layout: String?)
+        val frameShape: FrameShape? = null)
     private class Attempt {
+        val gyroProbe = GyroShapeProbe()
         lateinit var job: Job
         var publisher: Publisher? = null
         var preview: PreviewStream? = null
@@ -64,45 +58,6 @@ class Streaming(
     private var active: Attempt? = null
     private val mutableState = MutableStateFlow(State("idle"))
     val state = mutableState.asStateFlow()
-
-    private val orientation = CameraOrientation()
-    @Volatile private var lastOrientationPublish = 0L
-
-    /**
-     * Camera inertial frames. Undecodable payloads fall through to the shape probe rather than
-     * being discarded, so an unrecognised packing still reports what it looks like.
-     */
-    private fun inertial(frame: PreviewFrame) {
-        val samples = CameraImu.decode(frame.data, frame.cameraTimestampMs)
-        if (samples.isEmpty()) { shapeProbe(frame); return }
-        for (sample in samples) orientation.accept(sample)
-        val now = System.currentTimeMillis()
-        if (now - lastOrientationPublish < ORIENTATION_PUBLISH_MS) return
-        lastOrientationPublish = now
-        val rollPitch = orientation.rollPitchDegrees() ?: return
-        mutableState.value = mutableState.value.copy(
-            cameraOrientation = CameraLevel(rollPitch.first, rollPitch.second, orientation.samples, CameraImu.identifiedLayout))
-    }
-
-    private val shapeCounts = java.util.concurrent.ConcurrentHashMap<PreviewFrameType, java.util.concurrent.atomic.AtomicInteger>()
-    private val shapeSizes = java.util.concurrent.ConcurrentHashMap<PreviewFrameType, MutableList<Int>>()
-
-    /**
-     * Identify a payload we do not parse yet, from the first few frames of a stream. Bounded to
-     * [SHAPE_SAMPLES] frames and [SHAPE_BYTES] bytes so an unknown format costs nothing to observe.
-     */
-    private fun shapeProbe(frame: PreviewFrame) {
-        val seen = shapeCounts.computeIfAbsent(frame.type) { java.util.concurrent.atomic.AtomicInteger() }.incrementAndGet()
-        if (seen > SHAPE_SAMPLES) return
-        val sizes = shapeSizes.computeIfAbsent(frame.type) { java.util.Collections.synchronizedList(mutableListOf()) }
-        sizes.add(frame.data.size)
-        if (seen == SHAPE_SAMPLES) {
-            val hex = frame.data.take(SHAPE_BYTES).joinToString("") { "%02x".format(it) }
-            mutableState.value = mutableState.value.copy(
-                frameShape = FrameShape(frame.type, seen, sizes.toList(), hex))
-            Log.i(TAG, "Frame shape ${frame.type}: $seen frames, sizes ${sizes.toList()}, first $SHAPE_BYTES bytes $hex")
-        }
-    }
 
     /** The single check: its result is both the decision and the explanation. */
     private fun recordingFailureReason(): String? =
@@ -126,7 +81,8 @@ class Streaming(
                 if (active === attempt) {
                     // Keep failed cleanup owned: another start must not create competing resources.
                     if (!attempt.cleanupFailed) active = null
-                    mutableState.value = attempt.failure?.let { State("error", it.message ?: it.javaClass.simpleName) } ?: State("idle")
+                    val shape = mutableState.value.frameShape
+                    mutableState.value = attempt.failure?.let { State("error", it.message ?: it.javaClass.simpleName, frameShape = shape) } ?: State("idle", frameShape = shape)
                 }
             }
         }
@@ -188,7 +144,7 @@ class Streaming(
                             if (active === attempt && !attempt.stopping) {
                                 when (p.phase) {
                                     PublishPhase.PUBLISHING -> if (p.firstFrameCameraMs != null) {
-                                        mutableState.value = State("live", startedAt = p.firstFrameWallMs, firstFrameCameraMs = p.firstFrameCameraMs, micRoute = p.micRoute)
+                                        mutableState.value = mutableState.value.copy(stream = "live", error = null, startedAt = p.firstFrameWallMs, firstFrameCameraMs = p.firstFrameCameraMs, micRoute = p.micRoute)
                                     }
                                     // Retain the session's live anchor through SDK reconnection.
                                     PublishPhase.RECONNECTING -> mutableState.value = mutableState.value.copy(stream = "starting")
@@ -199,15 +155,22 @@ class Streaming(
                     }
                 }
                 val preview = session.openPreview(object : PreviewSink {
-                    override fun onFrame(frame: PreviewFrame) {
-                        if (frame.type == PreviewFrameType.GYRO) { inertial(frame); return }
-                        if (frame.type != PreviewFrameType.VIDEO) { shapeProbe(frame); return }
+                    override fun onFrame(frame: PreviewFrame): Unit = synchronized(lock) {
+                        if (active !== attempt || attempt.stopping) return
+                        if (frame.type == PreviewFrameType.GYRO) {
+                            attempt.gyroProbe.accept(frame.data)?.let { shape ->
+                                mutableState.value = mutableState.value.copy(frameShape = shape)
+                            }
+                            return
+                        }
+                        if (frame.type != PreviewFrameType.VIDEO) return
                         val refusal = recordingFailureReason()
                         if (refusal == null) pub.onVideoFrame(frame)
                         else fail(attempt, IllegalStateException("$refusal; publication stopped"))
                     }
-                    override fun onCalibration(calibration: PreviewCalibration) {
-                        mutableState.value = mutableState.value.copy(calibration = calibration)
+                    override fun onCalibration(calibration: PreviewCalibration) = synchronized(lock) {
+                        if (active === attempt && !attempt.stopping)
+                            mutableState.value = mutableState.value.copy(calibration = calibration)
                     }
                     override fun onEnded(error: Throwable?) { fail(attempt, error ?: IllegalStateException("camera preview ended")) }
                 }).also { attempt.preview = it }
@@ -237,13 +200,5 @@ class Streaming(
                 release { attempt.preview?.close(); attempt.preview = null }
             }
         }
-    }
-    private companion object {
-        const val TAG = "Streaming"
-        /** Frames observed before reporting a shape, and bytes recorded from the last of them. */
-        const val SHAPE_SAMPLES = 8
-        const val SHAPE_BYTES = 48
-        /** The horizon moves slowly; publishing it faster would only add traffic. */
-        const val ORIENTATION_PUBLISH_MS = 1000L
     }
 }

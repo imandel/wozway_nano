@@ -53,7 +53,7 @@ describe("packed equidistant projection geometry", () => {
       }
   });
   test("shader is a direct texture projection, not CPU canvas rendering", () => {
-    expect(FRAGMENT_SHADER).toContain("texture2D(source,sampleUV+texel");
+    expect(FRAGMENT_SHADER).toContain("texture2D(source,sampleUV)");
     expect(FRAGMENT_SHADER).toContain("theta/(lensFov*.5)");
   });
 });

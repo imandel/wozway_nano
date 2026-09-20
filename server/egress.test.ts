@@ -98,3 +98,11 @@ test('official SDK request uses track-composite with explicit packed geometry H2
         expect(payload.layout).toBeUndefined();expect(payload.customBaseUrl).toBeUndefined();
     } finally {await server.stop(true);}
 });
+
+test('a failed journal write cannot prevent stopping an identified optional recorder',async()=>{
+    const f=await fixture();await f.capture.reconcile();
+    // Inject the same persistence failure ENOSPC produces, without filling the test machine's disk.
+    (f.capture as any).save=async()=>{throw Error('ENOSPC');};
+    await expect(f.capture.stop('live/stream')).rejects.toThrow('ENOSPC');
+    expect(f.stops()).toBe(1);
+});

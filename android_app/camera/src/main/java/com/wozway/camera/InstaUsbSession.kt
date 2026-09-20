@@ -114,6 +114,7 @@ class InstaUsbSession internal constructor(
         @Volatile var registered = false
         @Volatile var open = false
         private val closing = AtomicBoolean(false)
+        private val closed = CompletableDeferred<Unit>()
 
         val listener = object : CameraStreamListener {
             override fun onOpening() {}
@@ -154,16 +155,25 @@ class InstaUsbSession internal constructor(
         override suspend fun close() = shutdown(notify = false)
 
         suspend fun shutdown(notify: Boolean) {
-            if (!closing.compareAndSet(false, true)) return
+            if (!closing.compareAndSet(false, true)) { closed.await(); return }
             open = false
-            if (registered) {
-                runCatching { device.preview.stopStream() }
-                withTimeoutOrNull(10_000) { idle.await() }
-                runCatching { device.preview.unregisterCameraStreamListener(listener) }
-                registered = false
+            try {
+                withContext(NonCancellable) {
+                    if (registered) {
+                        verifyPreviewCleanup(
+                            stop = { device.preview.stopStream() },
+                            awaitIdle = { withTimeout(10_000) { idle.await() } },
+                            unregister = { device.preview.unregisterCameraStreamListener(listener) })
+                        registered = false
+                    }
+                    preview.compareAndSet(this@SdkPreviewStream, null)
+                }
+                closed.complete(Unit)
+                if (notify) sink.onEnded(PreviewException("Session released"))
+            } catch (e: Exception) {
+                closed.completeExceptionally(e)
+                throw e // Keep the preview reserved: another start must not overlap uncertain cleanup.
             }
-            preview.compareAndSet(this, null)
-            if (notify) sink.onEnded(PreviewException("Session released"))
         }
     }
 

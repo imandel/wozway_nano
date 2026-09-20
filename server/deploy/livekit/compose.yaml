@@ -1,4 +1,5 @@
-# OPT-IN, isolated project only. Copy templates to a PRIVATE directory and review first.
+# Alternative Compose template; the deployed droplet uses Podman (docs/deploy/droplet.md).
+# Copy to a private directory and review first; never apply over a running deployment.
 # Linux host networking is required; these are not drop-in Docker Desktop/macOS settings.
 name: wozway-preview
 services:
@@ -41,9 +42,9 @@ services:
       - ${WOZ_PREVIEW_DATA:?Set dedicated preview data directory}:/out
     depends_on: [redis, livekit]
     restart: unless-stopped
-    cpus: 2
-    mem_limit: 3g
+    cpus: 4
+    mem_limit: 4g
     pids_limit: 512
-    shm_size: 256m
+    shm_size: 512m
     stop_grace_period: 2m
     logging: { driver: json-file, options: { max-size: 10m, max-file: '3' } }

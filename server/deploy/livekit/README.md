@@ -1,4 +1,4 @@
-# Opt-in LiveKit preview deployment — NOT applied
+# LiveKit deployment templates
 
 Step-by-step droplet instructions live in [docs/deploy/droplet.md](../../../docs/deploy/droplet.md).
 This file holds the pins, limits, acceptance gates and rollback policy behind those steps.
@@ -13,18 +13,9 @@ provisions a host, changes DNS/firewalls, erases recordings, or updates the phon
 - Egress ARM64 image digest observed by parent: `sha256:3e8eb5b393249840b7e5a2d40d3874948759b25f0558aa4b99a04aba2ccc891d`.
   Do not use that architecture-specific digest for an AMD64 droplet. Resolve and record the matching
   platform digest before deployment; tags in the template are version-pinned, not digest-locked.
-- Normal case: one rig, one track-composite preview job, one viewer. **No host upgrade is required
-  by these templates.** Test the existing 2 CPU / 2 GiB host with explicit approval before deciding
-  whether more resources are needed. The short isolated MP4 gate measured ~0.235 CPU average /
-  0.35 peak and ~315 MB for Egress alone; this excludes Bun/SFU/Redis/OS and is not an endurance bound.
-  Compose sample ceilings are SFU 2 CPU/1 GiB, Egress 2 CPU/3 GiB, Redis 0.5 CPU/384 MiB; Bun unit
-  1 CPU/1 GiB. They are neither reservations nor minimum host sizing. Review/reduce memory ceilings
-  and Egress `cpu_cost` admission against the actual host/cgroup, leave OS headroom, and measure
-  competing workload/quality under load. Keep dedicated preview and separate master storage.
-  Do not purchase/resize a host or change its limits without user approval.
+- One rig, normally one viewer. The deployed host is 4 vCPU / 8 GiB; Egress has 4 CPUs / 4 GiB and 512 MiB shared memory. Its image admission requires at least four CPUs for the configured job types. Measured average load is not a substitute for this admission limit.
 - Egress file limits: 6 hours / 12 GB. Reaching a limit is surfaced as failure, **never SD stop**.
-  Backend admission refuses below 1 GiB free, but this does not reserve disk against concurrent
-  writers. Use a filesystem quota/dedicated volume and monitoring. No automatic media deletion.
+  Backend admission and running-preview reconciliation enforce a 1 GiB low-space threshold; master chunk writes leave 2 GiB. These checks are not a filesystem quota and cannot reserve disk against other writers. Use a filesystem quota/dedicated volume and monitoring. No automatic media deletion.
 - Bounded backend journal: 512 publication attempts, 64 room bindings, 1024 webhook IDs, 32 queued
   operations. Capacity exhaustion refuses new previews visibly. See archive/retention below.
 

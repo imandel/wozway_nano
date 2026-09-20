@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
     <application android:usesCleartextTraffic="true">
-        <receiver android:name=".DebugCommandReceiver" android:exported="true">
+        <receiver android:name=".DebugCommandReceiver" android:exported="true" android:permission="android.permission.DUMP">
             <intent-filter>
                 <action android:name="com.wozway.app.DEBUG_COMMAND" />
             </intent-filter>

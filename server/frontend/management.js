@@ -7,7 +7,8 @@ export function rigPhases(d) {
     const parts = [`camera ${d.cameraPhase ?? '?'}`, `media ${d.mediaPhase ?? '?'}`, `session ${d.sessionPhase ?? '?'}`];
     if (j.available) parts.push(`capture ${j.captureState ?? '?'}`, `${j.records ?? 0} records`,
         j.owned ? 'owned' : 'unowned', `${j.uncertain ?? 0} uncertain`, `${j.pendingSync ?? 0} unarchived`);
-    if (d.configurationBoundaryHeld) parts.push('SETUP BOUNDARY HELD — restart the app to start the service');
+    if (d.configurationBoundaryHeld) parts.push('setup reserved by service');
+    if (d.diagnosticStorageError) parts.push(`diagnostic persistence failed: ${d.diagnosticStorageError}`);
     // What the system is doing to the rig, in the operator's words; thermal state alongside.
     for (const w of d.protections?.warnings ?? []) parts.push(`PROTECTION: ${w}`);
     if (d.protections?.thermal && d.protections.thermal !== 'NONE') parts.push(`phone thermal ${d.protections.thermal}`);

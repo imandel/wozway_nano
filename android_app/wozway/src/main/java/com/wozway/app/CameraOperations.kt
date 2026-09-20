@@ -35,7 +35,7 @@ class CameraOperations(private val context: Context, private val scope: Coroutin
         scope.launch {
             owner.state.collect {
                 if (it.phase !in listOf(CameraConnectionOwner.Phase.CONNECTED, CameraConnectionOwner.Phase.SHUTTING_DOWN)) {
-                    book?.disconnected(); inventory = null; clock = null
+                    book?.disconnected(); inventory = null; clock = null; calibration = null
                 }
                 publish()
             }
@@ -113,9 +113,16 @@ class CameraOperations(private val context: Context, private val scope: Coroutin
             return
         }
         if (command is Command.SetRecordingProfile) {
-            try { Prefs.setRecordingProfile(context, command.profile); error = null; publish() }
+            try {
+                idleMedia()
+                val h = checkNotNull(book?.state?.value?.health) { "Fresh camera idle required" }
+                check(owner.state.value.phase == CameraConnectionOwner.Phase.CONNECTED && owner.state.value.operation == null &&
+                    h.capture == CaptureState.IDLE && book?.state?.value?.ownedId == null &&
+                    System.currentTimeMillis() - h.sampledAt in 0..14_999) { "Change quality only while the camera is idle" }
+                Prefs.setRecordingProfile(context, command.profile); error = null; publish()
+            }
             catch (e: Exception) { reject(e.message ?: "Could not save quality") }
-            return // Preference for NEXT session; never mutates capture or requires USB/Wi-Fi.
+            return // Idle-only preference; never mutates the active capture.
         }
         val b = book ?: run { publish(); return }
         if (command is Command.ListRecordings) { recordOffset = command.offset; publish(); return }
@@ -212,7 +219,9 @@ class CameraOperations(private val context: Context, private val scope: Coroutin
             .put("recordOffset", recordOffset).put("recordTotal", b?.recordings?.size ?: 0)
             .put("configuredProfile", Prefs.recordingProfile(context).id)
             .put("calibration", calibration ?: JSONObject.NULL)
-            .put("selectedProfile", Prefs.recordingProfile(context).id).put("pendingSync", pending().size)
+            .put("pendingSync", pending().size)
+            .put("archivedCount", b?.recordings.orEmpty().count { it.phase == "finalized" &&
+                Prefs.httpBase(context)?.let { base -> Prefs.masterSynced(context, base, it.id) } == true })
             .put("inventory", inventory ?: JSONObject.NULL).put("clock", clock ?: JSONObject.NULL)
             .put("error", (owner.state.value.error ?: error ?: b?.error)?.take(1500) ?: JSONObject.NULL)
             .put("ingest", JSONObject().put("phase", i.phase).put("recordingId", i.recordingId ?: JSONObject.NULL)

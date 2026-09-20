@@ -1,5 +1,5 @@
 import { afterEach, expect, test } from 'bun:test';
-import { RoomEvent } from 'livekit-client';
+import { RoomEvent, RemoteTrackPublication } from 'livekit-client';
 import { createLiveViewer } from '../frontend/live-viewer.js';
 const tick=async()=>{for(let i=0;i<20;i++)await Promise.resolve();};
 class Element extends EventTarget {
@@ -7,7 +7,7 @@ class Element extends EventTarget {
     querySelectorAll(){return [];}setAttribute(){}removeAttribute(){}pause(){}load(){}append(){}remove(){}play(){return Promise.resolve();}
 }
 let cleanup=()=>{};afterEach(()=>cleanup());
-async function fixture({phone=true,pendingPermission=false,blocked=false,pendingUnlock=false}={}) {
+async function fixture({phone=true,pendingPermission=false,blocked=false,pendingUnlock=false,monitor=false}={}) {
     const original={window:globalThis.window,document:globalThis.document,fetch:globalThis.fetch};
     Object.assign(globalThis,{window:new EventTarget(),document:Object.assign(new EventTarget(),{hidden:false,createElement:()=>new Element()})});
     const nodes=new Map(),video=new Element(),participant={identity:'phone'};
@@ -20,13 +20,13 @@ async function fixture({phone=true,pendingPermission=false,blocked=false,pending
         state='connecting';name='live/stream';remoteParticipants=new Map(phone?[['phone',participant]]:[]);listeners=new Map();
         localParticipant={identity:'viewer',publishTrack(){publishes++;return Promise.resolve();},unpublishTrack(){return Promise.resolve();}};
         constructor(){room=this;}
-        on(name,fn){this.listeners.set(name,fn);return this;}removeAllListeners(){this.listeners.clear();}
-        connect(){this.state='connected';return Promise.resolve();}disconnect(){this.state='disconnected';return Promise.resolve();}
+        on(name,fn){const previous=this.listeners.get(name);this.listeners.set(name,(...args)=>{previous?.(...args);fn(...args);});return this;}removeAllListeners(){this.listeners.clear();}
+        connect(url,token,options){this.options=options;this.state='connected';return Promise.resolve();}disconnect(){this.state='disconnected';return Promise.resolve();}
         emit(name,...args){this.listeners.get(name)?.(...args);}
     }
     globalThis.fetch=async()=>({ok:true,json:async()=>({url:'wss://media.invalid',token:'ephemeral',room:'live/stream',identity:'viewer'})});
     const acquireMicrophone=()=>{acquires++;return pendingPermission?new Promise(resolve=>{resolvePermission=resolve;}):Promise.resolve(track);};
-    const viewer=createLiveViewer({root,video,RoomClass:FakeRoom,acquireMicrophone,renderer:()=>({setMode(){},calibrate(){},dispose(){}})});
+    const viewer=createLiveViewer({root,video,monitor,RoomClass:FakeRoom,acquireMicrophone,renderer:()=>({setMode(){},calibrate(){},dispose(){}})});
     cleanup=()=>{viewer.dispose();Object.assign(globalThis,original);};
     await viewer.setKey('synthetic-key');
     const button=nodes.get('#talk');
@@ -142,4 +142,16 @@ test('a hidden tab keeps a locked conversation but still blocks new holds',async
     document.hidden=true;document.dispatchEvent(new Event('visibilitychange'));
     expect(f.button.disabled).toBe(true);f.press();await tick();expect(f.acquires).toBe(1);
     document.hidden=false;
+});
+
+test('monitor uses selective subscription and handles the actual SDK void return', async()=>{
+    const f=await fixture({monitor:true});
+    expect(f.room.options.autoSubscribe).toBe(false);
+    const publication=new RemoteTrackPublication('video',{sid:'TR_test',name:'camera',source:1},true);
+    expect(publication.setSubscribed(false)).toBeUndefined();
+    expect(()=>f.room.emit(RoomEvent.TrackSubscribed,{kind:'video'},publication,f.participant)).not.toThrow();
+    expect(f.video.srcObject).toBeNull();
+    let audioSubscriptions=0;
+    f.room.emit(RoomEvent.TrackPublished,{kind:'audio',setSubscribed(value){if(value)audioSubscriptions++;}},f.participant);
+    expect(audioSubscriptions).toBe(1);
 });

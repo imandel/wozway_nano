@@ -4,9 +4,36 @@ Everything — console, control channel and media — on one public Ubuntu host,
 HTTPS/WSS. **The phone needs no VPN, no Tailscale and no software besides the WozWay app.**
 
 This guide was executed end to end on 2026-09-18 against a fresh `s-2vcpu-4gb` DigitalOcean droplet
-in `nyc3`, and every command below is the one that ran. Where the first attempt failed, the failure
+in `nyc3`, with subsequent changes recorded below. Where the first attempt failed, the failure
 and the fix are recorded rather than smoothed over. The result was a browser joining the SFU over
 the public internet with ICE `connected`, 22 ms RTT, on a UDP host candidate.
+
+## Current deployment amendment — 2026-09-19
+
+The host is now **4 vCPU / 8 GiB**. Egress v1.14.1 is enabled with 4 CPUs, 4 GiB memory
+and 512 MiB shared memory. `LIVEKIT_EGRESS_ENABLED=1`; the LiveKit webhook targets
+`http://127.0.0.1:3003/hooks/livekit` with the configured API key. The earlier off-profile
+commands below are historical bootstrap steps, not the current full environment.
+
+Egress runs as **UID1001/GID0**, not root. Its config copy is
+`/var/lib/wozway/egress.yaml` (0644) and previews are mounted at `/out`.
+The parent preview directory is traversable (0755); only `previews/files` is owned by
+1001:0 (2750). Bun currently runs as root and can read these files; a future non-root backend
+must have a deliberately shared read group/ACL. Keep its journal private and backend-owned.
+
+The audited root-owned 0755 output directory was repaired and this non-camera probe passed:
+
+```sh
+# First verify the actual image's identity; never guess/chown all recordings recursively.
+podman exec wozway-egress id
+chown 1001:0 /srv/wozway-preview/previews/files
+chmod 2750 /srv/wozway-preview/previews/files
+podman exec wozway-egress sh -c 'p=$(mktemp /out/files/.write-probe.XXXXXX) && printf ok > "$p" && test -s "$p" && rm "$p"'
+```
+
+**No successful MP4 has been verified.** After installing the capture-safety fix, qualify a
+two-minute session, explicit End, finalized nonempty MP4, ffprobe, audible playback and correct
+SD/session binding. Do not start the older unsafe phone build merely to test Egress.
 
 ## What runs where
 
@@ -16,7 +43,7 @@ the public internet with ICE `connected`, 22 ms RTT, on a UDP host candidate.
 | Bun backend + built console | host, systemd | loopback `127.0.0.1:3003`, proxied |
 | LiveKit SFU | container, host network | signalling via Caddy at `/rtc`; media TCP 7881, UDP 50000–50100 |
 | Redis | container, host network | loopback `127.0.0.1:16379`, password |
-| LiveKit Egress | *not deployed* | preview recording is off in this profile |
+| LiveKit Egress | container, host network | enabled; output `/out/files`, recording acceptance pending |
 | TURN | *not deployed* | direct UDP suffices on cellular; see §Deferred |
 
 **One hostname.** Control (`/`), the console, the API and LiveKit signalling (`/rtc`) all share it.
@@ -333,22 +360,20 @@ arrive, hold **Talk**, send a TTS phrase, **End session**. Repeat on cellular. S
   && bun run build`; `systemctl restart wozway-preview-backend`. Containers are version-pinned and
   restarted separately.
 - **Logs**: `journalctl -u wozway-preview-backend`, `podman logs wozway-livekit`. Console-side faults
-  (reception and script errors) are at `GET /api/viewer-faults` with the rig key; they are memory
-  only and reset with the backend.
+  (reception and script errors) are at `GET /api/viewer-faults` with the rig key. After deploying
+  remediation they persist as a bounded atomic ring; the older deployed backend is memory-only.
 - **Restarts**: all three units are `restart always`/`Restart=always`, so a reboot brings the stack
   back. Caddy renews the certificate itself.
 - **Do not** paste rig keys, Authorization headers or control WebSocket query strings into issues.
 - **Delete**: `doctl compute droplet delete wozway-rig` and `doctl compute firewall delete <id>`.
-  Nothing archival lives on this host in this profile.
+  **Do not delete this host before exporting its private session logs, preview journal and archive metadata.**
 
 ## Deferred — not in this profile
 
-- **Egress preview recording.** Off (`LIVEKIT_EGRESS_ENABLED=0`, no container). Add the container
-  from `server/deploy/livekit/compose.yaml`, set the env to `1`, restore the `webhook:` block, and
-  budget ~1 GB/hour of disk. Needs the 8 GB tier.
+- **Recording acceptance.** Egress is enabled; see the current amendment above. Successful recording/playback remains unverified. At the current live bitrate budget roughly 4 GB/hour, not 1 GB/hour.
 - **TURN.** Needs a certificate for `turn.<domain>` mounted at `/etc/turn-certs`; sslip.io works
   for that too, but it was not needed for cellular and adds a moving part. Add it if a viewer on a
   restrictive network (corporate Wi-Fi, some hotel captive portals) cannot connect.
 - **Master sync to the droplet.** 8K masters are ~56 GB/hour; this disk is 80 GB. Sync to a local
-  machine instead, as the phone's Wi-Fi-only sync rule already intends.
+  archive with adequate capacity. The network rule is unmetered Wi-Fi; it does not require a local destination. Never promise retention without a capacity policy.
 - **A real domain.** Cosmetic. Three edits, listed in §0.

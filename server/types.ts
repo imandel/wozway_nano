@@ -20,7 +20,9 @@ export interface IMUData {
 export type ActivityType = 'IN_VEHICLE' | 'ON_BICYCLE' | 'ON_FOOT' | 'RUNNING' | 'STILL' | 'WALKING' | 'TILTING' | 'UNKNOWN';
 
 export interface SensorData {
-  timestamp: number;           // Client timestamp
+  ageMs?: number;              // Acquisition-to-emission age on the phone
+  elapsedRealtimeMs?: number;  // Acquisition clock (phone boot-relative)
+  timestamp: number;           // Client acquisition timestamp
   location?: LocationData;
   imu?: IMUData;
   activity?: ActivityType;
@@ -78,6 +80,7 @@ export interface StreamLifecycleEntry extends LogEntryBase, Partial<DeviceOrigin
   event: 'starting' | 'live' | 'stopping' | 'idle' | 'error';
   stream_start_time?: number | null;   // Phone's streamStartTime (epoch ms)
   clock_offset?: number | null;        // server_timestamp - stream_start_time
+  session_phase?: string;
   camera_state?: string;
   master_recording_id?: string;
   camera_timestamp_native?: number;
@@ -102,7 +105,7 @@ export interface SessionEndEntry extends LogEntryBase {
 }
 
 export type LogEntry =
-  | { type: 'preview_capture' | 'device_management'; server_timestamp: number; [key: string]: any }
+  | { type: 'preview_capture' | 'device_management' | 'camera_status'; server_timestamp: number; [key: string]: any }
   | SessionEndEntry
   | SessionHeaderEntry
   | SensorLogEntry
@@ -145,7 +148,6 @@ export interface DeviceState {
   cameraTimestampMs?: number;       // Camera clock sync anchor
   micRoute?: 'phone' | 'bluetooth' | 'wired';
   /** Roll and pitch of the camera itself, from its own IMU: the phone's is on a different mount. */
-  cameraOrientation?: { rollDegrees: number; pitchDegrees: number; samples: number; layout?: string | null };
   /** The camera's own per-lens calibration and sensor-to-preview crop, when it reports them. */
   calibration?: {
     offsetV1?: string | null; offsetV2?: string | null; offsetV3?: string | null; offsetV6?: string | null;
@@ -273,7 +275,8 @@ export interface StreamSession {
   sessionId: string;
   startTime: Date;
   startTimestamp: number;           // Server timestamp when session started
-  streamStartTime: number | null;   // Device timestamp when RTMP started (for video_ms)
+  streamStartTime: number | null;   // First publication anchor within the SD session
+  masterRecordingId?: string;
   endedAt: number | null;
   logFilePath: string;
   logQueue: Promise<void>;         // Ordered writes, including header initialization

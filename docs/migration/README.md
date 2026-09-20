@@ -1,5 +1,7 @@
 # Migration and improvements
 
+**Current status:** [audit remediation](audit-remediation-2026-09-19.md). The vendor-demo `:app`/`:lib` and SDK 1.9.11 are now removed. Historical migration plans below are not current build/deploy instructions.
+
 **The phone/camera migration and wizard/media integration are implemented locally; production cutover and full hardware acceptance are not complete.** See the [current acceptance checkpoint](acceptance.md) before interpreting older milestones below. This remains a bounded one-rig implementation, not another experiment platform. [Findings](findings.md) and [Android references](reference/README.md) retain the source/SDK evidence.
 
 ## Current integration status (2026-09-16)

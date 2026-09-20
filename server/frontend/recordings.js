@@ -153,7 +153,7 @@ export function createLibraryPanel(root, getKey) {
         let renderer, unbind = () => {};
         const controller = new AbortController(), on = (target, event, fn) => target.addEventListener(event, fn, { signal: controller.signal });
         try {
-            renderer = createPackedViewer(video, canvas, { onError: text => { error.textContent = text; } });
+            renderer = createPackedViewer(video, canvas, { mountHeading: false, onError: text => { error.textContent = text; } });
             unbind = bindProjectionControls(projectionRoot, renderer);
             if (file.projection !== 'dual-fisheye') { projectionRoot.hidden = true; error.textContent = 'Unknown projection: showing raw video only.'; }
             video.src = libraryAssetURL(file.url);
