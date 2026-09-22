@@ -45,9 +45,10 @@ export function sdkEgress(config: LiveKitConfig, host = config.url.replace(/^ws/
         start: (p, path) => egress.startTrackCompositeEgress(p.streamId,
             new EncodedFileOutput({ fileType: EncodedFileType.MP4, filepath: path, disableManifest: true }),
             { videoTrackId: p.videoTrackId, audioTrackId: p.audioTrackId, encodingOptions: new EncodingOptions({
-                // Transcode at the publish ceiling: a saved preview should not look worse than the
-                // live view it came from. This is still a second encode, not a copy of the original.
-                width:p.width,height:p.height,framerate:30,videoCodec:VideoCodec.H264_BASELINE,videoBitrate:12000,
+                // 4 Mbps is the measured-safe encode: real sessions already peak near 3.6 of 4 cores
+                // at this bitrate, and a frozen pipeline costs the whole preview. Raise only with
+                // evidence from a real session, not a synthetic probe.
+                width:p.width,height:p.height,framerate:30,videoCodec:VideoCodec.H264_BASELINE,videoBitrate:4000,
                 audioCodec:AudioCodec.AAC,audioBitrate:128,audioFrequency:48000 }) }),
     };
 }
