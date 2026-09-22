@@ -1,3 +1,6 @@
 .DS_Store
 recordings/
 __pycache__
+
+# Impeccable ships a large platform binary; never version it.
+.pi/skills/impeccable/scripts/bin/
