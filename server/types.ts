@@ -47,6 +47,8 @@ export type LogEntryType =
   | 'speech_event'
   | 'device_event'
   | 'preview_capture'
+  | 'preview_calibration'
+  | 'camera_up'
   | 'device_management';
 
 /** Base fields present on every log entry */
@@ -105,7 +107,7 @@ export interface SessionEndEntry extends LogEntryBase {
 }
 
 export type LogEntry =
-  | { type: 'preview_capture' | 'device_management' | 'camera_status'; server_timestamp: number; [key: string]: any }
+  | { type: 'preview_capture' | 'device_management' | 'camera_status' | 'preview_calibration' | 'camera_up'; server_timestamp: number; [key: string]: any }
   | SessionEndEntry
   | SessionHeaderEntry
   | SensorLogEntry
@@ -143,17 +145,24 @@ export type StreamState = 'idle' | 'starting' | 'live' | 'stopping' | 'error';
 export interface DeviceState {
   type: 'device_state';
   camera: CameraState;
+  cameraUsb?: 'present' | 'absent' | 'multiple' | 'unknown';
+  cameraPhase?: 'IDLE' | 'WAKING' | 'CONNECTING' | 'CONNECTED' | 'SHUTTING_DOWN' | 'SHUTDOWN' | 'STOPPING' | 'FAILED' | 'RELEASE_FAILED';
+  cameraAutoConnect?: boolean;
   stream: StreamState;
   streamStartTime?: number | null;  // Epoch ms for this publication's first delivered camera frame
   cameraTimestampMs?: number;       // Camera clock sync anchor
   micRoute?: 'phone' | 'bluetooth' | 'wired';
-  /** Roll and pitch of the camera itself, from its own IMU: the phone's is on a different mount. */
+  /** Exact LiveKit video publication; calibration must never migrate to a replacement track. */
+  videoTrackId?: string;
+  /** Camera IMU in the exact packed-preview ray frame; not phone sensors. */
+  cameraUp?: { profile: string; status: string; up: number[] | null; cameraTimeMs: number | null; alignmentTimeMs: number | null } | null;
   /** The camera's own per-lens calibration and sensor-to-preview crop, when it reports them. */
   calibration?: {
     offsetV1?: string | null; offsetV2?: string | null; offsetV3?: string | null; offsetV6?: string | null;
     state?: number; detectedType?: number;
     srcWidth?: number; srcHeight?: number; dstWidth?: number; dstHeight?: number;
     cropOffsetX?: number; cropOffsetY?: number;
+    stabOffset?: string | null; previewWidth?: number; previewHeight?: number; previewFps?: number;
   };
   session?: 'idle' | 'starting' | 'active' | 'ending' | 'error';
   masterRecordingId?: string;
@@ -280,6 +289,9 @@ export interface StreamSession {
   endedAt: number | null;
   logFilePath: string;
   logQueue: Promise<void>;         // Ordered writes, including header initialization
+  previewCalibrationKey?: string;   // dedupe identical SDK reports; absence is a change too
+  cameraUpKey?: string;
+  lifecycleKey?: string;
   headerWritten: boolean;           // Whether session_header has been written
   wizards: Set<any>;                // Set of wizard WebSocket connections
   device: any | null;               // Device WebSocket connection

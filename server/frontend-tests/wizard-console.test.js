@@ -57,12 +57,13 @@ test('session controls and telemetry stay exposed and only secondary work collap
     expect(await Bun.file(new URL('../frontend/playback.html', import.meta.url)).exists()).toBe(false);
     expect(await Bun.file(new URL('../frontend/style.css', import.meta.url)).exists()).toBe(false);
 });
-test('live modes omit zoom and calibration while saved player retains its own controls', async () => {
+test('live and saved projection expose fixed presets, free Sphere and shared mount controls, not guessed optical calibration', async () => {
     const { projectionControls } = await import('../frontend/packed-viewer.js');
-    const live = projectionControls({zoom:false,calibration:false});
-    for (const mode of ['raw','front','rear','sphere']) expect(live).toContain(`data-view="${mode}"`);
-    expect(live).not.toContain('data-zoom'); expect(live).not.toContain('data-calibration');
-    expect(projectionControls()).toContain('data-calibration'); expect(projectionControls()).toContain('data-zoom');
+    const controls=projectionControls();
+    for (const mode of ['raw','front','rear','sphere','both']) expect(controls).toContain(`<option value="${mode}"`);
+    expect(controls).toContain('data-fov');expect(controls).toContain('Sphere horizontal field of view');
+    for(const key of ['yaw','pitch','roll'])expect(controls).toContain(`data-mount="${key}"`);
+    expect(controls).toContain('data-reset-mount');expect(controls).not.toContain('data-calibration');
 });
 test('sensor strips share a time window despite different stream rates or stale GPS', async () => {
     const { sensorWindow } = await import('../frontend/sensors.js');
@@ -162,9 +163,9 @@ test('card headroom reads as recording time and routine polling never claims the
         expect(root.querySelector('#camera-operation').textContent).toBe('format storage…');
     } finally { panel.dispose(); }
 });
-test('the stacked view is offered and drives its own projection mode', async () => {
+test('the two-pane view is offered and drives its own projection mode', async () => {
     const { projectionControls } = await import('../frontend/packed-viewer.js');
-    expect(projectionControls({ zoom: false, calibration: false })).toContain('data-view="both"');
+    expect(projectionControls()).toContain('<option value="both"');
     const css = await Bun.file(new URL('../frontend/wizard.css', import.meta.url)).text();
     // Status lines keep their space so appearing text cannot shove the console down.
     expect(css).toMatch(/#camera-operation, #camera-ops-error \{[^}]*min-height/);
@@ -233,7 +234,7 @@ test('every element the console addresses exists in the page', async () => {
     const present = new Set([...html.matchAll(/id="([^"]+)"/g)].map(m => m[1]));
     const created = new Set();   // ids built at runtime by modules that own their own markup
     const missing = [];
-    for (const file of ['main.js', 'live-viewer.js', 'camera-panel.js', 'management.js', 'speech-panel.js', 'sensors.js', 'recordings.js', 'device-state.js', 'hold-to-talk.js', 'packed-viewer.js']) {
+    for (const file of ['entry.js', 'remote.js', 'main.js', 'live-viewer.js', 'camera-panel.js', 'management.js', 'speech-panel.js', 'sensors.js', 'recordings.js', 'device-state.js', 'hold-to-talk.js', 'packed-viewer.js']) {
         const source = await Bun.file(new URL(file, dir)).text();
         for (const m of source.matchAll(/id="([a-z0-9-]+)"/g)) created.add(m[1]);
         for (const m of source.matchAll(/(?:getElementById|\bel)\(\s*'([a-z0-9-]+)'\s*\)/g))
@@ -292,9 +293,10 @@ test('lens calibration is shown verbatim as evidence, never as a control', async
     // Read-only: the calibration display must not reintroduce the adjustment inputs we removed.
     expect(html).toContain('id="lens-report"');
     expect(html).not.toContain('data-calibration');
-    expect(panel).toContain("status?.calibration ?? device()?.calibration");
+    expect(panel).toContain("Last SDK preview report");
+    expect(panel).toContain("Explicit camera query (diagnostics only)");
     // Values are printed as received, because their format is the camera's, not ours to interpret.
-    expect(panel).toContain("Object.entries(calibration)");
+    expect(panel).toContain("Object.entries(value)");
 });
 test('the operator hears about a filling card while there is still time to act', async () => {
     const { sessionHint, CARD_WARNING_SECONDS } = await import('../frontend/camera-panel.js');
@@ -378,4 +380,44 @@ test('protection warnings reach the operator through the relay', async () => {
     // The relay itself: six discontinuities were recorded today with no way to read their cause.
     const server = await Bun.file(new URL('../index.ts', import.meta.url)).text();
     expect(server).toContain('safeProtections(d.protections)');
+});
+
+test('USB presence is not collapsed into SDK disconnected, and missing telemetry is not readiness', async()=>{
+    const {cameraConnectionLabel}=await import('../frontend/camera-panel.js');
+    const {emptyDeviceState,reduceDeviceState}=await import('../frontend/device-state.js');
+    const {validateDeviceState}=await import('../validation.ts');
+    const wire={type:'device_state',camera:'disconnected',stream:'idle',session:'idle',timestamp:100,
+        cameraUsb:'present',cameraPhase:'IDLE',cameraAutoConnect:false};
+    expect(validateDeviceState(wire)).toBe(true);
+    for(const field of ['cameraUsb','cameraPhase','cameraAutoConnect'])expect(validateDeviceState({...wire,[field]:123})).toBe(false);
+    let d=reduceDeviceState(emptyDeviceState(),wire);
+    expect(cameraConnectionLabel(d)).toBe('Camera detected · connection paused');
+    expect(sessionHint(d,{},null)).toContain('connection paused');
+    expect(cameraConnectionLabel({...d,cameraPhase:'FAILED'})).toContain('connection failed');
+    expect(cameraConnectionLabel({...d,cameraPhase:'RELEASE_FAILED'})).toContain('cleanup unconfirmed');
+    expect(cameraConnectionLabel({...d,cameraUsb:'absent'})).toBe('Camera USB not detected');
+    expect(cameraConnectionLabel({...d,camera:'connecting',cameraPhase:'CONNECTING'})).toBe('Connecting camera');
+    d=reduceDeviceState(d,{type:'control_disconnected'});
+    expect(d.cameraUsb).toBe('unknown');expect(d.cameraAutoConnect).toBeNull();
+    expect(cameraConnectionLabel(d)).toBe('Phone offline');
+    const old=reduceDeviceState(emptyDeviceState(),{type:'device_state',camera:'disconnected',stream:'idle',timestamp:100});
+    expect(cameraConnectionLabel(old)).toBe('Camera connection unavailable');
+});
+
+test('Connect permits error recovery but never failed release, active transitions or absent control',async()=>{
+    const {connectionActions}=await import('../frontend/camera-panel.js');
+    const d={connected:true,stateKnown:true,session:'idle',stream:'idle',camera:'disconnected',cameraPhase:'IDLE',cameraUsb:'present'};
+    expect(connectionActions(d)).toEqual({connect:true,disconnect:false});
+    expect(connectionActions({...d,cameraPhase:'FAILED'}).connect).toBe(true);
+    expect(connectionActions({...d,session:'error',stream:'error',cameraPhase:'FAILED'})).toEqual({connect:true,disconnect:false});
+    expect(connectionActions({...d,session:'error',stream:'error',cameraPhase:'RELEASE_FAILED'}).connect).toBe(false);
+    expect(connectionActions({...d,session:'error',stream:'stopping',cameraPhase:'FAILED'}).connect).toBe(false);
+    expect(connectionActions({...d,session:'ending',stream:'error',cameraPhase:'FAILED'}).connect).toBe(false);
+    expect(connectionActions({...d,cameraUsb:'absent'}).connect).toBe(true); // Explicit wake remains available.
+    expect(connectionActions({...d,camera:'connected',cameraPhase:'CONNECTED'})).toEqual({connect:false,disconnect:true});
+    for(const patch of [{connected:false},{stateKnown:false},{session:'active'},{session:'starting'},{stream:'live'},{cameraPhase:'RELEASE_FAILED'},{cameraPhase:'STOPPING'},{cameraUsb:'multiple'}])
+        expect(connectionActions({...d,...patch}).connect).toBe(false);
+    const source=await Bun.file(new URL('../frontend/camera-panel.js',import.meta.url)).text();
+    expect(source).toContain("el('btn-connect-camera').disabled = !connection.connect");
+    expect(source).toContain("el('btn-disconnect-camera').disabled = !connection.disconnect");
 });

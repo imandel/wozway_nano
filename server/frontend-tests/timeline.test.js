@@ -102,3 +102,17 @@ test('timeline integration preserves the same packed renderer and uses safe log 
     expect(libraryAssetURL('/api/library/record/files/log','https://rig.invalid')).toBe('/api/library/record/files/log');
     expect(()=>libraryAssetURL('/api/library/record/files/log?key=secret','https://rig.invalid')).toThrow();
 });
+
+test('saved camera up is exact-session/track/anchor, time-varying and cannot borrow a future or stale pose',async()=>{
+    const up={profile:'x5-fisheye-56-v1',status:'ready',up:[1,0,0],cameraTimeMs:1000,alignmentTimeMs:900};
+    const row=(at,value=up,track='TR_one',anchor=1234)=>({type:'camera_up',server_timestamp:at,video_track_id:track,stream_start_time:anchor,camera_up:value});
+    const result=await parse([header,row(start),row(start+2000,up,'TR_other'),row(start+3000,up,'TR_one',5678),row(start+4000,{...up,up:[0,1,0],cameraTimeMs:5000,alignmentTimeMs:4900}),row(start+5000,null)],
+        {expectedSessionId:'test-session',expectedVideoTrackId:'TR_one',expectedStreamStartTime:1234});
+    expect(result.cameraUp).toHaveLength(3);expect(result.events).toHaveLength(0);
+    expect(sampleAt(result.cameraUp,start-1,2500).value).toBeNull();
+    expect(sampleAt(result.cameraUp,start+1000,2500).value.up).toEqual([1,0,0]);
+    expect(sampleAt(result.cameraUp,start+3000,2500).value).toBeNull();
+    expect(sampleAt(result.cameraUp,start+4000,2500).value.up).toEqual([0,1,0]);
+    expect(sampleAt(result.cameraUp,start+5000,2500).value).toBeNull();
+    expect((await parse([header,row(start)])).cameraUp).toHaveLength(0);
+});

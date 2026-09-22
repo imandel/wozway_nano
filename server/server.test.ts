@@ -317,3 +317,57 @@ test('a new publication timestamp stays inside the same SD session and busy refu
     device.send({...state('live',70000),masterRecordingId:'00000000-0000-4000-8000-000000000002'});
     expect((await until(()=>session('retry-master'),s=>s&&s.sessionId!==first.sessionId)).sessionId).not.toBe(first.sessionId);
 });
+
+test('preview calibration is relayed, restored on reconnect and logged on changes including absence',async()=>{
+    const stream='preview-calibration-path',device=await client(stream,'device'),viewer=await client(stream,'wizard');
+    const calibration={offsetV1:'2_500_500_500_0_0_90_500_1500_500_0_0_90_2000_1000_1',offsetV3:'opaque_3',srcWidth:1000,srcHeight:1000,dstWidth:990,dstHeight:990,cropOffsetX:0,cropOffsetY:0,previewWidth:1920,previewHeight:960,previewFps:30,stabOffset:'opaque_3'};
+    const message={...state('live',1234),videoTrackId:'TR_calibration',calibration};device.send(message);
+    const relayed=await viewer.wait(m=>m.type==='device_state');expect(relayed.calibration).toEqual(calibration);
+    const query={type:'camera_status',timestamp:Date.now(),health:null,recordings:[],calibration:{mediaOffset:'separate_query',rollingShutterMs:5.5}};
+    device.send(query);expect((await viewer.wait(m=>m.type==='camera_status')).calibration).toEqual(query.calibration);
+    const current=await until(()=>session(stream),Boolean);
+    const first=await until(()=>logRows(stream,current.sessionId),rows=>rows.some(r=>r.type==='stream_lifecycle'));
+    expect(first.filter(r=>r.type==='preview_calibration')).toHaveLength(1);
+    expect(first.find(r=>r.type==='preview_calibration')).toMatchObject({video_track_id:'TR_calibration',stream_start_time:1234,calibration});
+    const reconnect=await client(stream,'wizard'),snapshot=await reconnect.wait(m=>m.type==='state_snapshot');
+    expect(snapshot.deviceState.calibration).toEqual(calibration);expect(snapshot.deviceState.videoTrackId).toBe('TR_calibration');expect(snapshot.cameraStatus.calibration).toEqual(query.calibration);
+    device.send(message);device.send(message);device.send({...message,phoneBattery:72});
+    await viewer.wait(m=>m.type==='device_state' && m.phoneBattery===72);
+    expect((await logRows(stream,current.sessionId)).filter(r=>r.type==='stream_lifecycle')).toHaveLength(1);
+    expect((await logRows(stream,current.sessionId)).filter(r=>r.type==='preview_calibration')).toHaveLength(1);
+    device.send({...message,calibration:undefined});
+    const absent=await until(()=>logRows(stream,current.sessionId),rows=>rows.filter(r=>r.type==='preview_calibration').length===2);
+    expect(absent.filter(r=>r.type==='preview_calibration').at(-1).calibration).toBeNull();
+});
+
+test('camera up is validated, relayed and restored, with source-bound log rows and no heartbeat lifecycle spam',async()=>{
+    const stream='camera-up-path',device=await client(stream,'device'),viewer=await client(stream,'wizard');
+    const up={profile:'x5-fisheye-56-v1',status:'ready',up:[1,0,0],cameraTimeMs:2000,alignmentTimeMs:1900};
+    const message={...state('live',1234),videoTrackId:'TR_up',cameraUp:up};device.send(message);
+    expect((await viewer.wait(m=>m.type==='device_state')).cameraUp).toEqual(up);
+    const current=await until(()=>session(stream),Boolean);
+    const first=await until(()=>logRows(stream,current.sessionId),rows=>rows.some(r=>r.type==='camera_up'));
+    expect(first.find(r=>r.type==='camera_up')).toMatchObject({video_track_id:'TR_up',stream_start_time:1234,camera_up:up});
+    const reconnect=await client(stream,'wizard');expect((await reconnect.wait(m=>m.type==='state_snapshot')).deviceState.cameraUp).toEqual(up);
+    device.send({...message,cameraUp:{...up,cameraTimeMs:3000}});
+    await viewer.wait(m=>m.cameraUp?.cameraTimeMs===3000);
+    const second=await until(()=>logRows(stream,current.sessionId),rows=>rows.filter(r=>r.type==='camera_up').length===2);
+    expect(second.filter(r=>r.type==='stream_lifecycle')).toHaveLength(1);
+    device.send({...message,cameraUp:{...up,up:[0,0,0]},phoneBattery:1});
+    device.send({...message,cameraUp:null,phoneBattery:2});
+    await viewer.wait(m=>m.phoneBattery===2);expect(viewer.messages.some(m=>m.phoneBattery===1)).toBe(false);
+    const absent=await until(()=>logRows(stream,current.sessionId),rows=>rows.filter(r=>r.type==='camera_up').length===3);
+    expect(absent.filter(r=>r.type==='camera_up').at(-1).camera_up).toBeNull();
+});
+
+test('physical USB and SDK states survive relay and reconnect without implying capture readiness',async()=>{
+    const stream='connection-presence',device=await client(stream,'device'),viewer=await client(stream,'wizard');
+    const message={...state('idle'),session:'idle',camera:'disconnected',cameraPhase:'FAILED',cameraUsb:'present',cameraAutoConnect:true};
+    device.send(message);
+    expect(await viewer.wait(m=>m.type==='device_state')).toMatchObject(message);
+    const joined=await client(stream,'wizard');
+    expect((await joined.wait(m=>m.type==='state_snapshot')).deviceState).toMatchObject(message);
+    device.send({...message,cameraUsb:'bad',phoneBattery:1});
+    device.send({...message,cameraUsb:'absent',phoneBattery:2});
+    await viewer.wait(m=>m.phoneBattery===2);expect(viewer.messages.some(m=>m.phoneBattery===1)).toBe(false);
+});

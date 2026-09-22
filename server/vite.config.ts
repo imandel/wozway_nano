@@ -14,7 +14,7 @@ export default defineConfig({
     outDir: resolve(__dirname, 'dist'),
     emptyOutDir: true,
     rollupOptions: {
-      input: { main: resolve(__dirname, 'frontend/index.html') }
+      input: { main: resolve(__dirname, 'frontend/index.html'), upload: resolve(__dirname, 'frontend/upload.html') }
     }
   },
   

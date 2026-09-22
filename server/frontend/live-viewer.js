@@ -1,6 +1,6 @@
 import { Room, RoomEvent, Track, ConnectionState, createLocalAudioTrack, setLogLevel } from 'livekit-client';
 import { createPackedViewer, bindProjectionControls, projectionControls } from './packed-viewer.js';
-import { lensGeometryForPreview } from './projection-math.js';
+import { previewDeviceState } from './preview-calibration.js';
 import { createHoldToTalk, bindHoldToTalk } from './hold-to-talk.js';
 
 // Do not let SDK transport diagnostics write credential-bearing URLs to the console.
@@ -47,21 +47,38 @@ export function createLiveViewer({ root, auxiliaryRoot = root, video, stream = '
     // Disposal can run after the page is gone; never throw while tearing down.
     const tabHidden = () => typeof document !== 'undefined' && document.hidden === true;
     const el = id => root.querySelector(`#${id}`) || auxiliaryRoot.querySelector(`#${id}`);
-    el('projection-controls').innerHTML = projectionControls({ zoom: false, calibration: false });
+    el('projection-controls').innerHTML = projectionControls();
     let room = null, generation = 0, abort = null, key = '', disposed = false, selectedVideo = null;
     let lastFrame = null, frameCount = 0, audioBytes = 0, audioRoute = 'not reported';
     let health = null, lastStat = null; const receiveFaults = [];
     let videoWatch = null, videoMissingSince = null, lastRejoinAt = 0, retryTimer = null, wantView = false;
     let mediaReady = false, phonePresent = false, viewPhase = 'idle';
-    // User mute is independent from temporary PTT ducking and browser autoplay permission.
-    let userMuted = false, talking = false, playbackBlocked = false, videoBlocked = false, unlockPending = false, playbackError = '';
+    // Full duplex: the browser cancels echo on capture, so talking never silences the car.
+    let userMuted = false, playbackBlocked = false, videoBlocked = false, unlockPending = false, playbackError = '';
     // A locked microphone survives a hidden tab; a momentary hold does not.
     const canTalk = (ignoreHidden = false) => !!room && room.state === ConnectionState.Connected && mediaReady && phonePresent &&
         room.remoteParticipants?.has('phone') === true && (ignoreHidden || !tabHidden()) && !disposed;
     let projection = null, unbindProjection = () => {}, retirement = Promise.resolve(), connectionPending = null;
     const audios = new Map(), events = new AbortController();
+    let previewState = null, previewReceivedAt = -Infinity, selectedVideoId = null, appliedOptics = '', appliedUp = '';
+    function syncPreviewCalibration() {
+        const fresh = performance.now() - previewReceivedAt <= 15000;
+        const calibration = fresh && selectedVideoId && previewState?.videoTrackId === selectedVideoId ? previewState.calibration : null;
+        const signature = JSON.stringify([selectedVideoId, calibration]);
+        if (signature !== appliedOptics) {
+            appliedOptics = signature;
+            projection?.applyPreviewCalibration?.(calibration);
+        }
+        const up = performance.now()-previewReceivedAt <= 2500 && selectedVideoId && previewState?.videoTrackId === selectedVideoId ? previewState.cameraUp : null;
+        const upSignature = JSON.stringify([selectedVideoId,previewState?.streamStartTime,up]);
+        if (upSignature !== appliedUp) { appliedUp = upSignature; projection?.applyCameraUp?.(up); }
+    }
+    function selectVideoIdentity(id) {
+        if (id !== selectedVideoId) projection?.invalidateOrientation?.();
+        selectedVideoId = id; syncPreviewCalibration();
+    }
     let releaseTalk = () => {};
-    function applyAudioMute() { audios.forEach(audio => { audio.muted = userMuted || talking; }); }
+    function applyAudioMute() { audios.forEach(audio => { audio.muted = userMuted; }); }
     function paintTalk(state, locked) {
         el('talk').dataset.state = state;
         el('talk').dataset.locked = String(locked);
@@ -81,7 +98,7 @@ export function createLiveViewer({ root, auxiliaryRoot = root, video, stream = '
         button.setAttribute('aria-label', blocked ? 'Enable incoming audio' : 'Mute incoming audio');
         if (blocked) button.removeAttribute('aria-pressed');
         else button.setAttribute('aria-pressed', String(userMuted));
-        button.title = talking ? 'Incoming audio temporarily muted while talking' : 'Incoming phone audio only';
+        button.title = 'Incoming phone audio only';
     }
     function paintPresence() {
         const age = lastFrame === null ? null : (performance.now() - lastFrame) / 1000;
@@ -195,6 +212,7 @@ export function createLiveViewer({ root, auxiliaryRoot = root, video, stream = '
     }
     setupProjection();
     const talk = createHoldToTalk({
+        // Echo cancellation runs on capture against what this page renders, as in any conferencing app.
         acquire: () => acquireMicrophone({ echoCancellation: true, noiseSuppression: true, autoGainControl: true }),
         allowed: () => canTalk(talk?.locked === true),
         publish: track => { const owner = room; owners.set(track, owner); return owner.localParticipant.publishTrack(track, { source: Track.Source.Microphone, name: 'wizard-voice' }); },
@@ -204,7 +222,7 @@ export function createLiveViewer({ root, auxiliaryRoot = root, video, stream = '
             if (state === 'error') error('Microphone permission or publication failed. Nothing is being transmitted; retry while held.');
             // Ducking incoming audio protects a momentary hold from feedback; an open microphone
             // is for conversation, so the phone stays audible and echo cancellation does the work.
-            talking = state === 'talking' && !locked; applyAudioMute(); paintAudio();
+            paintAudio();
         },
     });
     const owners = new WeakMap();
@@ -229,6 +247,7 @@ export function createLiveViewer({ root, auxiliaryRoot = root, video, stream = '
         const receiveNode = el('viewer-receive');
         if (receiveNode) { receiveNode.textContent = ''; receiveNode.dataset.fault = ''; }
         if (selectedVideo) { selectedVideo.detach(video); selectedVideo = null; }
+        selectVideoIdentity(null);
         video.pause(); video.srcObject = null; video.removeAttribute('src'); video.load();
         audios.forEach((audio, track) => { track.detach(audio); audio.pause(); audio.srcObject = null; audio.remove(); }); audios.clear();
         lastFrame = null; frameCount = 0; audioBytes = 0;
@@ -279,11 +298,12 @@ export function createLiveViewer({ root, auxiliaryRoot = root, video, stream = '
                 if (track.kind === Track.Kind.Video) {
                     if (selectedVideo) selectedVideo.detach(video);
                     selectedVideo = track; track.attach(video); video.muted = true;
+                    selectVideoIdentity(publication?.trackSid ?? track.sid ?? null);
                     watchReceive(track);
                     video.play().catch(() => { if (active() && selectedVideo === track) blockedPlayback(true); });
                 } else if (track.kind === Track.Kind.Audio && !audios.has(track)) {
                     const audio = document.createElement('audio'); audio.autoplay = true; audio.controls = false;
-                    audio.muted = userMuted || talking;
+                    audio.muted = userMuted;
                     track.attach(audio); audios.set(track, audio); applyAudioMute(); el('audio-sinks').append(audio);
                     audio.play().catch(() => { if (active() && audios.get(track) === audio) blockedPlayback(); });
                 }
@@ -291,7 +311,7 @@ export function createLiveViewer({ root, auxiliaryRoot = root, video, stream = '
             joining.on(RoomEvent.TrackUnsubscribed, track => {
                 if (!active()) return;
                 if (track === selectedVideo) {
-                    track.detach(video); selectedVideo = null; video.srcObject = null; video.load(); lastFrame = null;
+                    track.detach(video); selectedVideo = null; selectVideoIdentity(null); video.srcObject = null; video.load(); lastFrame = null;
                     if (health) { clearInterval(health); health = null; }
                     lastStat = null; paintReceive(null, 'no video track');
                 }
@@ -365,6 +385,7 @@ export function createLiveViewer({ root, auxiliaryRoot = root, video, stream = '
     let statsPending = false;
     const stats = setInterval(async () => {
         const current = generation, activeRoom = room;
+        syncPreviewCalibration();
         paintPresence();
         const age = lastFrame === null ? null : (performance.now() - lastFrame) / 1000;
         el('viewer-stats').textContent = `${video.videoWidth}×${video.videoHeight} · ${frameCount} frames · ${tabHidden() ? 'rendering paused (tab hidden)' : age === null ? 'no video' : `${age >= 2 ? 'STALE ' : ''}${age.toFixed(1)}s`} · audio ${audios.size} trk / ${audioBytes} B`;
@@ -380,11 +401,17 @@ export function createLiveViewer({ root, auxiliaryRoot = root, video, stream = '
     }, 1000);
     return {
         setKey: value => join(value),
-        updateDevice(message) { const d = message.type === 'state_snapshot' ? message.deviceState : message; if (d?.type === 'device_state') audioRoute = String(d.micRoute || 'not reported').slice(0, 160); },
-        /** Camera-reported lens geometry for the packed preview; ignored if it cannot be mapped. */
-        applyLensOffset(offset) {
-            const geometry = lensGeometryForPreview(offset);
-            return projection?.setLensGeometry(geometry) === true;
+        // The quick remote closes its video check without touching the phone's SD session.
+        leave: () => leave(),
+        updateDevice(message) {
+            const d = message.type === 'state_snapshot' ? message.deviceState : message;
+            if (d?.type === 'device_state') audioRoute = String(d.micRoute || 'not reported').slice(0, 160);
+            if (!['device_state','state_snapshot','device_connected','device_disconnected','control_disconnected'].includes(message.type)) return;
+            const next = previewDeviceState(previewState, message);
+            if (next?.videoTrackId !== previewState?.videoTrackId || next?.streamStartTime !== previewState?.streamStartTime || !next) projection?.invalidateOrientation?.();
+            previewState = next;
+            previewReceivedAt = performance.now() - (message.type === 'state_snapshot' ? message.timestamp - message.stateReceivedAt : 0);
+            syncPreviewCalibration();
         },
         pauseTalk: () => talk.halt(),
         dispose() { disposed = true; void leave(); clearInterval(stats); events.abort(); unbindTalk(); unbindProjection(); projection?.dispose(); },

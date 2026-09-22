@@ -1,3 +1,43 @@
+// USB presence, SDK connection and recording health are deliberately separate.
+export function cameraConnectionLabel(device) {
+    if (!device.connected) return 'Phone offline';
+    if (!device.stateKnown) return 'Camera state pending';
+    if (device.cameraPhase === 'RELEASE_FAILED') return 'Camera cleanup unconfirmed';
+    if (device.cameraPhase === 'STOPPING') return 'Disconnecting camera';
+    if (device.cameraUsb === 'multiple') return 'Multiple USB cameras';
+    if (device.camera === 'connected') return 'Camera connected';
+    if (device.camera === 'connecting') return 'Connecting camera';
+    if (device.camera === 'waking_up') return 'Waking camera';
+    if (device.camera === 'shutting_down') return 'Shutting down camera';
+    if (device.camera === 'shutdown') return 'Camera shut down';
+    if (device.cameraUsb === 'present') {
+        if (device.cameraPhase === 'FAILED') return 'Camera detected · connection failed';
+        return device.cameraAutoConnect === false ? 'Camera detected · connection paused' : 'Camera detected · not connected';
+    }
+    if (device.cameraUsb === 'absent') return 'Camera USB not detected';
+    return 'Camera connection unavailable';
+}
+/** One writer for connection controls; never invite overlapping cleanup or interrupt a session. */
+export function connectionActions(device) {
+    const known = device.connected && device.stateKnown;
+    const idle = known && device.session === 'idle' && device.stream === 'idle';
+    // A failed session must not hide the manual fallback after automatic retries are exhausted.
+    // The phone still verifies native/media release before accepting Connect; this grants no SD authority.
+    const reconnectable = known && ['idle', 'error'].includes(device.session) && ['idle', 'error'].includes(device.stream);
+    return {
+        connect: !!reconnectable && ['disconnected','shutdown'].includes(device.camera) && device.cameraUsb !== 'multiple' &&
+            (device.cameraPhase == null || ['IDLE','FAILED','SHUTDOWN'].includes(device.cameraPhase)),
+        disconnect: !!idle && ['connecting','waking_up','connected'].includes(device.camera),
+    };
+}
+/** Hide irrelevant actions, without merging camera capture with the independent viewer. */
+export function sessionActionVisibility(device, canStop) {
+    return {
+        connect: !device.stateKnown || ['disconnected', 'shutdown'].includes(device.camera),
+        start: !['starting', 'ending'].includes(device.session) && !['live', 'starting', 'stopping'].includes(device.stream),
+        stop: canStop || ['starting', 'ending'].includes(device.session),
+    };
+}
 // SD status and guarded idle-only controls.
 export function cameraFlags(status, device, receivedAt, now = Date.now()) {
     const age = status?.health ? status.timestamp - status.health.sampledAt + now - receivedAt : Infinity;
@@ -24,8 +64,7 @@ export function sessionHint(device, flags, status) {
         return 'Recording this session';
     }
     if (flags.fresh && status.health.capture === 'RECORDING') return 'External recording · read-only';
-    if (['disconnected', 'shutdown'].includes(device.camera)) return `Camera ${device.camera}`;
-    if (device.camera !== 'connected') return `Camera ${device.camera}`;
+    if (device.camera !== 'connected') return cameraConnectionLabel(device);
     return flags.idle ? 'Ready' : 'Health pending';
 }
 // Storage mutations need a connected phone, a released session and a camera this rig actually owns.
@@ -72,21 +111,38 @@ export function createCameraPanel(root, device, controlHint = () => null, send =
             quality.disabled = !idle;
             quality.title = idle ? 'Applies to the next session' : 'Change quality only while the camera is idle';
         }
-        const calibration = status?.calibration ?? device()?.calibration;
-        if (el('lens-report')) el('lens-report').textContent = calibration
-            ? Object.entries(calibration).map(([k, v]) => `${k}: ${v ?? '—'}`).join('\n')
-            : 'No lens calibration read yet.';
+        const report = (label, value) => label + '\n' + (value
+            ? Object.entries(value).map(([k, v]) => `${k}: ${v ?? '—'}`).join('\n') : 'Not reported.');
+        if (el('lens-report')) el('lens-report').textContent = [
+            report('Last SDK preview report (renderer use is shown in Adjust view)', d.calibration),
+            report('Explicit camera query (diagnostics only)', d.connected && d.camera === 'connected' ? status?.calibration : null),
+        ].join('\n\n');
         el('camera-health').textContent = h ? `SD ${h.freeBytes == null ? 'unknown' : `${(h.freeBytes / 1024 ** 3).toFixed(2)} GiB free`}\nBattery ${h.batteryPercent == null ? 'unknown' : `${h.batteryPercent}%`}${h.charging ? ' + charging' : ''}\nQuality ${h.profile ?? 'unknown'}${status?.configuredProfile && status.configuredProfile !== h.profile ? ` · next session ${status.configuredProfile}` : ''}\nTemperature ${h.temperature ?? 'not reported'}${h.temperatureAgeMs == null ? '' : ` · ${Math.round(h.temperatureAgeMs / 1000)}s ago`}` : 'Camera health unknown.';
         const noteworthy = ['sync_recordings', 'delete_archived_recordings', 'format_storage', 'start_session', 'end_session', 'shutdown_camera'];
         announce('camera-operation', d.connected && d.session === 'unknown' ? 'SD session state unavailable.'
             : noteworthy.includes(status?.operation) ? `${status.operation.replaceAll('_', ' ')}…` : '');
         announce('camera-ops-error', d.error || status?.error || '');
+        const connection = connectionActions(d);
+        if (el('btn-connect-camera')) el('btn-connect-camera').disabled = !connection.connect;
+        if (el('btn-disconnect-camera')) el('btn-disconnect-camera').disabled = !connection.disconnect;
         const starting = ['starting','ending'].includes(d.session);
         el('btn-start-stream').disabled = !d.connected || d.session === 'unknown' || d.camera !== 'connected' || !f.mediaIdle || starting || status?.operation === 'sync_recordings';
         el('btn-start-stream').textContent = status?.ownedId ? 'Resume live' : 'Start session';
-        el('btn-stop-stream').textContent = 'End session';
+        el('btn-stop-stream').textContent = d.session === 'ending' ? 'Ending…' : 'End session';
         el('btn-stop-stream').disabled = !d.connected || d.session === 'ending' ||
             !(status?.ownedId || ['starting','active','error'].includes(d.session) || ['live','starting','stopping'].includes(d.stream));
+        const visible = sessionActionVisibility(d, !el('btn-stop-stream').disabled);
+        const active = typeof document === 'undefined' ? null : document.activeElement;
+        const actions = [['btn-connect-camera', visible.connect], ['btn-start-stream', visible.start], ['btn-stop-stream', visible.stop]];
+        for (const [id, show] of actions) {
+            const button = el(id);
+            if (button) button.hidden = !show;
+        }
+        // Keep keyboard focus in the action row when Start gives way to End (or back).
+        if (active?.hidden && actions.some(([id]) => el(id) === active)) {
+            const next = actions.map(([id]) => el(id)).find(button => button && !button.hidden && !button.disabled);
+            (next ?? el('show-setup'))?.focus();
+        }
         const battery = root.querySelector('#summary-camera-battery .battery-value');
         if (battery) battery.textContent = h?.batteryPercent == null ? '--' : `${h.batteryPercent}%`;
         const storage = storageActions(status, d, f);

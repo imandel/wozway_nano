@@ -12,6 +12,7 @@
 body { margin: 0; }
 button, input, textarea, select { font: inherit; }
 button, input, textarea, select { border: 1px solid var(--line); border-radius: 3px; }
+select { max-width: 100%; min-height: 30px; padding: 4px 8px; background: var(--field); color: var(--ink); }
 button { min-height: 30px; padding: 4px 10px; background: transparent; color: inherit; cursor: pointer; line-height: 1.4; }
 button:hover:not(:disabled) { background: var(--hover); }
 button:disabled { opacity: .45; cursor: not-allowed; }
@@ -54,6 +55,11 @@ pre { font: 12px/1.5 'SFMono-Regular', Consolas, monospace; white-space: pre-wra
 .setup-panel:not([open]) { display: none; }
 .setup-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 24px; padding: 8px 0; }
 .setup-grid h2 { margin-bottom: 8px; }
+.setup-grid > * { min-width: 0; }
+.setup-disclosure { margin-top: 12px; }
+.setup-disclosure h3 { margin-top: 20px; margin-bottom: 8px; }
+.setup-disclosure > button { margin-top: 8px; }
+.device-status-row > span { text-align: right; overflow-wrap: anywhere; }
 .rig-key-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 6px; }
 .device-status-row { display: flex; justify-content: space-between; gap: 12px; margin: 4px 0; }
 .device-buttons, .button-group { display: flex; gap: 6px; flex-wrap: wrap; }
@@ -63,25 +69,32 @@ pre { font: 12px/1.5 'SFMono-Regular', Consolas, monospace; white-space: pre-wra
 .camera-label { margin-top: 8px; }
 #phone-diagnostics { max-height: 220px; overflow: auto; }
 .camera-note { color: var(--muted); font-size: 12px; }
-#workspace { display: grid; grid-template-columns: minmax(0, 3fr) minmax(0, 2fr); grid-template-rows: clamp(240px, calc(100dvh - 430px), 520px) auto auto auto; grid-template-areas: 'video map' 'sensors sensors' 'speech speech' 'phrases phrases'; gap: 10px 12px; padding: 12px; align-items: stretch; }
+#workspace { display: grid; grid-template-columns: minmax(0, 3fr) minmax(0, 2fr); grid-template-rows: minmax(min-content, clamp(240px, calc(100dvh - 430px), 520px)) auto auto auto; grid-template-areas: 'video map' 'sensors sensors' 'speech speech' 'phrases phrases'; gap: 10px 12px; padding: 12px; align-items: stretch; }
 #live-panel { grid-area: video; display: flex; flex-direction: column; min-height: 0; }
 #live-panel, .saved-player { min-width: 0; background: var(--surface); color: var(--view-ink); padding: 8px; --muted: var(--view-muted); --line: var(--view-line); --hover: #2c392b; --danger: #ffb3a5; }
 .viewer-toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; margin-bottom: 8px; }
+.viewer-status { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 12px; flex: 1; min-width: 0; }
 #viewer-state { flex: 1; color: var(--view-muted); font-size: 12px; }
 #viewer-state[data-freshness=stale] { color: var(--amber); }
 .video-stage { position: relative; background: #090c09; width: 100%; flex: 1; min-height: 160px; overflow: hidden; }
-.video-stage canvas { display: block; width: 100%; height: 100%; touch-action: none; }
+/* Backing-store size must not feed back into flex/intrinsic layout (especially at high DPR). */
+.video-stage canvas { position: absolute; inset: 0; display: block; width: 100%; height: 100%; touch-action: none; }
+.saved-player .video-stage { aspect-ratio: 16 / 9; min-height: 0; }
 /* Keep one decoder alive; only the GPU projection is visible. */
 .decoder-source, #video.decoder-source { position: absolute; width: 2px; height: 2px; opacity: .001; left: 0; bottom: 0; pointer-events: none; }
 #video:not(.decoder-source) { width: 100%; height: 100%; object-fit: contain; }
 #message { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; text-align: center; padding: 12px; font-size: 14px; color: var(--view-ink); pointer-events: none; background: #090c09dc; }
 #message:empty { display: none; }
 .view-controls { display: flex; flex-wrap: wrap; gap: 6px 12px; align-items: start; padding-top: 8px; }
-#projection-controls { margin-right: auto; }
-.projection-modes { display: flex; flex-wrap: wrap; gap: 3px; }
-.projection-modes button { padding-inline: 8px; min-width: 30px; }
-.projection-modes button[aria-pressed=true] { background: var(--amber); color: var(--ink); border-color: var(--amber); }
-.audio-controls { display: flex; gap: 6px; }
+#projection-controls { margin-right: auto; min-width: 0; flex: 1; }
+.projection-toolbar { display: flex; flex-wrap: wrap; align-items: start; gap: 8px 20px; }
+.projection-choice { display: flex; align-items: center; gap: 8px; margin: 0; }
+.projection-choice select { color-scheme: dark; background: var(--surface); color: var(--view-ink); min-width: 108px; }
+.projection-level { color: var(--view-muted); font-size: 12px; margin: 6px 0 0; }
+.projection-adjustments { min-width: 0; }
+.projection-adjustments[open] { flex-basis: 100%; }
+.projection-adjustment-content { padding: 4px 0 8px; }
+.projection-adjustment-content > p { max-width: 65ch; color: var(--view-muted); }
 #talk-lock { white-space: nowrap; }
 #talk { touch-action: none; user-select: none; -webkit-user-select: none; min-width: 104px; font-weight: 600; }
 #talk[data-state=talking] { background: var(--amber); color: var(--ink); border-color: var(--amber); }
@@ -91,10 +104,17 @@ pre { font: 12px/1.5 'SFMono-Regular', Consolas, monospace; white-space: pre-wra
 #talk[data-locked=true] { background: #c2482f; border-color: #c2482f; color: #fff; }
 #talk-lock[aria-pressed=true] { border-color: var(--live-mic-ink); color: var(--live-mic-ink); }
 .setting-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 8px; }
-.calibration { font-size: 12px; }
-.calibration p { color: var(--muted); }
-.calibration label { display: inline-flex; align-items: center; gap: 6px; margin: 4px 12px 4px 0; }
-.calibration input[type=number] { width: 64px; }
+.projection-fov { display: flex; align-items: center; gap: 6px; min-height: 30px; margin: 0; }
+.projection-fov input { width: 100px; accent-color: var(--amber); }
+.projection-fov output { min-width: 4ch; text-align: right; font-variant-numeric: tabular-nums; }
+.projection-fov span, .projection-alignment p { color: var(--view-muted); }
+.projection-sphere-tools { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.projection-optics { flex-basis: 100%; margin: 0; color: var(--view-muted); font-size: .75rem; }
+.projection-alignment { max-width: 100%; }
+.mount-fields, .mount-actions { display: flex; flex-wrap: wrap; gap: 4px 8px; margin: 4px 0; }
+.mount-fields label { display: inline-flex; align-items: center; gap: 4px; margin: 0; }
+.mount-fields input[type=number] { width: 68px; }
+.mount-actions button { padding-inline: 6px; }
 #viewer-summary { white-space: nowrap; }
 .telemetry { font: 11px/1.5 'SFMono-Regular', Consolas, monospace; color: var(--muted); overflow-wrap: anywhere; }
 #viewer-error { color: var(--danger); overflow-wrap: anywhere; min-height: 1.5em; margin: 0; }
@@ -114,6 +134,12 @@ pre { font: 12px/1.5 'SFMono-Regular', Consolas, monospace; white-space: pre-wra
 .sensor-plot svg { display: block; }
 #speech-panel { grid-area: speech; min-width: 0; }
 .speech-composer { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; }
+.phrase-suggestions { flex-basis: 100%; display: flex; flex-wrap: wrap; gap: 6px; padding-top: 2px; }
+.phrase-suggestion { display: inline-flex; align-items: baseline; gap: 8px; max-width: 100%; background: var(--field); text-align: left; }
+.phrase-suggestion[data-selected=true] { border-color: var(--accent); background: var(--hover); box-shadow: 0 1px 3px rgba(32, 39, 31, .22); }
+.phrase-suggestion-source, .phrase-alias { color: var(--muted); font-size: 11px; font-variant-numeric: tabular-nums; }
+.phrase-alias { margin-left: 8px; padding: 1px 5px; border: 1px solid var(--line); border-radius: 3px; }
+#speech-hint { flex-basis: 100%; margin: 0; color: var(--muted); font-size: 12px; }
 #speech-form { flex: 1; min-width: 200px; }
 .speech-input-row { display: flex; gap: 6px; }
 #chat-input { min-width: 0; flex: 1; }
@@ -151,7 +177,7 @@ pre { font: 12px/1.5 'SFMono-Regular', Consolas, monospace; white-space: pre-wra
 .saved-controls { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin: 12px 0; }
 .saved-controls input { flex: 1; min-width: 100px; }
 .saved-controls output { font-variant-numeric: tabular-nums; }
-.saved-player .projection-modes { margin: 8px 0; }
+.saved-player .projection-toolbar { margin: 8px 0; }
 .saved-timeline { border-top: 1px solid var(--line); margin-top: 24px; padding-top: 16px; }
 .timeline-heading, .timeline-graph-label, .timeline-scale { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 8px; }
 .timeline-heading h4 { margin: 0; }
@@ -173,7 +199,90 @@ pre { font: 12px/1.5 'SFMono-Regular', Consolas, monospace; white-space: pre-wra
 .preview-compatibility h4 { margin: 0; }
 .preview-compatibility button { margin: 8px 8px 0 0; }
 .preview-compatibility [data-compat-status] { overflow-wrap: anywhere; }
+.console-switch { padding: 16px 12px; color: var(--muted); }
+.console-switch a { display: inline-flex; align-items: center; min-height: 44px; }
 @media (max-width: 1050px) { .rig-vitals { gap: 8px; } #plot-panel { --label-width: 180px; } #phrase-panels { grid-template-columns: 1fr 1fr; } }
+
+/* Full console remains available on a phone, but is not its default interface. */
+@media (max-width: 700px) {
+    :root { font-size: 16px; }
+    body { padding-inline: env(safe-area-inset-left) env(safe-area-inset-right); }
+    button, input:not([type=checkbox]), select, summary { min-height: 44px; }
+    summary { padding-block: 11px; }
+    #device-panel { padding: 12px; }
+    .session-bar { gap: 8px; }
+    .session-status { flex-wrap: wrap; }
+    .session-actions { margin-left: 0; }
+    .rig-vitals { width: 100%; }
+    .setup-grid { grid-template-columns: minmax(0, 1fr); gap: 24px; }
+    #workspace { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto; grid-template-areas: 'video' 'speech' 'phrases' 'map' 'sensors'; gap: 16px; }
+    .video-stage { flex: none; aspect-ratio: 4 / 3; min-height: 0; }
+    .viewer-toolbar { gap: 6px; }
+    .viewer-status { flex-direction: column; gap: 0; }
+    #listen { min-width: 90px; }
+    .map-content { flex: none; height: 280px; }
+    .sensor-section { grid-template-columns: minmax(0, 1fr); gap: 4px; }
+    .sensor-axis { margin-left: 40px; }
+    .sensor-readout { flex-wrap: wrap; }
+    #speech-form { flex-basis: 100%; min-width: 0; }
+    #speech-status { flex-basis: 100%; font-size: 13px; }
+    .phrase-scroll { min-height: 44px; max-height: 220px; }
+    .phrase-section summary { min-height: 44px; padding-block: 11px; }
+    .library-grid { grid-template-columns: minmax(0, 1fr); gap: 16px; }
+    #library-list { max-height: 240px; }
+    .library-heading { flex-wrap: wrap; }
+    .timeline-readouts { gap: 12px; }
+    .mount-fields { flex-direction: column; align-items: start; }
+    .mount-fields label { justify-content: space-between; min-width: 170px; }
+    .saved-controls input { flex-basis: 100%; }
+    .management summary { padding-block: 11px; }
+}
+@media (pointer: coarse) {
+    button, input:not([type=checkbox]), select, summary { min-height: 44px; }
+    summary { padding-block: 11px; }
+}
+
+/* Quick remote: status, capture, an optional video check, and one message field. */
+.remote-console { font-size: 16px; }
+.remote-console body { max-width: 520px; margin: 0 auto; padding: max(20px, env(safe-area-inset-top)) max(16px, env(safe-area-inset-right)) max(20px, env(safe-area-inset-bottom)) max(16px, env(safe-area-inset-left)); }
+.remote-console button, .remote-console input:not([type=checkbox]), .remote-console select, .remote-console summary { min-height: 44px; }
+.remote-console summary { padding-block: 11px; }
+.remote-console #device-panel { padding: 0; border: 0; }
+.remote-console #device-panel h1, .remote-console #speech-title { position: static; width: auto; height: auto; overflow: visible; clip-path: none; white-space: normal; }
+.remote-console #device-panel h1 { font-size: 16px; font-weight: 500; margin-bottom: 24px; color: var(--muted); }
+.remote-console .session-bar { display: flex; flex-direction: column; align-items: stretch; gap: 12px; }
+.remote-console .session-status { display: flex; flex-direction: column; gap: 4px; }
+.remote-console #sd-state { font-size: 22px; white-space: normal; }
+.remote-console #session-hint { font-size: 14px; }
+.remote-console .rig-vitals { gap: 12px; font-size: 13px; }
+.remote-console #summary-phone-battery, .remote-console #summary-camera-battery, .remote-console #sd-profile { display: none; }
+.remote-console .session-actions { margin: 0; display: flex; gap: 8px; }
+.remote-console .session-actions button:not(#show-setup) { flex: 1; }
+.remote-console #btn-connect-camera:disabled { display: none; }
+.remote-console #camera-operation:empty, .remote-console #camera-ops-error:empty { display: none; }
+.remote-console #camera-operation, .remote-console #camera-ops-error { margin-top: 12px; }
+.remote-console .setup-grid { display: block; }
+.remote-console .setup-grid > :not(.control-setup) { display: none; }
+.remote-console #workspace { display: flex; flex-direction: column; gap: 24px; padding: 24px 0 0; }
+.remote-console #workspace > :not(.remote-preview):not(#speech-panel), .remote-console body > aside { display: none; }
+.remote-console #talk, .remote-console #talk-lock { display: none; }
+.remote-console .remote-preview { border-block: 1px solid var(--line); }
+.remote-console .remote-preview > summary { font-weight: 600; }
+.remote-console #live-panel { margin-bottom: 12px; }
+.remote-console .video-stage { flex: none; aspect-ratio: 4 / 3; min-height: 0; max-height: 280px; }
+.remote-console .viewer-toolbar { gap: 6px; }
+.remote-console .viewer-status { flex-direction: column; align-items: start; gap: 0; }
+.remote-console #viewer-state, .remote-console #viewer-summary { font-size: 11px; }
+.remote-console #listen { min-width: 90px; }
+.remote-console .projection-toolbar { gap: 8px 12px; }
+.remote-console .projection-adjustments { font-size: 14px; }
+.remote-console .mount-fields { flex-direction: column; align-items: start; }
+.remote-console .speech-composer { gap: 8px; }
+.remote-console #speech-title { flex-basis: 100%; font-size: 16px; }
+.remote-console #speech-form { flex-basis: 100%; min-width: 0; }
+.remote-console #speech-status { flex-basis: 100%; min-height: 20px; font-size: 13px; }
+.remote-console .console-switch { padding: 16px 0 0; font-size: 14px; }
+
 @media (prefers-reduced-motion: reduce) { *, *::before, *::after { scroll-behavior: auto !important; animation: none !important; transition: none !important; } }
 
 /* Reception faults are the ones an operator cannot see any other way. */

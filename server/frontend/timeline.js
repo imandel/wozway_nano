@@ -1,3 +1,6 @@
+import { normalizeCameraUp } from './camera-up.js';
+import { validTrackId } from './preview-calibration.js';
+
 // Saved preview telemetry is aligned by SERVER RECEIVE time, never phone video_ms or native SD ticks.
 export const TIMELINE_LIMITS = Object.freeze({ maxBytes: 16 * 1024 * 1024, maxLineBytes: 64 * 1024, maxLines: 100000, maxRows: 80000, maxSamples: 20000, maxEvents: 2000, sampleIntervalMs: 200 });
 const MIN_EPOCH_MS = 946684800000, MAX_EPOCH_MS = 4102444800000;
@@ -46,11 +49,11 @@ function eventLabel(row) {
     }
 }
 
-export async function parseTimelineStream(body, { signal, expectedSessionId, limits: overrides = {} } = {}) {
+export async function parseTimelineStream(body, { signal, expectedSessionId, expectedVideoTrackId, expectedStreamStartTime, limits: overrides = {} } = {}) {
     if (!body?.getReader) throw new Error('Log streaming is unavailable in this browser.');
     // Callers/tests may lower budgets but cannot remove the production ceilings.
     const limits = Object.fromEntries(Object.entries(TIMELINE_LIMITS).map(([k,v]) => [k, Number.isSafeInteger(overrides[k]) && overrides[k] > 0 ? Math.min(v, overrides[k]) : v]));
-    const result = { speed: [], acceleration: [], events: [], stats: { bytes: 0, lines: 0, rows: 0, samples: 0, malformed: 0, oversized: 0, invalidClock: 0, decimated: 0 }, truncated: false, reason: '', headerVerified: false };
+    const result = { speed: [], acceleration: [], cameraUp: [], events: [], stats: { bytes: 0, lines: 0, rows: 0, samples: 0, malformed: 0, oversized: 0, invalidClock: 0, decimated: 0 }, truncated: false, reason: '', headerVerified: false };
     const reader = body.getReader(), decoder = new TextDecoder('utf-8', { fatal: true });
     let line = new Uint8Array(limits.maxLineBytes), length = 0, oversized = false, done = false;
     const truncate = reason => { result.truncated = true; result.reason = reason; };
@@ -83,7 +86,13 @@ export async function parseTimelineStream(body, { signal, expectedSessionId, lim
         }
         if (!epochMs(row.server_timestamp)) { result.stats.invalidClock++; return; }
         const at = row.server_timestamp;
-        if (row.type === 'sensor') {
+        if (row.type === 'camera_up') {
+            if (expectedSessionId && validTrackId(expectedVideoTrackId) && row.video_track_id === expectedVideoTrackId &&
+                finite(expectedStreamStartTime) && expectedStreamStartTime > 0 && row.stream_start_time === expectedStreamStartTime) {
+                // Explicit null/invalid samples clear orientation; never use another publication.
+                addSample(result.cameraUp,at,normalizeCameraUp(row.camera_up));
+            }
+        } else if (row.type === 'sensor') {
             const speed = row.data?.location?.speed, accel = row.data?.imu?.accel;
             // Missing/negative GPS speed and malformed vectors are not sensor zero.
             if (finite(speed) && speed >= 0 && speed <= 10000) addSample(result.speed, at, speed);
@@ -111,7 +120,7 @@ export async function parseTimelineStream(body, { signal, expectedSessionId, lim
         }
         aborted();
         if (expectedSessionId && !result.headerVerified) throw new Error('Sensor log header is missing; session association cannot be verified.');
-        for (const series of [result.speed, result.acceleration, result.events]) series.sort((a,b) => a.at - b.at);
+        for (const series of [result.speed, result.acceleration, result.cameraUp, result.events]) series.sort((a,b) => a.at - b.at);
         return result;
     } finally {
         signal?.removeEventListener('abort', cancel);
@@ -141,7 +150,7 @@ export function plotPoints(series, startMs, duration, offset = 0, buckets = 150)
     return [...selected.values()].sort((a,b) => a.index - b.index);
 }
 
-export function createSavedTimeline({ root, video, record, key, resolveURL }) {
+export function createSavedTimeline({ root, video, record, key, resolveURL, onCameraUp = () => {} }) {
     root.className = 'saved-timeline';
     root.innerHTML = `<div class="timeline-heading"><h4>Receive-time timeline</h4><label>Shift log later (+) / earlier (−) <input data-offset type="number" min="-30" max="30" step="0.1" value="0" aria-label="Sensor and event offset in seconds"> s</label></div>
     <p class="timeline-caveat">Approximate server-receive-time alignment to Egress start. Network latency varies; not frame-exact. Native SD clock units remain uncalibrated. Positive offset moves log markers later.</p>
@@ -200,6 +209,8 @@ export function createSavedTimeline({ root, video, record, key, resolveURL }) {
         const time = video.currentTime || 0, length = duration(); el('[data-position]').textContent = format(time);
         for (const graph of graphs) { graph.cursor.setAttribute('x1', length ? String(time/length*1000) : '0'); graph.cursor.setAttribute('x2', length ? String(time/length*1000) : '0'); }
         const unavailable = !data || startMs === null || seeking || video.seeking;
+        // Camera level shares this bounded exact-session loader, not a second fetch or latest-camera cache.
+        onCameraUp(unavailable ? null : sampleAt(data.cameraUp,playheadServerMs(time,startMs,offset),2500).value);
         if (unavailable) clearReadouts(seeking || video.seeking ? 'Seeking · awaiting playhead' : 'No aligned sample');
         else {
             const target = playheadServerMs(time,startMs,offset);
@@ -236,7 +247,7 @@ export function createSavedTimeline({ root, video, record, key, resolveURL }) {
         try {
             const response = await fetch(resolveURL(session.logUrl), { headers: key ? { Authorization: `Bearer ${key}` } : {}, credentials: 'same-origin', cache: 'no-store', signal });
             if (!response.ok) throw new Error('Sensor log unavailable or read session expired. Unlock / refresh the library to retry.');
-            const loaded = await parseTimelineStream(response.body,{ signal, expectedSessionId: session.sessionId });
+            const loaded = await parseTimelineStream(response.body,{ signal, expectedSessionId: session.sessionId, expectedVideoTrackId: record.videoTrackId, expectedStreamStartTime: record.streamStartTime });
             if (disposed || signal.aborted) return;
             data = loaded;
             const s = data.stats;

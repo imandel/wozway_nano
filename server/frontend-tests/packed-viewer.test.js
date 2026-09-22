@@ -1,20 +1,21 @@
 import { afterEach, expect, test } from 'bun:test';
-import { createPackedViewer, FRAGMENT_SHADER } from '../frontend/packed-viewer.js';
+import { createPackedViewer, FRAGMENT_SHADER, bindProjectionControls } from '../frontend/packed-viewer.js';
+import { rotationMatrix, composeRotations, VIEW_PRESETS, projectionPanes } from '../frontend/projection-math.js';
 let cleanup = () => {};
 afterEach(() => cleanup());
-function fixture() {
+function fixture(options = {}) {
     const original = { window:globalThis.window, document:globalThis.document, ResizeObserver:globalThis.ResizeObserver };
     const doc = Object.assign(new EventTarget(), {hidden:false}), scope = Object.assign(new EventTarget(), {devicePixelRatio:4});
     let observerDisconnected=false;
     class Observer { observe(){} disconnect(){observerDisconnected=true;} }
     Object.assign(globalThis,{document:doc,window:scope,ResizeObserver:Observer});
     const calls=[],uniforms={};
-    const base={getShaderParameter:()=>true,getProgramParameter:()=>true,getAttribLocation:()=>0,getUniformLocation:(_,key)=>key,uniform1f:(key,value)=>{uniforms[key]=value;}};
+    const base={getShaderParameter:()=>true,getProgramParameter:()=>true,getAttribLocation:()=>0,getUniformLocation:(_,key)=>key,uniform1f:(key,value)=>{uniforms[key]=value;},uniformMatrix3fv:(key,_,value)=>{uniforms[key]=value;}};
     const gl=new Proxy(base,{get:(obj,key)=>key in obj ? obj[key] : (...args)=>{calls.push([key,...args]);return {};}});
-    const canvas=Object.assign(new EventTarget(),{width:0,height:0,getContext:()=>gl,getBoundingClientRect:()=>({width:3000,height:1600}),focus(){},setPointerCapture(){}});
+    const canvas=Object.assign(new EventTarget(),{width:0,height:0,getContext:()=>gl,getBoundingClientRect:()=>({left:0,top:0,bottom:1600,width:3000,height:1600}),focus(){},setPointerCapture(){}});
     let next=0,callbacks=new Map();
     const video=Object.assign(new EventTarget(),{readyState:2,videoWidth:1280,videoHeight:640,requestVideoFrameCallback(fn){callbacks.set(++next,fn);return next;},cancelVideoFrameCallback(id){callbacks.delete(id);}});
-    const frames=[];const viewer=createPackedViewer(video,canvas,{onFrame:f=>frames.push(f)});
+    const frames=[];const viewer=createPackedViewer(video,canvas,{onFrame:f=>frames.push(f),...options});
     cleanup=()=>{viewer.dispose();Object.assign(globalThis,original);};
     const frame=()=>{const [id,fn]=callbacks.entries().next().value;callbacks.delete(id);fn(100,{mediaTime:1,presentedFrames:1});};
     return {viewer,video,canvas,doc,scope,calls,uniforms,frames,callbacks,frame,get observerDisconnected(){return observerDisconnected;}};
@@ -33,92 +34,107 @@ test('visibility cancels dormant callbacks and resumes once; texture only upload
     f.doc.hidden=true;f.doc.dispatchEvent(new Event('visibilitychange'));expect(f.callbacks.size).toBe(0);
     f.doc.hidden=false;f.doc.dispatchEvent(new Event('visibilitychange'));expect(f.callbacks.size).toBe(1);expect(uploads()).toBe(2);
 });
-test('keyboard view and calibration bounds avoid invalid FOV / NaN shaders',()=>{
-    const f=fixture();f.viewer.setMode('sphere');f.canvas.dispatchEvent(Object.assign(new Event('keydown'),{key:'ArrowRight'}));expect(f.uniforms.yaw).toBeCloseTo(Math.PI/36);
-    f.viewer.setMode('rear');expect(f.uniforms.yaw).toBeCloseTo(Math.PI);
+test('bounded horizontal FoV, keyboard look and optical parameters do not upload another texture',()=>{
+    const f=fixture();f.viewer.setMode('sphere');f.canvas.dispatchEvent(Object.assign(new Event('keydown'),{key:'ArrowRight'}));expect(f.viewer.view().yaw).toBe(5);
+    expect(f.uniforms.look).toEqual(rotationMatrix(5));
+    f.viewer.setMode('rear');expect(f.uniforms.look).toEqual(rotationMatrix(180));f.viewer.setMode('sphere');
     f.viewer.calibrate({lensFov:0,rotation:Infinity});expect(f.uniforms.lensFov).toBeCloseTo(Math.PI);expect(f.uniforms.rotation).toBe(0);
-    f.viewer.calibrate({lensFov:NaN});expect(f.uniforms.lensFov).toBeCloseTo(Math.PI);
     f.viewer.zoom(-1000);expect(f.uniforms.fov).toBeCloseTo(35*Math.PI/180);
+    f.viewer.zoom(NaN);f.viewer.setFov(Infinity);expect(f.viewer.view().fov).toBe(35);
+    f.viewer.setFov(200);expect(f.viewer.view().fov).toBe(120);
+    expect(f.calls.filter(c=>c[0]==='texImage2D')).toHaveLength(1);
 });
-
-test('stacked mode selects its own shader branch and keeps calibration bounds', () => {
-    const modes = [];
-    const viewer = { setMode(m) { modes.push(m); }, calibrate() {}, dispose() {} };
-    for (const mode of ['raw', 'front', 'rear', 'both', 'sphere', 'nonsense']) viewer.setMode(mode);
-    expect(modes).toContain('both');
-    // The shader must branch on the stacked mode before the raw passthrough test.
-    expect(FRAGMENT_SHADER).toContain('if(mode>1.5)');
-    expect(FRAGMENT_SHADER.indexOf('if(mode>1.5)')).toBeLessThan(FRAGMENT_SHADER.indexOf('}else if(mode<.5)'));
-    expect(FRAGMENT_SHADER).toContain('fract(uv.y*2.)');
+test('Both draws independent GPU viewports of the same uploaded texture',()=>{
+    const f=fixture(),count=()=>f.calls.filter(c=>c[0]==='drawArrays').length,before=count();
+    f.viewer.setMode('both');expect(count()-before).toBe(2);expect(f.uniforms.mode).toBe(1);
+    const panes=projectionPanes('both',f.canvas.width,f.canvas.height);
+    expect(f.calls.filter(c=>c[0]==='viewport').slice(-2)).toEqual(panes.map(p=>['viewport',p.x,p.y,p.width,p.height]));
+    expect(f.calls.filter(c=>c[0]==='texImage2D')).toHaveLength(1);
+    f.frame();expect(f.calls.filter(c=>c[0]==='texImage2D')).toHaveLength(2);
+    expect(FRAGMENT_SHADER).toContain('vec2(1.,viewport.y/viewport.x)*tan(fov*.5)');
+    expect(FRAGMENT_SHADER.indexOf('d=mount*look*')).toBeLessThan(FRAGMENT_SHADER.indexOf('bool rear='));
+    expect((FRAGMENT_SHADER.match(/texture2D\(source,sampleUV/g)??[]).length).toBe(1);
 });
-
-test('the fragment shader compiles; a reserved word must never silently disable projection', () => {
-    // GLSL reserves these; using one costs the whole viewer, with only a generic error to show.
-    for (const reserved of ['half', 'long', 'short', 'double', 'input', 'output', 'sampler3D'])
-        expect(FRAGMENT_SHADER).not.toMatch(new RegExp(`\\\\b(vec2|vec3|float|bool)\\\\s+${reserved}\\\\b`));
-    expect(FRAGMENT_SHADER).toContain('vec2 pane=');
+test('viewer never inherits or writes tab-wide mount storage',()=>{
+    const descriptor=Object.getOwnPropertyDescriptor(globalThis,'sessionStorage');let accesses=0;
+    Object.defineProperty(globalThis,'sessionStorage',{configurable:true,get(){accesses++;throw Error('private');}});
+    try {
+        const f=fixture();f.viewer.setMode('front');f.viewer.rollBy(-90);f.viewer.clearForward();
+        expect(accesses).toBe(0);expect(f.viewer.heading()).toEqual({yaw:0,pitch:0,roll:0});
+    }finally{if(descriptor)Object.defineProperty(globalThis,'sessionStorage',descriptor);else delete globalThis.sessionStorage;}
 });
-
-test('each stacked pane is projected at its own aspect, not the whole viewport', () => {
-    // A pane half as tall as the canvas is twice as wide relative to its height. Using the
-    // viewport aspect (or half of it) squashes the picture; this was visible on the rig.
-    const shader = FRAGMENT_SHADER;
-    const stacked = shader.slice(shader.indexOf('mode>1.5'), shader.indexOf('}else if'));
-    expect(stacked).toContain('viewport.x/(viewport.y*.5)');
-    expect(stacked).not.toContain('(viewport.x/viewport.y)*.5');
-    // The full-frame projection keeps the plain viewport aspect.
-    expect(shader.slice(shader.indexOf('}else{'))).toContain('viewport.x/viewport.y');
+test('adopting Sphere forward composes the complete rotation without jumping or adding Euler angles',()=>{
+    const f=fixture({mountHeading:false});f.viewer.setMode('sphere');f.viewer.setMount({yaw:24,pitch:12,roll:-90});
+    for(const key of ['ArrowRight','ArrowRight','ArrowUp'])f.canvas.dispatchEvent(Object.assign(new Event('keydown'),{key}));
+    const before=composeRotations(f.uniforms.mount,f.uniforms.look);
+    f.viewer.setForward();const after=composeRotations(f.uniforms.mount,f.uniforms.look);
+    before.forEach((v,i)=>expect(after[i]).toBeCloseTo(v,10));
+    expect(f.viewer.view().yaw).toBe(0);expect(f.viewer.view().pitch).toBe(0);
+    const mount=f.viewer.heading();f.viewer.setMode('rear');f.viewer.setForward();expect(f.viewer.heading()).toEqual(mount);
+    f.canvas.dispatchEvent(Object.assign(new Event('keydown'),{key:'Home'}));expect(f.viewer.heading()).toEqual({yaw:0,pitch:0,roll:0});
+    f.viewer.clearForward();expect(f.viewer.heading()).toEqual({yaw:0,pitch:0,roll:0});
 });
-
-test('forward is whatever the operator says it is, and survives a reload', async () => {
-    const { loadHeading, saveHeading } = await import('../frontend/packed-viewer.js');
-    const store = new Map();
-    const storage = { getItem: k => store.get(k) ?? null, setItem: (k, v) => store.set(k, v) };
-    // A camera mounted at an arbitrary angle has no meaningful default, so none is assumed.
-    expect(loadHeading(storage)).toEqual({ yaw: 0, pitch: 0, frontRoll: 0, rearRoll: 0 });
-    saveHeading({ yaw: 215, pitch: -12, frontRoll: 0, rearRoll: 0 }, storage);
-    expect(loadHeading(storage)).toEqual({ yaw: 215, pitch: -12, frontRoll: 0, rearRoll: 0 });
-    // Angles are normalised, because a heading is a direction and not an accumulated total.
-    saveHeading({ yaw: 400, pitch: 5 }, storage);
-    expect(loadHeading(storage).yaw).toBe(40);
-    saveHeading({ yaw: -30, pitch: 0 }, storage);
-    expect(loadHeading(storage).yaw).toBe(330);
-    // Nonsense in storage means no heading, never a tilted world the operator cannot explain.
-    for (const bad of ['{"yaw":"north"}', '{"pitch":120}', 'not json', 'null'])
-        expect(loadHeading({ getItem: () => bad, setItem() {} })).toEqual({ yaw: 0, pitch: 0, frontRoll: 0, rearRoll: 0 });
-    // Storage being unavailable is survivable: the viewer still runs, just without persistence.
-    expect(loadHeading({ getItem() { throw new Error('denied'); }, setItem() {} })).toEqual({ yaw: 0, pitch: 0, frontRoll: 0, rearRoll: 0 });
-    expect(() => saveHeading({ yaw: 1, pitch: 1 }, { setItem() { throw new Error('denied'); } })).not.toThrow();
+test('controls subscribe to wheel, keyboard, mode and mount changes and unsubscribe on disposal',()=>{
+    const f=fixture({mountHeading:false});const nodes=new Map();
+    const node=(selector,dataset={})=>{const el=Object.assign(new EventTarget(),{dataset,value:'',textContent:'',disabled:false,attrs:{},setAttribute(k,v){this.attrs[k]=v;},checkValidity(){return true;}});nodes.set(selector,[...(nodes.get(selector)??[]),el]);return el;};
+    const select=node('[data-view-select]'),range=node('[data-fov]'),output=node('[data-fov-value]'),roll=node('[data-mount]',{mount:'roll'}),forward=node('[data-forward]');
+    const unbind=bindProjectionControls({querySelectorAll:s=>nodes.get(s)??[]},f.viewer);
+    expect(range.disabled).toBe(true);expect(select.value).toBe('raw');select.value='sphere';select.dispatchEvent(new Event('change'));expect(range.disabled).toBe(false);expect(select.value).toBe('sphere');
+    range.value='105';range.dispatchEvent(new Event('input'));expect(output.textContent).toBe('105°');
+    f.canvas.dispatchEvent(Object.assign(new Event('wheel'),{deltaY:-250,clientX:1500,clientY:800}));expect(output.textContent).toBe('95°');expect(range.value).toBe('95');
+    roll.value='-90';roll.dispatchEvent(new Event('change'));expect(f.viewer.heading().roll).toBe(-90);
+    expect(forward.disabled).toBe(false);
+    f.viewer.setMode('rear');expect(select.value).toBe('rear');
+    const shown=output.textContent;unbind();f.viewer.zoom(5);expect(output.textContent).toBe(shown);
+    select.value='raw';select.dispatchEvent(new Event('change'));expect(f.viewer.view().mode).toBe('rear');
 });
-
-test('each lens rolls on its own, because a sideways mount rolls them opposite ways', async () => {
-    const { loadHeading, saveHeading, FRAGMENT_SHADER } = await import('../frontend/packed-viewer.js');
-    const store = new Map();
-    const storage = { getItem: k => store.get(k) ?? null, setItem: (k, v) => store.set(k, v) };
-    // A camera on its side: front lens rolled one way, rear the other. One shared roll fixes one
-    // and ruins the other, which is what the operator saw on the mounted rig.
-    saveHeading({ yaw: 10, pitch: -5, frontRoll: 90, rearRoll: 270 }, storage);
-    expect(loadHeading(storage)).toEqual({ yaw: 10, pitch: -5, frontRoll: 90, rearRoll: 270 });
-    // A heading saved with the old single roll keeps it as the front lens rather than being lost.
-    expect(loadHeading({ getItem: () => '{"yaw":90,"pitch":0,"roll":180}', setItem() {} })).toEqual({ yaw: 90, pitch: 0, frontRoll: 180, rearRoll: 0 });
-    expect(loadHeading({ getItem: () => '{"yaw":90,"pitch":0}', setItem() {} })).toEqual({ yaw: 90, pitch: 0, frontRoll: 0, rearRoll: 0 });
-    expect(loadHeading({ getItem: () => '{"yaw":0,"pitch":0,"frontRoll":"upside"}', setItem() {} })).toEqual({ yaw: 0, pitch: 0, frontRoll: 0, rearRoll: 0 });
-    saveHeading({ yaw: 0, pitch: 0, frontRoll: -90, rearRoll: 0 }, storage);
-    expect(loadHeading(storage).frontRoll).toBe(270);
-    // Roll is applied in each lens's own image plane, chosen by which lens the ray lands in.
-    expect(FRAGMENT_SHADER).toContain('uniform float frontRoll; uniform float rearRoll');
-    expect(FRAGMENT_SHADER).not.toContain('uniform float roll;');
-    const perLens = FRAGMENT_SHADER.match(/float lensRoll=rear\?rearRoll:frontRoll;/g) ?? [];
-    expect(perLens.length).toBe(2);   // the stacked panes and the single projected view
-});
-
-test('raw sampling is not blurred by unrelated source-UV taps', () => {
-    expect((FRAGMENT_SHADER.match(/texture2D\(source,sampleUV/g) ?? []).length).toBe(1);
-    expect(FRAGMENT_SHADER).toContain('sourceSize.x/sourceSize.y');
-});
-test('the unqualified IMU cannot change manual projection', () => {
-    const f = fixture();
+test('invalid geometry clears stale optical offsets; NaN cannot reach uniforms',()=>{
+    const f=fixture();expect(f.viewer.setLensGeometry([{cx:.25,cy:.5,radius:.24},{cx:.75,cy:.5,radius:.24}])).toBe(true);
+    expect(f.viewer.setLensGeometry([{cx:.25,cy:.5,radius:Infinity},{cx:.75,cy:.5,radius:.24}])).toBe(false);
+    f.viewer.setMount({yaw:NaN,pitch:Infinity,roll:NaN});expect(f.uniforms.mount.every(Number.isFinite)).toBe(true);
     expect(f.viewer.setCameraLevel).toBeUndefined();
-    f.viewer.setMode('front'); f.viewer.rollBy(15);
-    expect(f.uniforms.frontRoll).toBeCloseTo(Math.PI / 12);
+});
+
+test('Front/Back keep fixed FoVs while independent drag/arrows adjust their views; Sphere is separate',()=>{
+    const f=fixture();f.viewer.setMode('sphere');f.viewer.setFov(85);
+    f.canvas.dispatchEvent(Object.assign(new Event('keydown'),{key:'ArrowRight'}));
+    f.viewer.setMode('front');f.canvas.dispatchEvent(Object.assign(new Event('keydown'),{key:'ArrowDown'}));
+    expect(f.viewer.view().views.front).toEqual({yaw:0,pitch:-5,fov:100});
+    f.viewer.zoom(-100);expect(f.viewer.view().fov).toBe(100);
+    f.viewer.setMode('rear');expect(f.viewer.view().views.rear).toEqual({yaw:180,pitch:0,fov:120});
+    f.viewer.setMode('sphere');expect(f.viewer.view()).toMatchObject({yaw:5,pitch:0,fov:85});
+    f.viewer.resetView();expect(f.viewer.view()).toMatchObject({yaw:0,pitch:0,fov:90});
+});
+test('Both gestures target the selected pane; wheel cannot change preset FoVs',()=>{
+    const f=fixture();f.viewer.setMode('both');
+    const point=(type,x,y,extra={})=>f.canvas.dispatchEvent(Object.assign(new Event(type),{clientX:x,clientY:y,pointerId:1,button:0,...extra}));
+    point('wheel',2400,800,{deltaY:-250});
+    point('pointerdown',2400,800);point('pointermove',2420,810);point('pointerup',2420,810);
+    expect(f.viewer.view().views.front).toEqual({yaw:0,pitch:0,fov:100});
+    expect(f.viewer.view().views.rear).toEqual({yaw:176,pitch:2,fov:120});
+    expect(f.viewer.view().manual).toBe(true);
+    f.viewer.setMode('rear');expect(f.uniforms.look).toEqual(rotationMatrix(176,2));
+    f.viewer.resetAutoAlignment();expect(f.viewer.view().views.rear).toEqual({yaw:180,pitch:0,fov:120});
+});
+test('swap and quarter-turns compose rigidly and preserve up; source changes clear manual alignment',()=>{
+    const f=fixture();f.viewer.setMode('both');f.viewer.setMount({yaw:23,pitch:12,roll:-90});
+    const before=rotationMatrix(23,12,-90);
+    f.viewer.swapSides();const swapped=f.uniforms.mount,expected=composeRotations(before,rotationMatrix(180));
+    expected.forEach((v,i)=>expect(swapped[i]).toBeCloseTo(v,12));expect(f.viewer.view().manual).toBe(true);
+    f.viewer.swapSides();before.forEach((v,i)=>expect(f.uniforms.mount[i]).toBeCloseTo(v,12));
+    for(let i=0;i<4;i++)f.viewer.rollBy(90);before.forEach((v,i)=>expect(f.uniforms.mount[i]).toBeCloseTo(v,12));
+    f.viewer.invalidateOrientation();expect(f.viewer.view().manual).toBe(false);expect(f.viewer.heading()).toEqual({yaw:0,pitch:0,roll:0});
+});
+test('camera up automatically aligns both views, never overrides a drag, and Reset resumes latest auto',()=>{
+    const f=fixture();f.viewer.setMode('both');
+    const report=(up,t=1000)=>({profile:'x5-fisheye-56-v1',status:'ready',up,cameraTimeMs:t,alignmentTimeMs:t});
+    f.viewer.applyCameraUp(report([1,0,0]));f.uniforms.mount.slice(3,6).forEach((v,i)=>expect(v).toBeCloseTo([1,0,0][i],12));
+    expect(f.viewer.view().manual).toBe(false);expect(f.viewer.confirmOrientation).toBeUndefined();
+    f.canvas.dispatchEvent(Object.assign(new Event('keydown'),{key:'ArrowRight'}));const manual=f.viewer.heading();
+    f.viewer.applyCameraUp(report([0,1,0],2000));expect(f.viewer.heading()).toEqual(manual);
+    f.viewer.resetAutoAlignment();expect(f.viewer.heading()).toEqual({yaw:0,pitch:0,roll:0});
+    expect(f.viewer.view().views.front).toEqual({yaw:0,pitch:0,fov:100});
+    f.viewer.applyCameraUp(report([1,0,0],3000));f.viewer.applyCameraUp(null);
+    expect(f.viewer.heading()).toEqual({yaw:0,pitch:0,roll:0});expect(f.viewer.view().cameraLevel).toBe('unavailable');
+    expect(f.calls.filter(c=>c[0]==='texImage2D')).toHaveLength(1);
 });

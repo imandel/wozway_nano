@@ -1,5 +1,13 @@
 import { createPackedViewer, bindProjectionControls, projectionControls } from './packed-viewer.js';
+import { savedPreviewCalibration } from './preview-calibration.js';
 import { createSavedTimeline } from './timeline.js';
+
+export function recordingFromURL(value) {
+    try {
+        const id = new URL(value).searchParams.get('recording');
+        return /^(?:(?:preview|master)-[a-f0-9-]{36}|session-[a-f0-9]{64})$/.test(id || '') ? id : null;
+    } catch { return null; }
+}
 
 // Only server-returned same-origin library routes are eligible media/download URLs.
 export function libraryAssetURL(value, origin = window.location.origin) {
@@ -62,13 +70,19 @@ async function compatibilityRequest(url, method, key, parentSignal, timeout = 10
 function createCompatibilityPanel(root, initialRecord, key, onDetail) {
     const base = `/api/library/${encodeURIComponent(initialRecord.id)}`;
     root.className = 'preview-compatibility';
-    root.innerHTML = `<h4>Browser-compatible copy</h4><p>Explicit, bounded server conversion to packed VP8 / Opus WebM. The original MP4 is retained. One saved copy, no live-stream change. Limit: 2 GiB / 1 hour source.</p><p data-compat-status role="status"></p><button data-prepare>Prepare compatible copy</button><button data-refresh>Refresh status</button>`;
-    const status = root.querySelector('[data-compat-status]'), prepare = root.querySelector('[data-prepare]'), refresh = root.querySelector('[data-refresh]');
+    const offered = initialRecord.compatibilityRequests === true;
+    root.innerHTML = `<h4>Browser-compatible copy</h4><p>${offered
+        ? 'Explicit, bounded server conversion to packed VP8 / Opus WebM. The original MP4 is retained. One saved copy, no live-stream change. Limit: 2 GiB / 1 hour source.'
+        : 'Conversion is off: current browsers decode the original H.264 / AAC preview. Copies already prepared stay playable above.'}</p><p data-compat-status role="status"></p>${offered ? '<button data-prepare>Prepare compatible copy</button><button data-refresh>Refresh status</button>' : ''}`;
+    const status = root.querySelector('[data-compat-status]');
+    const prepare = root.querySelector('[data-prepare]') ?? { onclick: null }, refresh = root.querySelector('[data-refresh]') ?? { onclick: null };
     let record = initialRecord, disposed = false, operation = new AbortController();
     const replaceOperation = () => { operation.abort(); operation = new AbortController(); return operation.signal; };
     function render() {
         const state = record.compatibility?.status;
+        if (!offered && !state) { status.textContent = ''; return; }
         status.textContent = state ? `Compatibility copy: ${state}${record.compatibility?.phase ? ` / ${String(record.compatibility.phase).slice(0,40)}` : ''}${record.compatibility?.error ? ` · ${String(record.compatibility.error).slice(0,300)}` : ''}.` : 'Not requested. Prepare only if this browser cannot play the original.';
+        if (!offered) return;
         prepare.disabled = ['queued','running','ready'].includes(state);
         prepare.textContent = ['failed','interrupted'].includes(state) ? 'Retry compatible copy' : state === 'ready' ? 'Compatible copy ready' : 'Prepare compatible copy';
     }
@@ -140,7 +154,7 @@ export function createLibraryPanel(root, getKey) {
         cleanupPlayer(); detail.querySelector('.saved-player')?.remove();
         const section = node('section', null, 'saved-player'), video = node('video'), canvas = node('canvas');
         video.playsInline = true; video.preload = 'metadata'; video.className = 'decoder-source';
-        canvas.tabIndex = 0; canvas.setAttribute('aria-label', 'Saved preview projection. Sphere: drag / arrow keys, plus and minus to zoom.');
+        canvas.tabIndex = 0; canvas.setAttribute('aria-label', 'Saved preview projection. Front and Back start level and opposite when camera IMU is available. Drag a view or use arrows to adjust it; Both shares those adjustments. Reset views resumes auto. Sphere: drag or arrows to rotate, plus/minus to zoom, Home to reset. Raw shows the full packed source. Brackets adjust shared mount level.');
         const stage = node('div', null, 'video-stage'); stage.append(video, canvas);
         const controls = node('div', null, 'saved-controls');
         const play = node('button', 'Play / unlock audio'), mute = node('button', 'Mute'), seek = node('input'), time = node('output', '0:00'), error = node('p', '', 'playback-error');
@@ -149,11 +163,13 @@ export function createLibraryPanel(root, getKey) {
         const projectionRoot = node('div'); projectionRoot.innerHTML = projectionControls();
         const timelineRoot = node('section'); timelineRoot.setAttribute('aria-label', 'Saved preview sensor and event timeline');
         section.append(stage, controls, projectionRoot, error, timelineRoot); detail.prepend(section);
-        const timeline = createSavedTimeline({ root: timelineRoot, video, record, key: getKey(), resolveURL: libraryAssetURL });
         let renderer, unbind = () => {};
+        const timeline = createSavedTimeline({ root: timelineRoot, video, record, key: getKey(), resolveURL: libraryAssetURL,
+            onCameraUp: value => renderer?.applyCameraUp(value) });
         const controller = new AbortController(), on = (target, event, fn) => target.addEventListener(event, fn, { signal: controller.signal });
         try {
             renderer = createPackedViewer(video, canvas, { mountHeading: false, onError: text => { error.textContent = text; } });
+            renderer.applyPreviewCalibration(savedPreviewCalibration(record));
             unbind = bindProjectionControls(projectionRoot, renderer);
             if (file.projection !== 'dual-fisheye') { projectionRoot.hidden = true; error.textContent = 'Unknown projection: showing raw video only.'; }
             video.src = libraryAssetURL(file.url);
@@ -184,19 +200,22 @@ export function createLibraryPanel(root, getKey) {
                 files.replaceChildren();
                 const sorted = [...(fresh.files || [])].sort((a,b) => Number(b.id === 'compatibility') - Number(a.id === 'compatibility'));
                 for (const file of sorted) {
-                    const li = node('li'); li.append(assetLink(file), node('span', ` ${file.kind} · ${(Number(file.size)/1024**2).toFixed(1)} MiB`, 'telemetry'));
+                    const li = node('li'); li.append(assetLink(file), node('span', ` ${file.kind} · ${(Number(file.size)/1024**2).toFixed(1)} MiB${file.storage === 'r2' ? ' · R2 archive' : ''}`, 'telemetry'));
                     if (isPlayablePreview(file)) {
                         const supported = supportsPreview(file, codecProbe), button = node('button', file.id === 'compatibility' ? 'Play compatible copy' : 'Play original preview');
                         button.disabled = !supported;
                         button.onclick = () => showPlayer(file, fresh); li.append(button);
                         if (!supported) li.append(node('span', 'This browser reports no support for these video/audio codecs. Download the original or prepare a compatible copy below.', 'camera-note'));
                     } else if (file.kind === 'original') li.append(node('span', ' Original only · download for Insta360 / native tools', 'camera-note'));
+                    else if (file.kind === 'import') li.append(node('span', ` ${String(file.note || 'Uploaded original.').slice(0, 300)} Download for Insta360 / native tools.`, 'camera-note'));
                     files.append(li);
                 }
                 if (!files.childElementCount) files.append(node('li', 'No finalized files available yet.'));
             };
             renderFiles(record); detail.append(files);
-            if (record.kind === 'preview' && (record.files || []).some(f => f.id === 'video' && f.mime === 'video/mp4' && isPlayablePreview(f))) {
+            for (const note of (record.importNotes || []).slice(0, 4)) detail.append(node('p', String(note).slice(0, 300), 'camera-note'));
+            if (record.kind === 'preview' && (record.compatibilityRequests === true || record.compatibility) &&
+                (record.files || []).some(f => f.id === 'video' && f.mime === 'video/mp4' && isPlayablePreview(f))) {
                 const compatibilityRoot = node('section'); detail.append(compatibilityRoot);
                 compatibilityPanel = createCompatibilityPanel(compatibilityRoot, record, key, renderFiles);
             }
@@ -205,7 +224,7 @@ export function createLibraryPanel(root, getKey) {
                 if (session.logUrl) { const line = node('p'); line.append(assetLink({ url: `${libraryAssetURL(session.logUrl)}?download=1` }, 'Download associated sensor / event log')); detail.append(line); }
             }
             for (const preview of record.previews || []) { if (preview.id === record.id) continue; const b = node('button', `Associated preview · ${preview.status}`); b.onclick = () => void select(preview); detail.append(b); }
-            status.textContent = `Selected ${item.kind} · ${item.status}. Downloads stream directly to the browser.`;
+            status.textContent = `Selected ${record.kind} · ${record.status}. Downloads stream directly to the browser.`;
         } catch (e) { if (current === epoch && !disposed) status.textContent = e.message || 'Recording unavailable.'; }
     }
     async function refresh(offset = 0) {
@@ -230,7 +249,19 @@ export function createLibraryPanel(root, getKey) {
         } catch (e) { if (current === epoch && !disposed) status.textContent = e.message || 'Library unavailable.'; }
     }
     root.querySelector('#library-refresh').addEventListener('click', () => void refresh(), { signal: events.signal });
-    return { reset, pause() {
+    return { reset, async open(id) {
+        if(!/^(?:(?:preview|master)-[a-f0-9-]{36}|session-[a-f0-9]{64})$/.test(id || '') || disposed) return;
+        root.open = true;
+        const current = ++epoch, key = getKey();
+        if(!key) { status.textContent = 'Enter the rig key, then reopen this recording link or refresh the library.'; return; }
+        status.textContent = 'Authorizing recording…';
+        try {
+            await authorize(key,current);
+            if(current !== epoch || disposed) return;
+            await select({id,kind:id.split('-')[0],status:'loading'});
+            if(!disposed) root.scrollIntoView({block:'start'});
+        } catch(e) { if(current === epoch && !disposed) status.textContent=e.message || 'Recording unavailable.'; }
+    }, pause() {
         // Closing the drawer stops local playback/polling, not other tabs' read sessions.
         ++epoch; request?.abort(); compatibilityPanel?.dispose(); compatibilityPanel = null;
         cleanupPlayer(); detail.replaceChildren(); status.textContent = 'Select a recording to open playback.';

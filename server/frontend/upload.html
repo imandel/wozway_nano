@@ -1,0 +1,23 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="referrer" content="no-referrer"><title>Upload recordings · Wozway</title></head>
+<body class="upload-page">
+<header class="upload-header"><a href="/?view=console">Back to console</a><button id="change-key" hidden>Change rig key</button></header>
+<main>
+    <h1>Upload recordings</h1>
+    <p class="upload-intro">From your laptop straight to the private R2 archive. No phone or recording server in the file-transfer path.</p>
+    <form id="unlock"><label for="rig-key">Rig key</label><div class="upload-unlock"><input id="rig-key" type="password" autocomplete="off" required><button class="primary">Unlock uploads</button></div></form>
+    <p id="notice" role="status" aria-live="polite"></p>
+    <section aria-labelledby="select-heading">
+        <h2 id="select-heading">Choose original files</h2>
+        <p>Copy files from the SD card to your laptop first. If phone sync is running, pause it before removing the card. Uploading here does not stop phone sync or delete anything.</p>
+        <div class="upload-association"><label for="recording-id">Recording ID <span>(optional)</span></label><input id="recording-id" placeholder="Leave blank if unsure" aria-describedby="association-help"><p id="association-help">A recording UUID associates this batch with a session. It does not prove the camera finalized the recording.</p></div>
+        <div id="drop-zone"><p>Drop recording files here</p><label class="upload-file-label" for="files">or choose files from your laptop</label><input id="files" type="file" multiple accept=".insv,.lrv,.mp4,.mov,.webm,.wav" disabled><small>INSV, LRV, MP4, MOV, WebM or WAV · up to 78 GiB per file</small></div>
+        <div class="upload-actions"><button id="start" class="primary" disabled>Start upload</button><button id="pause" disabled>Pause</button><button id="clear" disabled>Clear finished</button></div>
+        <p class="upload-help">Keep this tab open and your laptop awake. After an interruption, reselect the same files to resume. Files are checksummed locally before upload; four parts upload in parallel.</p>
+        <ul id="queue" class="upload-list" aria-label="Upload queue"></ul>
+    </section>
+    <section aria-labelledby="archive-heading" class="upload-archive"><div class="upload-section-heading"><h2 id="archive-heading">Browser imports</h2><button id="refresh" disabled>Refresh</button></div><p>Completed imports appear here. Native .insv files are downloads, not browser previews. Existing phone uploads remain in the console library.</p><p id="archive-status" role="status"></p><ul id="archive" class="upload-list"></ul><button id="more" hidden>Load more</button></section>
+</main>
+<script type="module" src="/upload.js"></script>
+</body></html>

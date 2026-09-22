@@ -80,3 +80,11 @@ test('preview completion after session rollover/restart logs only to the exact d
     const restored=await restart.restore('preview-owner',next.sessionId,456);expect(restored?.streamStartTime).toBe(456);
     await expect(restart.notePreview('other-stream',old.sessionId,{type:'preview_capture',server_timestamp:4})).rejects.toThrow('unavailable');
 });
+
+test('read-only preview diagnostics retain their own source and clear on absence or disconnect',()=>{
+    const live={type:'device_state',camera:'connected',stream:'live',calibration:{offsetV1:'opaque',dstWidth:990}};
+    const d=reduceDeviceState(emptyDeviceState(),live);expect(d.calibration).toEqual(live.calibration);
+    expect(reduceDeviceState(d,{...live,calibration:undefined}).calibration).toBeNull();
+    expect(reduceDeviceState(d,{type:'device_disconnected'}).calibration).toBeNull();
+    expect(reduceDeviceState(d,{type:'camera_status',calibration:{mediaOffset:'query'}}).calibration).toEqual(live.calibration);
+});

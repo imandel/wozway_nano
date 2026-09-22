@@ -2,9 +2,10 @@
 <html lang="en">
 <head>
     <meta charset="utf-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+    <meta name="referrer" content="no-referrer">
     <title>WozWay · Wizard</title>
-    <script type="module" src="./main.js"></script>
+    <script type="module" src="./entry.js"></script>
     <link rel="stylesheet" href="wizard.css">
 </head>
 <body>
@@ -14,18 +15,20 @@
         <div class="session-bar">
             <div class="session-status"><strong id="sd-state">SD unknown</strong><span id="session-hint">Key required</span></div>
             <div class="rig-vitals"><span id="control-status" role="status">Control offline</span><span id="summary-phone-battery">Phone <span class="battery-value">—</span></span><span id="summary-camera-battery">Camera <span class="battery-value">—</span></span><span>SD <span id="sd-free">—</span></span><span id="sd-profile">—</span></div>
-            <div class="session-actions"><button id="btn-connect-camera" disabled>Connect camera</button><button id="btn-start-stream" class="primary" disabled>Start session</button><button id="btn-stop-stream" class="end-session" disabled>End session</button><button id="show-setup" aria-controls="device-details" aria-expanded="false">Setup</button></div>
+            <div class="session-actions"><button id="btn-connect-camera" disabled>Connect camera</button><button id="btn-start-stream" class="primary" disabled>Start session</button><button id="btn-stop-stream" class="end-session" disabled hidden>End session</button><button id="show-setup" aria-controls="device-details" aria-expanded="false">Setup</button></div>
         </div>
         <p id="camera-operation" role="status"></p><p id="camera-ops-error" role="alert"></p>
         <details id="device-details" class="setup-panel">
             <summary>Setup</summary>
             <div class="setup-grid">
-                <section aria-labelledby="connection-title"><h2 id="connection-title">Control</h2><label for="rig-key">Rig key</label><form id="rig-key-form" class="rig-key-row"><input id="rig-key" type="password" autocomplete="off" maxlength="512"><button id="rig-key-connect" type="submit">Connect</button></form><p class="camera-note">Tab-local key.</p></section>
-                <section aria-labelledby="camera-title"><h2 id="camera-title">Camera</h2><div class="device-status-row">USB <span id="camera-status">unknown</span></div><div class="device-status-row">Upload <span id="stream-status">unknown</span></div><pre id="camera-health">Health unknown</pre><div class="device-buttons"><button id="btn-disconnect-camera" disabled>Disconnect</button><button id="btn-shutdown-camera" disabled>Shut down</button></div>
-                    <label class="camera-label" for="recording-profile">Recording quality</label><select id="recording-profile" disabled><option value="">—</option><option value="8k30">8K 30fps · 56 GB/h</option><option value="5.7k30">5.7K 30fps · 37 GB/h</option><option value="5.7k60">5.7K 60fps · 56 GB/h</option></select>                    <h3>Card</h3><div class="device-status-row">Recordings <span id="sd-records">—</span></div><div class="device-buttons"><button id="btn-sync-recordings" disabled>Sync unarchived</button><button id="btn-delete-archived" disabled>Delete archived</button></div>
-                    <button id="btn-format-storage" class="end-session" disabled>Format card</button></section>
+                <section class="control-setup" aria-labelledby="connection-title"><h2 id="connection-title">Control</h2><label for="rig-key">Rig key</label><form id="rig-key-form" class="rig-key-row"><input id="rig-key" type="password" autocomplete="off" maxlength="512"><button id="rig-key-connect" type="submit">Connect</button></form><p class="camera-note">A ?key=… link grants rig control.</p></section>
+                <section aria-labelledby="camera-title"><h2 id="camera-title">Camera</h2><div class="device-status-row">Connection <span id="camera-status">unknown</span></div>
+                    <label class="camera-label" for="recording-profile">Recording quality</label><select id="recording-profile" disabled><option value="">—</option><option value="8k30">8K · 30 fps</option><option value="5.7k30">5.7K · 30 fps</option><option value="5.7k60">5.7K · 60 fps</option></select>
+                    <details id="camera-maintenance" class="setup-disclosure"><summary>Camera &amp; card maintenance</summary><div class="device-status-row">Upload <span id="stream-status">unknown</span></div><pre id="camera-health">Health unknown</pre><div class="device-buttons"><button id="btn-disconnect-camera" disabled>Disconnect camera</button><button id="btn-shutdown-camera" disabled>Shut down camera</button></div>
+                        <h3>SD card</h3><p id="sd-records">—</p><div class="device-buttons"><button id="btn-sync-recordings" disabled>Sync unarchived</button><button id="btn-delete-archived" disabled>Delete archived</button></div><button id="btn-format-storage" class="end-session" disabled>Format card…</button>
+                    </details></section>
                 <div id="phone-management"></div>
-                <section aria-label="Operator preferences"><div class="setting-row"><span>Units</span><button id="units-toggle" aria-label="Change sensor units">metric</button></div><details id="phrases-details"><summary>Phrases</summary><div class="phrases-content"><div class="form-group"><label for="sayings">Import .txt</label><input type="file" id="sayings" accept="text/plain,.txt"></div><div class="form-group"><label for="phrases-textarea">One per line; # section</label><textarea id="phrases-textarea" rows="5"></textarea></div><div class="button-group"><button id="reset-phrases">Clear</button><button id="apply-phrases">Save</button></div><p id="phrases-status" class="camera-note" role="status"></p></div></details></section>
+                <section aria-label="Operator preferences"><div class="setting-row"><span>Units</span><button id="units-toggle" aria-label="Change sensor units">metric</button></div><details id="phrases-details"><summary>Phrases</summary><div class="phrases-content"><div class="form-group"><label for="sayings">Import .txt</label><input type="file" id="sayings" accept="text/plain,.txt"></div><div class="form-group"><label for="phrases-textarea">One per line; # section; [tx] shortcut</label><textarea id="phrases-textarea" rows="5"></textarea><p class="camera-note">Start a line with <code>[tx]</code> to give it the shortcut <code>tx</code>. Only the phrase is spoken.</p></div><div class="button-group"><button id="reset-phrases">Clear</button><button id="clear-history">Clear spoken history</button><button id="apply-phrases">Save</button></div><p id="phrases-status" class="camera-note" role="status"></p></div></details></section>
                 <details id="media-diagnostics"><summary>Viewer diagnostics</summary><p id="viewer-stats" class="telemetry">No frames</p><p id="audio-route" class="telemetry">Mic: —</p><pre id="lens-report" class="telemetry">No lens calibration reported yet.</pre><pre id="viewer-fault-log" class="telemetry">No reception faults this session.</pre></details>
             </div>
         </details>
@@ -33,23 +36,13 @@
     <main id="workspace" tabindex="-1">
         <!-- Viewer and SD session deliberately have independent lifetimes. -->
         <section id="live-panel" aria-labelledby="live-title">
-            <div class="viewer-toolbar"><h2 id="live-title" class="sr-only">Camera view</h2><span id="viewer-state" role="status">Offline</span><span id="viewer-summary" class="telemetry">—</span><button id="viewer-toggle" title="Viewer only; SD session unchanged" disabled>Join view</button></div>
-            <div class="video-stage"><video id="video" class="decoder-source" autoplay muted playsinline aria-hidden="true"></video><canvas id="projection" tabindex="0" aria-label="Camera view. Sphere: drag or arrows to pan, plus and minus to zoom."></canvas><div id="message">No video</div></div>
-            <div class="view-controls"><div id="projection-controls"></div><div class="audio-controls"><button id="listen" aria-label="Mute incoming audio" aria-pressed="false" disabled>Mute</button></div></div>
+            <div class="viewer-toolbar"><h2 id="live-title" class="sr-only">Camera view</h2><div class="viewer-status"><span id="viewer-state" role="status">Offline</span><span id="viewer-summary" class="telemetry">—</span></div><button id="listen" aria-label="Mute incoming audio" aria-pressed="false" disabled>Mute</button><button id="viewer-toggle" title="Viewer only; SD session unchanged" disabled>Join view</button></div>
+            <div class="video-stage"><video id="video" class="decoder-source" autoplay muted playsinline aria-hidden="true"></video><canvas id="projection" tabindex="0" aria-label="Camera view. Front and Back start level and opposite when camera IMU is available. Drag a view or use arrows to adjust it; Both shares those adjustments. Reset views resumes auto. Sphere: drag or arrows to rotate, plus/minus to zoom, Home to reset. Raw shows the full packed source. Brackets adjust shared mount level."></canvas><div id="message">No video</div></div>
+            <div class="view-controls"><div id="projection-controls"></div></div>
             <p id="viewer-receive" class="viewer-receive" role="status"></p><p id="viewer-error" role="alert"></p><div id="audio-sinks" aria-hidden="true"></div>
         </section>
-        <section id="context-panel" aria-labelledby="telemetry-title">
-            <h2 id="telemetry-title" class="sr-only">Location</h2>
-            <div class="map-content"><div id="map"></div><p id="map-status" role="status">GPS —</p><button id="recenter-btn" hidden>Re-center</button></div>
-
-        </section>
-        <section id="plot-panel" aria-label="Motion sensors">
-                <div class="sensor-section"><div class="sensor-readout"><span>Speed</span><strong id="speed-value">—</strong><span id="speed-unit"></span><span id="speed-age" class="sample-age">—</span></div><div class="sensor-plot" id="speed-plot"></div></div>
-                <div class="sensor-section"><div class="sensor-readout"><span>Accel</span><strong id="accel-value">—</strong><span id="accel-unit"></span><span id="accel-age" class="sample-age">—</span></div><div class="sensor-plot" id="accel-plot"></div></div>
-            <div class="sensor-axis" role="group" aria-label="Shared sensor time axis"><span>−20 s</span><span>−10 s</span><span>now</span></div>
-        </section>
         <section id="speech-panel" aria-labelledby="speech-title">
-            <div class="speech-composer"><button id="talk" disabled aria-pressed="false">Hold to talk</button><button id="talk-lock" aria-pressed="false" disabled title="Keep the microphone on for normal conversation">Lock mic</button><h2 id="speech-title" class="sr-only">Speech</h2><form id="speech-form"><label for="chat-input" class="sr-only">Text to speak</label><div class="speech-input-row"><input type="text" id="chat-input" maxlength="2000" autocomplete="off" placeholder="Text…" aria-describedby="speech-status"><button id="speak-submit" type="submit" class="primary" disabled>Speak</button></div></form><p id="speech-status" role="status"></p></div>
+            <div class="speech-composer"><button id="talk" disabled aria-pressed="false">Hold to talk</button><button id="talk-lock" aria-pressed="false" disabled title="Keep the microphone on for normal conversation">Lock mic</button><h2 id="speech-title" class="sr-only">Speech</h2><form id="speech-form"><label for="chat-input" class="sr-only">Text to speak</label><div class="speech-input-row"><input type="text" id="chat-input" maxlength="2000" autocomplete="off" placeholder="Text…" aria-describedby="speech-status"><button id="speak-submit" type="submit" class="primary" disabled>Speak</button></div></form><div id="phrase-suggestions" class="phrase-suggestions" role="listbox" aria-label="Phrase suggestions" hidden></div><p id="speech-status" role="status"></p><p id="speech-hint" class="camera-note">Type a shortcut or any letters in order · Tab completes · ↑↓ then Enter speaks</p></div>
         </section>
         <section id="phrase-panels" aria-label="Phrases">
             <div class="phrase-column">
@@ -61,9 +54,19 @@
                 <div class="phrase-scroll" tabindex="0"><div class="button-list" id="phrase-buttons" role="group" aria-labelledby="saved-label"></div><p id="phrases-empty" class="camera-note">None · add in Setup</p></div>
             </div>
         </section>
+        <section id="context-panel" aria-labelledby="telemetry-title">
+            <h2 id="telemetry-title" class="sr-only">Location</h2>
+            <div class="map-content"><div id="map"></div><p id="map-status" role="status">GPS —</p><button id="recenter-btn" hidden>Re-center</button></div>
+        </section>
+        <section id="plot-panel" aria-label="Motion sensors">
+            <div class="sensor-section"><div class="sensor-readout"><span>Speed</span><strong id="speed-value">—</strong><span id="speed-unit"></span><span id="speed-age" class="sample-age">—</span></div><div class="sensor-plot" id="speed-plot"></div></div>
+            <div class="sensor-section"><div class="sensor-readout"><span>Accel</span><strong id="accel-value">—</strong><span id="accel-unit"></span><span id="accel-age" class="sample-age">—</span></div><div class="sensor-plot" id="accel-plot"></div></div>
+            <div class="sensor-axis" role="group" aria-label="Shared sensor time axis"><span>−20 s</span><span>−10 s</span><span>now</span></div>
+        </section>
     </main>
     <aside aria-label="Recordings">
-        <details id="recordings-panel" class="secondary-panel"><summary>Recordings</summary><div class="library-content"><div class="library-heading"><h2 id="library-title">Archive</h2><button id="library-refresh">Load recordings</button></div><p class="camera-note">Preview playback · SD originals download as .insv</p><p id="library-status" role="status">Library locked</p><div class="library-grid"><div id="library-list"></div><div id="library-detail"></div></div></div></details>
+        <details id="recordings-panel" class="secondary-panel"><summary>Recordings</summary><div class="library-content"><div class="library-heading"><h2 id="library-title">Archive</h2><a href="/upload.html">Upload from laptop</a><button id="library-refresh">Load recordings</button></div><p class="camera-note">Preview playback · SD originals download as .insv</p><p id="library-status" role="status">Library locked</p><div class="library-grid"><div id="library-list"></div><div id="library-detail"></div></div></div></details>
     </aside>
+    <footer class="console-switch"><a id="console-mode-link" href="?view=remote">Open quick remote</a></footer>
 </body>
 </html>

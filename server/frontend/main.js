@@ -1,11 +1,12 @@
 import maplibregl from 'maplibre-gl';
+import { readRigKey, saveRigKey } from './rig-key.js';
 import { createLiveViewer } from './live-viewer.js';
-import { createLibraryPanel } from './recordings.js';
+import { createLibraryPanel, recordingFromURL } from './recordings.js';
 import { createManagementPanel } from './management.js';
 import 'maplibre-gl/dist/maplibre-gl.css';
 import ReconnectingWebSocket from 'reconnecting-websocket';
 import { emptyDeviceState, reduceDeviceState } from './device-state.js';
-import { createCameraPanel } from './camera-panel.js';
+import { createCameraPanel, cameraConnectionLabel } from './camera-panel.js';
 import { createSpeechPanel } from './speech-panel.js';
 import { distance } from "@turf/distance";
 import { point } from "@turf/helpers";
@@ -70,8 +71,7 @@ let deviceState = emptyDeviceState();
 // WEBSOCKET - WIZARD CONNECTION
 // =============================================================================
 
-let rigKey = '';
-try { rigKey = sessionStorage.getItem('wozway-rig-key') || ''; } catch { /* Memory-only when storage is unavailable. */ }
+let rigKey = readRigKey(location.search);
 const sensorWs = new ReconnectingWebSocket(
     () => {
         const url = new URL(sensorServerUrl);
@@ -121,17 +121,23 @@ setupButton.onclick = () => { setup.open = !setup.open; if (setup.open) document
 setup.addEventListener('toggle', () => setupButton.setAttribute('aria-expanded', String(setup.open)));
 const archive = document.getElementById('recordings-panel');
 archive.addEventListener('toggle', () => { if (archive.open) liveViewer.pauseTalk(); else libraryPanel.pause(); });
+const linkedRecording = recordingFromURL(window.location.href);
+if (linkedRecording) void libraryPanel.open(linkedRecording);
 const rigKeyInput = document.getElementById('rig-key');
 rigKeyInput.value = rigKey;
 document.getElementById('rig-key-form').onsubmit = event => {
     event.preventDefault();
-    rigKey = rigKeyInput.value.trim();
-    try { sessionStorage.setItem('wozway-rig-key', rigKey); } catch { /* Memory-only. */ }
+    rigKey = saveRigKey(rigKeyInput.value);
+    // Switching rigs must not leave the previous rig's read session behind.
+    void fetch('/api/library/playback-session', { method: 'DELETE', credentials: 'same-origin', cache: 'no-store' }).catch(() => {});
     resetTracking(); sensorMasterId = null;
-    deviceState = emptyDeviceState(); cameraPanel.receive(null); updateDeviceStatusUI(); sensorWs.reconnect();
+    deviceState = emptyDeviceState(); cameraPanel.receive(null); liveViewer.updateDevice({ type: 'control_disconnected' }); updateDeviceStatusUI(); sensorWs.reconnect();
     void liveViewer.setKey(rigKey); libraryPanel.reset();
     setup.open = !rigKey;
-    if (rigKey) setupButton.focus();
+    if (rigKey) {
+        setupButton.focus();
+        if (linkedRecording) void libraryPanel.open(linkedRecording);
+    }
 };
 
 // Exported command functions
@@ -151,6 +157,7 @@ sensorWs.onopen = () => {
 
 sensorWs.onclose = () => {
     console.log('Wizard WebSocket closed');
+    liveViewer.updateDevice({ type: 'control_disconnected' });
     deviceState = emptyDeviceState();
     cameraPanel.receive(null);
     updateDeviceStatusUI();
@@ -182,8 +189,6 @@ function handleServerMessage(msg) {
 
         case 'camera_status':
             cameraPanel.receive(msg);
-            // The camera knows where its lens circles are; stop guessing as soon as it says.
-            liveViewer.applyLensOffset(msg.calibration?.mediaOffset ?? null);
             break;
 
         case 'device_connected':
@@ -193,9 +198,8 @@ function handleServerMessage(msg) {
             deviceState = reduceDeviceState(deviceState, msg);
             if (msg.type === 'state_snapshot') {
                 cameraPanel.receive(msg.deviceConnected ? msg.cameraStatus : null, msg.cameraStatusAgeMs);
-                liveViewer.applyLensOffset(msg.deviceConnected ? msg.cameraStatus?.calibration?.mediaOffset ?? null : null);
             }
-            else if (msg.type === 'device_connected' || msg.type === 'device_disconnected') { cameraPanel.receive(null); liveViewer.applyLensOffset(null); }
+            else if (msg.type === 'device_connected' || msg.type === 'device_disconnected') { cameraPanel.receive(null); }
             updateDeviceStatusUI();
             const masterId = (msg.type === 'state_snapshot' ? msg.deviceState : msg)?.masterRecordingId;
             if (masterId && masterId !== sensorMasterId) { resetTracking(); sensorMasterId = masterId; }
@@ -243,7 +247,7 @@ function updateDeviceStatusUI() {
 
     // Camera status
     if (cameraStatus) {
-        cameraStatus.textContent = deviceState.camera;
+        cameraStatus.textContent = cameraConnectionLabel(deviceState);
         cameraStatus.className = `status-value ${deviceState.camera}`;
     }
 
@@ -520,7 +524,7 @@ function updateGPSPosition(lng, lat, locationData) {
 // VIDEO PLAYER
 // =============================================================================
 
-window.addEventListener('DOMContentLoaded', () => {
+function initializeControls() {
     // Setup device control buttons
     document.getElementById('btn-connect-camera')?.addEventListener('click', () => {
         window.wizardCommands.connectCamera();
@@ -544,8 +548,9 @@ window.addEventListener('DOMContentLoaded', () => {
 
     // Initialize UI state
     updateDeviceStatusUI();
-
-});
+}
+if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', initializeControls, { once: true });
+else initializeControls();
 
 // =============================================================================
 // HEARTBEAT
