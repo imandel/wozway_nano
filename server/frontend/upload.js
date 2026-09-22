@@ -74,6 +74,8 @@ function add(files) {
     notice(errors.length ? errors.join(' ') : `${queue.filter(x => !x.complete).length} file(s) ready. Nothing uploads until you press Start.`, !!errors.length); controls();
 }
 $('files').onchange = () => { add($('files').files); $('files').value = ''; };
+// A phone that locks or backgrounds the tab suspends fetch; say so rather than looking stalled.
+document.addEventListener('visibilitychange', () => { if (document.hidden && running) notice('Keep this tab visible: a background tab pauses the upload. Resume if it stops.'); });
 for (const event of ['dragenter', 'dragover']) $('drop-zone').addEventListener(event, e => { e.preventDefault(); $('drop-zone').dataset.over = 'true'; });
 $('drop-zone').addEventListener('dragleave', () => { $('drop-zone').dataset.over = 'false'; });
 $('drop-zone').addEventListener('drop', e => { e.preventDefault(); $('drop-zone').dataset.over = 'false'; add(e.dataTransfer.files); });
