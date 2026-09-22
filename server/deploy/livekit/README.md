@@ -82,8 +82,9 @@ ICE candidates and cellular relay connectivity; do not advertise private/VM IPs 
 
 ## Retention, failure recovery and rollback
 
-- Journal writes use exclusive temp files, fsync, rename and directory fsync. A corrupt journal
-  fails backend startup rather than risking duplicate captures. Back it up with the preview volume.
+- Journal writes use exclusive temp files, fsync, rename and directory fsync. A corrupt optional
+  preview/compatibility journal disables that subsystem rather than authenticated control. The
+  journal is retained, not reset to risk duplicate captures. Back it up with the preview volume.
 - Start RPC timeout can mean the job exists. The durable `uncertain` intent is adopted from the
   official ListEgress request using exact generated output path, room and track IDs. If no match
   remains available, it stays uncertain for operator review; do not delete the intent and retry.

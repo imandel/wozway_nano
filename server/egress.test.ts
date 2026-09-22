@@ -106,3 +106,27 @@ test('a failed journal write cannot prevent stopping an identified optional reco
     await expect(f.capture.stop('live/stream')).rejects.toThrow('ENOSPC');
     expect(f.stops()).toBe(1);
 });
+
+test('preview optics bind only to the exact track, survive restart and remain immutable after completion',async()=>{
+    const f=await fixture();
+    const projection={version:1 as const,videoTrackId:'TR_video',streamStartTime:123,calibration:{offsetV1:'synthetic',srcWidth:1000},changed:false};
+    await f.capture.bind('live/stream',{sessionId:'session-one',streamStartTime:123,previewProjection:projection});
+    await f.capture.reconcile();let p=f.capture.list()[0]!;expect(p.previewProjection).toEqual(projection);
+    const restart=new PreviewCapture(f.root,f.root,f.services);await restart.ready;expect(restart.list()[0]!.previewProjection).toEqual(projection);
+    // Missing metadata from a starting replacement cannot erase the previous file's provenance.
+    await restart.bind('live/stream',{sessionId:'session-one',previewProjection:null});
+    expect(restart.list()[0]!.previewProjection).toEqual(projection);
+    // A different track's metadata must neither contaminate the old preview nor leak onto a third track.
+    await restart.bind('live/stream',{sessionId:'session-one',streamStartTime:456,previewProjection:{...projection,videoTrackId:'TR_video2',streamStartTime:456}});
+    expect(restart.list()[0]!.previewProjection).toEqual(projection);
+    await writeFile(join(f.root,p.output),'final');f.phone.tracks[0]!.sid='TR_video3';await restart.reconcile();
+    expect(restart.list()[1]!.previewProjection).toBeUndefined();
+    const late={...projection,videoTrackId:'TR_video3',streamStartTime:789};
+    await restart.bind('live/stream',{sessionId:'session-one',previewProjection:late});
+    expect(restart.list()[1]!.previewProjection).toEqual(late);expect(restart.list()[1]!.streamStartTime).toBe(789);
+    await restart.bind('live/stream',{sessionId:'session-one',previewProjection:{...late,calibration:{...late.calibration,srcWidth:2000}}});
+    expect(restart.list()[1]!.previewProjection?.changed).toBe(true);
+    await restart.bind('live/stream',{sessionId:'session-one',previewProjection:late});expect(restart.list()[1]!.previewProjection?.changed).toBe(true);
+    expect(restart.list()[0]!.previewProjection).toEqual(projection);
+    const restored=new PreviewCapture(f.root,f.root,f.services);await restored.ready;expect(restored.list()[1]!.previewProjection?.changed).toBe(true);
+});

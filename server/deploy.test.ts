@@ -73,6 +73,9 @@ test('the Caddy template proxies the console and denies removed media paths', as
     for (const step of ['ports:50000-50100', 'WIZARD_PUBLIC_ORIGIN', 'sslip.io', 'LIVEKIT_CONFIG',
         'wozway-preview-backend', 'caddy validate', 'route {']) expect(guide).toContain(step);
     expect(guide).toMatch(/no VPN/i);
+    // Host and Egress container paths differ; permissions alone cannot fix a host path sent to Egress.
+    expect(guide).toMatch(/^EGRESS_OUTPUT_PATH=\/out$/m);
+    expect(guide).toMatch(/apt-get install[^\n]*ffmpeg/);
     // The two failures that cost time on the real deployment are recorded, so they are not repeated.
     expect(guide).toContain("Permission denied");            // root-only bind mounts vs image entrypoints
     expect(guide).toMatch(/route.*block is the fix/);          // handle ordering vs LiveKit signalling
