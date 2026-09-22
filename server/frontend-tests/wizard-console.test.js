@@ -242,6 +242,21 @@ test('every element the console addresses exists in the page', async () => {
     }
     expect(missing).toEqual([]);
 });
+test('OpenFreeMap attribution stays available in a collapsed MapLibre control', async () => {
+    const source = await Bun.file(new URL('../frontend/main.js', import.meta.url)).text();
+    const map = source.slice(source.indexOf('const map = new maplibregl.Map({'), source.indexOf("const gpsTrail =", source.indexOf('const map = new maplibregl.Map({')));
+    expect(map).toContain("style: 'https://tiles.openfreemap.org/styles/bright'");
+    expect(map).toContain('attributionControl: { compact: true }');
+    expect(map).toContain("map.on('styledata', collapseMapAttribution)");
+    expect(map).toContain("map.on('sourcedata', collapseMapAttribution)");
+    expect(map).toContain("querySelector('.maplibregl-ctrl-attrib.maplibregl-compact')");
+    expect(map).toContain("if (!credits?.textContent.trim()) return;");
+    expect(map).toContain("classList.remove('maplibregl-compact-show')");
+    expect(map).toContain("removeAttribute('open')");
+    expect(map).toContain("map.off('styledata', collapseMapAttribution)");
+    expect(map).toContain("map.off('sourcedata', collapseMapAttribution)");
+    expect(map).not.toContain('attributionControl: false');
+});
 test('paused rendering and stale baselines never masquerade as freezes', async () => {
     const { receiveFault } = await import('../frontend/live-viewer.js');
     const at = 5_000_000;

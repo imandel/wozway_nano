@@ -326,8 +326,22 @@ const map = new maplibregl.Map({
     style: 'https://tiles.openfreemap.org/styles/bright',
     center: [0, 0],
     zoom: 1,
+    // Keep the required map credits available, but collapse the text by default to reduce clutter.
     attributionControl: { compact: true },
 });
+function collapseMapAttribution() {
+    const attribution = map.getContainer().querySelector('.maplibregl-ctrl-attrib.maplibregl-compact');
+    const credits = attribution?.querySelector('.maplibregl-ctrl-attrib-inner');
+    if (!credits?.textContent.trim()) return;
+    attribution.classList.remove('maplibregl-compact-show');
+    attribution.removeAttribute('open');
+    map.off('styledata', collapseMapAttribution);
+    map.off('sourcedata', collapseMapAttribution);
+}
+// Style data arrives after MapLibre's initial `load`, so collapse only after credits exist.
+map.on('styledata', collapseMapAttribution);
+map.on('sourcedata', collapseMapAttribution);
+collapseMapAttribution();
 
 const gpsTrail = {
     'type': 'FeatureCollection',

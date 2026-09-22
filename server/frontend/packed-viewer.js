@@ -71,7 +71,8 @@ export function createPackedViewer(video, canvas, { onFrame = () => {}, onError 
     const subscribers = new Set();
     const snapshot = () => ({ mode: state.mode, fov: VIEW_PRESETS[state.mode === 'both' ? 'front' : state.mode]?.fov ?? state.fov, frontFov: VIEW_PRESETS.front.fov, rearFov: VIEW_PRESETS.rear.fov, yaw: state.yaw, pitch: state.pitch, mount: { ...heading }, manual: state.manual, cameraLevel: upReport?.status ?? 'unavailable', alternate: autoBasis?.alternate ?? false, views: structuredClone(views), optics: state.optics });
     const changed = () => { draw(); for (const fn of subscribers) fn(snapshot()); };
-    const persist = () => { state.manual = true; changed(); };
+    // Only explicit mount edits pause auto-level; per-view navigation must not.
+    const manualAlignmentChanged = () => { state.manual = true; changed(); };
     function applyCameraUp(value) {
         const report = normalizeCameraUp(value), signature = JSON.stringify(report);
         if (signature === upSignature) return;
@@ -93,7 +94,7 @@ export function createPackedViewer(video, canvas, { onFrame = () => {}, onError 
     function resetView() { state.yaw = 0; state.pitch = 0; state.fov = 90; changed(); }
     function setMount(value) {
         for (const key of ['yaw','pitch','roll']) if (Number.isFinite(value[key])) heading[key] = key === 'pitch' ? Math.max(-90, Math.min(90, value[key])) : wrapDegrees(value[key]);
-        persist();
+        manualAlignmentChanged();
     }
     let disposed = false, callback = null, uploaded = false, dirty = true, drag = null, failed = false;
     const events = new AbortController();
@@ -153,13 +154,15 @@ export function createPackedViewer(video, canvas, { onFrame = () => {}, onError 
     listen(window, 'resize', resize);
     listen(canvas, 'webglcontextlost', e => { e.preventDefault(); failed = true; cancel(); onError('GPU context lost. Reload this page to restore projection; camera session is unaffected.'); });
     function rotateMount(rotation) {
-        Object.assign(heading, rotationAngles(composeRotations(rotationMatrix(heading.yaw, heading.pitch, heading.roll), rotation))); persist();
+        Object.assign(heading, rotationAngles(composeRotations(rotationMatrix(heading.yaw, heading.pitch, heading.roll), rotation))); manualAlignmentChanged();
     }
     function rollBy(degrees) { if (Number.isFinite(degrees) && state.mode !== 'raw') rotateMount(rotationMatrix(0, 0, degrees)); }
     function pan(dx, dy, kind = state.mode === 'both' ? activePane : state.mode) {
         const look = kind === 'sphere' ? state : views[kind];
-        if (!look) return;
-        look.yaw = wrapDegrees(look.yaw + dx); look.pitch = Math.max(-89, Math.min(89, look.pitch + dy)); persist();
+        if (!look || !Number.isFinite(dx) || !Number.isFinite(dy) || (dx === 0 && dy === 0)) return;
+        const yaw = wrapDegrees(look.yaw + dx), pitch = Math.max(-89, Math.min(89, look.pitch + dy));
+        if (yaw === look.yaw && pitch === look.pitch) return;
+        look.yaw = yaw; look.pitch = pitch; changed();
     }
     function paneAt(e) {
         const box = canvas.getBoundingClientRect();
@@ -200,15 +203,16 @@ export function createPackedViewer(video, canvas, { onFrame = () => {}, onError 
             Object.assign(heading, rotationAngles(composeRotations(rotationMatrix(heading.yaw, heading.pitch, heading.roll), rotationMatrix(state.yaw, state.pitch))));
             state.yaw = 0; state.pitch = 0;
             Object.assign(views.front,VIEW_PRESETS.front); Object.assign(views.rear,VIEW_PRESETS.rear);
-            persist(); return { ...heading };
+            manualAlignmentChanged(); return { ...heading };
         },
-        clearForward() { Object.assign(heading, NO_HEADING()); state.yaw = 0; state.pitch = 0; persist(); },
+        clearForward() { Object.assign(heading, NO_HEADING()); state.yaw = 0; state.pitch = 0; manualAlignmentChanged(); },
         setMount, rollBy,
         swapSides() {
+            // Exchange look directions, not the shared mount; keep each pane's fixed FoV.
             const front = {...views.front}, rear = {...views.rear};
-            Object.assign(views.front,{yaw:wrapDegrees(rear.yaw-180),pitch:rear.pitch});
-            Object.assign(views.rear,{yaw:wrapDegrees(front.yaw+180),pitch:front.pitch});
-            rotateMount(rotationMatrix(180));
+            Object.assign(views.front,{yaw:rear.yaw,pitch:rear.pitch});
+            Object.assign(views.rear,{yaw:front.yaw,pitch:front.pitch});
+            changed();
         },
         applyCameraUp, resetAutoAlignment,
         invalidateOrientation() { upReport = null; autoBasis = null; upSignature = ''; resetAutoAlignment(); },
@@ -262,9 +266,9 @@ export function bindProjectionControls(root, viewer) {
         root.querySelectorAll('[data-mount]').forEach(el => { el.value = String(Math.round(state.mount[el.dataset.mount] * 10) / 10); });
         root.querySelectorAll('[data-roll]').forEach(el => { el.disabled = state.mode === 'raw'; });
         root.querySelectorAll('[data-forward]').forEach(el => { el.disabled = state.mode !== 'sphere'; });
-        const level = state.manual ? 'Manual view · reset in Adjust view' : ({ ready: 'Camera level: auto', moving: 'Camera level: held during motion', waiting: 'Camera level: waiting for a quiet hold', stale: 'Camera level: stale', invalid: 'Camera level: invalid IMU', unsupported: 'Camera level: unsupported profile', unavailable: 'Camera level: unavailable' }[state.cameraLevel]);
+        const level = state.manual ? 'Manual alignment · use Reset views for auto' : ({ ready: 'Camera level: auto', moving: 'Camera level: held during motion', waiting: 'Camera level: waiting for a quiet hold', stale: 'Camera level: stale', invalid: 'Camera level: invalid IMU', unsupported: 'Camera level: unsupported profile', unavailable: 'Camera level: unavailable' }[state.cameraLevel]);
         root.querySelectorAll('[data-level]').forEach(el => { el.textContent = level + (!state.manual && state.alternate ? ' · side-axis fallback' : ''); });
-        root.querySelectorAll('[data-mount-note]').forEach(el => { el.textContent = 'Drag to look around. Reset views restores camera level. Front and Back are interchangeable; auto level is setup alignment, not stabilization.'; });
+        root.querySelectorAll('[data-mount-note]').forEach(el => { el.textContent = 'Drag or swap views without disabling auto level. Reset views uses the latest camera level, when available. Front and Back are interchangeable; auto level is setup alignment, not stabilization.'; });
         root.querySelectorAll('[data-optics]').forEach(el => { el.textContent = state.optics; });
     }) ?? (() => {});
     return () => { events.abort(); unsubscribe(); };
@@ -274,5 +278,5 @@ export function projectionControls() {
     <details class="projection-adjustments"><summary>Adjust view</summary><div class="projection-adjustment-content"><p data-mount-note></p><div class="mount-actions"><button data-reset-auto title="Restore camera-derived level and opposite default views">Reset views</button><button data-swap-sides>Swap front / back</button></div>
     <div class="projection-sphere-tools" data-sphere-tools hidden><label class="projection-fov">Zoom <input data-fov type="range" min="35" max="120" step="1" value="90" aria-label="Sphere horizontal field of view"><output data-fov-value>90°</output></label><button data-reset-view>Reset Sphere</button></div>
     <details class="projection-alignment"><summary>Manual alignment</summary><div class="mount-actions"><button data-roll="-90" disabled>Rotate −90°</button><button data-roll="90" disabled>Rotate +90°</button><button data-roll="-1" disabled>Level −1°</button><button data-roll="1" disabled>Level +1°</button></div>
-    <div class="mount-fields">${['yaw','pitch','roll'].map(k => `<label>${k[0].toUpperCase()+k.slice(1)} <input data-mount="${k}" type="number" min="${k==='pitch'?-90:-180}" max="${k==='pitch'?90:180}" step="any" value="0">°</label>`).join('')}</div><div class="mount-actions"><button data-forward disabled title="Use this Sphere direction as the shared reference for both views">Use view as front</button><button data-reset-mount>Zero manual alignment</button></div><p>Only affects this viewer and source, not the recording.</p></details><p class="projection-optics" data-optics></p></div></details></div><p class="projection-level" data-level role="status">Camera level: unavailable</p>`;
+    <div class="mount-fields">${['yaw','pitch','roll'].map(k => `<label>${k[0].toUpperCase()+k.slice(1)} <input data-mount="${k}" type="number" min="${k==='pitch'?-90:-180}" max="${k==='pitch'?90:180}" step="any" value="0">°</label>`).join('')}</div><div class="mount-actions"><button data-forward disabled title="Use this Sphere direction as the shared reference for both views">Use view as front</button><button data-reset-mount>Zero manual alignment</button></div><p>Manual alignment pauses auto level until Reset views. Only affects this viewer and source, not the recording.</p></details><p class="projection-optics" data-optics></p></div></details></div><p class="projection-level" data-level role="status">Camera level: unavailable</p>`;
 }
