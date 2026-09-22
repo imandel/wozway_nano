@@ -84,6 +84,8 @@ export class CompatibilityCopies {
         const next = this.writes.catch(()=>{}).then(()=>atomicJson(join(this.root,'compatibility-journal.json'),{version:1,jobs:this.jobs}));
         this.writes = next; return next;
     }
+    /** A conversion queued or running: its output would be lost if the server were deleted now. */
+    get busy() { return this.jobs.some(j => j.status === "queued" || j.status === "running"); }
     status(id: string) {
         const job = this.jobs.find(j=>j.id===id); if (!job) return null;
         const {output,temporary,attempt,...publicJob} = job;

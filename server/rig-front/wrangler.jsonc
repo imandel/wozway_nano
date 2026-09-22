@@ -1,0 +1,27 @@
+// Front for the rig's public address. See server/rig-front/worker.js and docs/deploy/rig-server.md.
+// Secrets (wrangler secret put): RIG_KEY, LINODE_TOKEN, CF_DNS_TOKEN, ARCHIVE_TOKEN, ORIGIN_CERT, ORIGIN_KEY.
+// Everything below is an identifier or public key, not a secret.
+{
+  "name": "wozway-front",
+  "main": "worker.js",
+  "compatibility_date": "2026-09-01",
+  "account_id": "b43193ff696d5d7ed4757f6de948692f",
+  "routes": [{ "pattern": "wozway.farlab.me", "custom_domain": true }],
+  "triggers": { "crons": ["*/10 * * * *"] },
+  "r2_buckets": [{ "binding": "RELEASES", "bucket_name": "wozway-releases" }],
+  "vars": {
+    "RIG_REGIONS": {
+      "us": { "name": "US East · Newark", "label": "wozway-rig-us", "host": "rig.farlab.me", "region": "us-east" },
+      "jp": { "name": "Japan · Tokyo", "label": "wozway-rig-jp", "host": "rig-jp.farlab.me", "region": "jp-tyo-3" }
+    },
+    "PUBLIC_ORIGIN": "https://wozway.farlab.me",
+    "ARCHIVE_URL": "https://wozway-recordings.fmzgm.workers.dev",
+    "ZONE_ID": "11d1fb260f59f590acf066a16d1229a8",
+    "PLAN": "g6-standard-4",
+    "IMAGE": "linode/ubuntu24.04",
+    "FIREWALL_ID": "233448185",
+    "SSH_PUBKEY": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAILyctlsEoPyI1FtFSooma39Cy8i51aUZ/sUrP7LAKlQ/ wozway-operator",
+    "IDLE_STOP_MINUTES": "60"
+  },
+  "observability": { "enabled": true }
+}

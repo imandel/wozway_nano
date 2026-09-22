@@ -8,6 +8,37 @@ in `nyc3`, with subsequent changes recorded below. Where the first attempt faile
 and the fix are recorded rather than smoothed over. The result was a browser joining the SFU over
 the public internet with ICE `connected`, 22 ms RTT, on a UDP host candidate.
 
+## The original droplet is gone — 2026-11-28
+
+DigitalOcean terminated the account for an unpaid balance and **permanently deleted the droplet**
+`wozway-rig` (`174.138.77.90`). Earlier warning: a DigitalOcean `power_off` at 2026-10-14 10:21
+UTC, which was misread at the time as not billing-related and simply powered back on.
+The Cloudflare R2 archive (separate account) survived: 27 laptop-imported originals and the
+mirrored live previews. Every session log, label and journal on the droplet was lost.
+
+A rebuilt host follows this guide, then **restores from R2 before starting the backend** — see
+[Restoring onto a new server](r2-recordings.md#restoring-onto-a-new-server). New hosts back up their
+own records automatically. Secrets are not in R2: generate new ones (section 4), set a new Worker
+`ARCHIVE_TOKEN`, point the phone at the new origin and update the Worker's `UPLOAD_ORIGIN`.
+Put billing on a payment method that will not lapse; the archive is now the only copy of most data.
+
+### Rebuild checklist (decided 2026-11-28; superseded the same day by [rig-server.md](rig-server.md): servers are now created on demand on Linode through the Cloudflare front at wozway.farlab.me)
+
+- **Hostname, not IP.** US host: `wozway.farlab.me`; a Japan host: `wozway-jp.farlab.me` (Tokyo region;
+  DigitalOcean has none — Vultr/Akamai/Lightsail do). `farlab.me` uses Namecheap BasicDNS; its apex
+  and `www` point at an existing AWS site and its MX/SPF do email forwarding. **Add only an A record for
+  the new host; do not change nameservers or other records.** Caddy obtains the certificate for that
+  name (use it instead of the sslip.io host in sections 0 and 8). **The domain expires 2027-01-21:
+  enable auto-renew** — a lapsed domain takes the rig offline exactly like a lapsed server.
+- Already done: Worker accepts both hostnames as upload origins; new archive token set; both secrets
+  in the operator Mac's Keychain (see `r2-recordings.md`). Store the new host's LiveKit key/secret and
+  Redis password there too when generating them in section 4.
+- Keep the existing rig key (the phone and Worker already use it); only the phone's server URL changes.
+- Before starting the backend: `bun tools/r2-restore.ts --dry-run`, then for real.
+- Install phone v71 (direct-to-R2 phone logs and SD sync, TTS engine recovery) with the guarded
+  updater, then point it at `wss://<host>`.
+- Add an uptime check on `https://<host>/health` and provider billing alerts.
+
 ## Current deployment amendment — 2026-09-20
 
 The phone now runs same-signer **v62**, installed with `adb install -r`; settings and the recording
@@ -494,3 +525,47 @@ Source files are under local `docs/quickstart*`; the published snapshot/checksum
 All public files matched source checksums. Backend/phone/camera state was untouched.
 Preserve `dist/guide` across frontend replacements, or copy these documentation assets back after
 a clean Vite build (which empties `dist`).
+
+## Both-view auto-level navigation fix — 2026-09-23
+
+The browser fix is **deployed**. Dragging/arrows and Swap no longer pause automatic camera level;
+explicit manual mount edits still hold until Reset views. A late valid estimate preserves the
+chosen per-pane look offsets. The camera's initial quiet-window requirement and source/freshness
+checks are unchanged; this is not a fix for missing IMU data or camera capture/temperature faults.
+
+This was a static-only release: four new hashed JavaScript assets, then atomic `dist/index.html`
+replacement. Existing assets, `upload.html` and `dist/guide` were retained. Backend PID/start time,
+master manifests, Egress journal and offline-preview catalog were unchanged. No backend, Caddy,
+container or phone restart/update, camera command, session change or forced viewer reload occurred.
+One existing viewer could continue using its old assets; reload the page to adopt the fix. There
+were no phone media tracks or active Egress jobs. Stale phone state was **not** treated as verified
+camera idle or SD finalization.
+
+Release/source snapshot and rollback:
+`/srv/wozway-preview/deployments/both-auto-level-20260923T034758Z/`.
+`rollback/dist/index.html` restores the old entry atomically; its hashed assets remain available.
+The authoritative frontend source/package/lock snapshot is under `staged/`. The live backend/source
+tree was not replaced: a later host build must use this snapshot (including the previously deployed
+offline-library UI), not blindly rebuild the older `server/frontend` directory.
+
+Validation: rebuilding the previous frontend reproduced all 15 deployed files byte-for-byte before
+applying only the renderer change. 293 local tests, typecheck and production-origin build passed;
+26 renderer tests also passed on the host. All 15 new-build public files matched SHA-256 checksums;
+health and authenticated library checks passed, both offline previews remained, and anonymous
+private API requests returned 401. Public Chromium console/remote checks passed at 1440/390px;
+the actual served minified renderer passed synthetic-video late-level, navigation, manual-override
+and Reset checks. No real camera, recording or audible-acceptance claim is implied.
+
+## Map attribution declutter — 2026-09-23
+
+The OpenFreeMap / OpenMapTiles / OpenStreetMap credits remain available in MapLibre's attribution
+control; they are **not removed**. The map now collapses the text after provider credits load,
+showing a compact 24px attribution button by default. Clicking it reveals the full credit. This keeps
+the map/data attribution available while removing its expanded text from the test console's default
+view. Existing hashed assets were retained; only new console chunks and `dist/index.html` were
+installed atomically. No service or phone was restarted.
+
+Validation: 294 local tests, typecheck and build passed; the focused console suite also passed on
+the host. Desktop 1440 and narrow 390 Chromium checks confirmed a 24×24 collapsed control, exact
+OpenFreeMap/OpenMapTiles/OpenStreetMap credit on expansion, no horizontal overflow and no runtime
+errors. Attribution labels, links and provider configuration were unchanged.

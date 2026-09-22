@@ -47,6 +47,8 @@ export class MasterArchive {
     private noteTails = new Map<string, Promise<void>>();
     private notesPending = 0;
     private root: Promise<string>;
+    /** A phone upload to this server is in progress. */
+    get active() { return this.busy.size > 0; }
     constructor(directory: string, private r2?: R2Archive | null) {
         this.root = mkdir(resolve(directory), { recursive: true, mode: 0o700 }).then(() => realpath(resolve(directory)));
     }

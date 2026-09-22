@@ -26,11 +26,13 @@ import type {
 } from './types';
 import { mkdir, exists, readdir, readFile } from 'fs/promises';
 import { Sessions, appendSessionLog } from './sessions';
-import { r2FromEnv } from './r2-archive';
+import { archiveConfigMessage, r2FromEnv } from './r2-archive';
 import { DiagnosticsLog } from './diagnostics';
 import { SessionPurpose, validPurpose } from './session-purpose';
 import { importsFromEnv } from './r2-imports';
 import { mirrorPreviews, previewKey, pruneLocalPreviews } from './r2-previews';
+import { StateBackup, backupRootsFromEnv } from './r2-backup';
+import { RigLifecycle } from './rig-lifecycle';
 import { validCommandAction, validateCommand, validateDeviceState, validateSensorData, validateSpeechEvent, validStreamId } from './validation';
 import { join, resolve } from 'path';
 
@@ -502,6 +504,11 @@ function handleWizardMessage(ws: any, connInfo: ConnectionInfo, data: any): void
     // Commands - forward to device
     if (validateCommand(data)) {
         console.log(`Command: ${data.action}${data.text ? ` "${data.text}"` : ''} (wizard #${connInfo.connectionId}, connected ${Math.round((Date.now() - connInfo.connectedAt.getTime()) / 1000)}s ago)`);
+        lifecycle.touch();
+        if (data.action === 'start_stream' && lifecycle.stopping()) {
+            sendMessage(ws, { type: 'error', message: 'This server is being stopped. Start it again from wozway.farlab.me, then start the session.', timestamp: Date.now() });
+            return;
+        }
 
         const command: Command = { type: 'command', action: data.action,
             ...(data.action === 'speak' ? { text: data.text } : {}),
@@ -546,23 +553,51 @@ const diagnostics = new DiagnosticsLog(config.recordingsPath, sharedSecret);
 const sessionPurpose = new SessionPurpose(config.recordingsPath);
 const library = new RecordingLibrary(config.recordingsPath, Bun.env.MASTER_RECORDINGS_PATH ?? join(config.recordingsPath, 'masters'), previewRoot, capture, sharedSecret, Bun.env.WIZARD_PUBLIC_ORIGIN, compatibility, r2Archive, importsFromEnv(Bun.env), sessionPurpose);
 // Durable multipart progress survives restart; active previews are never touched.
-let r2MirrorBusy = false;
-const r2MirrorTimer = r2Archive ? setInterval(async () => {
-    if(r2MirrorBusy || !capture)return;
-    r2MirrorBusy=true;
-    try {
-        const previews=capture.list();
-        await mirrorPreviews(r2Archive,previewRoot,previews);
-        // Local previews become a cache only after a verified archive copy and the retention window.
-        const retentionMs=Math.max(0,Number(Bun.env.PREVIEW_LOCAL_RETENTION_HOURS ?? 24))*3600_000;
-        const removed=await pruneLocalPreviews(r2Archive,previewRoot,previews,
-            {retentionMs,busy:id=>['queued','running'].includes(compatibility?.status(id)?.status ?? '')});
-        if(removed.length)console.log(`Local preview cache released for ${removed.length} archived preview(s)`);
-    }
-    catch { console.warn('R2 preview mirror pending; local originals retained for retry'); }
-    finally { r2MirrorBusy=false; }
-},60_000) : null;
+// One mirror at a time: the timer and a stop request share this chain.
+let mirrorChain: Promise<void> = Promise.resolve();
+const mirrorNow = () => mirrorChain = mirrorChain.catch(() => {}).then(async () => {
+    if (!r2Archive || !capture) return;
+    const previews = capture.list();
+    await mirrorPreviews(r2Archive, previewRoot, previews);
+    // Local previews become a cache only after a verified archive copy and the retention window.
+    const retentionMs = Math.max(0, Number(Bun.env.PREVIEW_LOCAL_RETENTION_HOURS ?? 24)) * 3600_000;
+    const removed = await pruneLocalPreviews(r2Archive, previewRoot, previews,
+        { retentionMs, busy: id => ['queued', 'running'].includes(compatibility?.status(id)?.status ?? '') });
+    if (removed.length) console.log(`Local preview cache released for ${removed.length} archived preview(s)`);
+});
+const r2MirrorTimer = r2Archive ? setInterval(() => { mirrorNow().catch(() => console.warn('R2 preview mirror pending; local originals retained for retry')); }, 60_000) : null;
 r2MirrorTimer?.unref();
+
+// Session logs, diagnostics and records exist only on this disk unless copied off it (2026-11: a
+// deleted droplet took every session log with it). Recordings themselves are archived above.
+const stateBackup = r2Archive ? new StateBackup(r2Archive, backupRootsFromEnv(Bun.env), Bun.env.R2_ARCHIVE_STATE!) : null;
+if (!stateBackup) console.warn('R2 archive not configured: session logs, records and recordings are NOT copied off this server');
+let backupProblem = '';
+const runBackup = async () => {
+    if (!stateBackup) return;
+    try {
+        const { failures } = await stateBackup.run();
+        const problem = failures.map(f => `${f.file}: ${f.error}`).join('; ').slice(0, 600);
+        if (problem && problem !== backupProblem) console.warn(`R2 backup incomplete; local files kept and retried: ${problem}`);
+        if (!problem && backupProblem) console.log('R2 backup caught up');
+        backupProblem = problem;
+    } catch (error) { console.warn('R2 backup pass failed; retrying next interval:', error); }
+};
+void runBackup();
+setInterval(runBackup, 60_000).unref();
+
+// Servers are created for sessions and deleted afterwards (by the Cloudflare front). Deletion first
+// asks here whether everything is in R2; idle time drives automatic stop.
+const lifecycle = new RigLifecycle({
+    activeSessions: () => streamSessions.size,
+    previews: () => capture?.list() ?? [],
+    previewRoot,
+    previewArchived: async id => !!(await r2Archive?.reference(previewKey(id))),
+    mirror: () => mirrorNow(),
+    backup: () => stateBackup ? stateBackup.run() : Promise.resolve(null),
+    compatibilityBusy: () => compatibility?.busy ?? false,
+    mastersActive: () => masterArchive.active,
+});
 
 const server = Bun.serve<WebSocketData, {}>({
     hostname: Bun.env.WIZARD_SERVER_HOST ?? '0.0.0.0',
@@ -607,7 +642,9 @@ const server = Bun.serve<WebSocketData, {}>({
             try { await capture.webhook(req,webhookReceiver); return new Response('OK',{headers:{'Cache-Control':'no-store'}}); }
             catch(e:any) { previewFailure(e); return Response.json({error:e instanceof HttpError ? e.message : 'Preview reconciliation failed'}, {status:e instanceof HttpError ? e.status : 503,headers:{'Cache-Control':'no-store'}}); }
         }
-        if (url.pathname === '/api/library' || url.pathname.startsWith('/api/library/')) return library.handle(req);
+        if (url.pathname === '/api/rig/lifecycle' && req.method === 'GET') return Response.json(lifecycle.status());
+        if (url.pathname === '/api/rig/drain' && req.method === 'POST') return Response.json(await lifecycle.drain());
+        if (url.pathname === '/api/library' || url.pathname.startsWith('/api/library/')) { lifecycle.touch(); return library.handle(req); }
         if (url.pathname === '/api/diagnostics') return diagnostics.handle(req);
         if (url.pathname.startsWith('/api/device/releases/')) return deviceRelease(req,Bun.env.DEVICE_RELEASES_PATH,sharedSecret);
 
@@ -680,7 +717,7 @@ const server = Bun.serve<WebSocketData, {}>({
 
         // Status
         if (url.pathname === "/status") {
-            const status: any = { connections: [], sessions: [] };
+            const status: any = { connections: [], sessions: [], backup: stateBackup?.status() ?? { configured: false } };
 
             connections.forEach((info) => {
                 status.connections.push({
@@ -757,6 +794,10 @@ const server = Bun.serve<WebSocketData, {}>({
                         connection_id: connectionId,
                     });
                 }
+
+                // The phone archives its own session logs and SD originals directly to R2.
+                const archiveConfig = archiveConfigMessage(Bun.env);
+                if (archiveConfig) sendMessage(ws, archiveConfig as any);
 
                 // Notify wizards
                 broadcastToWizards(streamId, {
@@ -895,6 +936,7 @@ for (const signal of ['SIGINT', 'SIGTERM'] as const) process.on(signal, async ()
     await Promise.race([viewerFaults.flush(), Bun.sleep(2000)]);
     await Promise.race([sessions.flush(), Bun.sleep(3000)]);
     await Promise.race([masterArchive.flush(), Bun.sleep(2000)]);
+    await Promise.race([runBackup(), Bun.sleep(10_000)]); // last log lines, e.g. session_end
     process.exit(0);
 });
 
