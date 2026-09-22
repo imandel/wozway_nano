@@ -66,3 +66,9 @@ test('master completion waits for remote verification, removes only staging, lib
  expect((await library.handle(new Request(url))).status).toBe(401);
  const response=await library.handle(new Request(url,{headers:{Authorization:'Bearer rig-reader',Range:'bytes=0-5'}}));expect(response.status).toBe(206);expect(await response.text()).toBe('camera');
 });
+test('the phone is told only a clean HTTPS gateway origin', async () => {
+    const { archiveConfigMessage } = await import('./r2-archive');
+    expect(archiveConfigMessage({ R2_ARCHIVE_URL: 'https://wozway-recordings.example.workers.dev' })).toEqual({ type: 'archive_config', url: 'https://wozway-recordings.example.workers.dev' });
+    for (const bad of [undefined, 'http://plain.example', 'https://user:pw@x.example', 'https://x.example/path', 'not a url'])
+        expect(archiveConfigMessage({ R2_ARCHIVE_URL: bad })).toBeNull();
+});

@@ -2,7 +2,9 @@ import { basename } from 'node:path';
 import type { RemoteAsset } from './r2-archive';
 
 /** A laptop-uploaded original. Filename equality is the only link; it is not capture provenance. */
-export interface ImportReceipt { id: string; name: string; size: number; sha256: string; recordingId: string | null; completedAt: number }
+export interface ImportReceipt { id: string; name: string; size: number; sha256: string; recordingId: string | null; completedAt: number; uploader?: 'browser' | 'phone' }
+/** The rig phone's own session log: one file per service run within an SD recording. */
+export const PHONE_LOG = /^phone-log_([a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12})_\d{13}\.jsonl$/;
 export interface ImportMatch { receipt: ImportReceipt; remote: RemoteAsset; declared: boolean }
 
 export function importKey(receipt: ImportReceipt) { return `wozway/masters/imports/${receipt.id}/${receipt.name.replace(/[^A-Za-z0-9_.-]/g, '_')}`; }
@@ -43,6 +45,11 @@ export class BrowserImports {
             .catch(e => { if (this.cached) return this.cached.value; throw e; })
             .finally(() => { this.inflight = null; });
         return this.inflight;
+    }
+    /** Phone logs the phone itself declared for this recording, oldest part first. Errors propagate. */
+    async phoneLogs(recordingId: string): Promise<ImportReceipt[]> {
+        return (await this.list()).filter(r => r.uploader === 'phone' && r.recordingId === recordingId && PHONE_LOG.exec(r.name)?.[1] === recordingId)
+            .sort((a, b) => a.name.localeCompare(b.name));
     }
     /**
      * Same camera filename, and no contradicting operator-declared recording. Several distinct

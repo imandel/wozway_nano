@@ -1,4 +1,4 @@
-# `:wozway` — thin app shell
+# `:wozway` â thin app shell
 
 The only app module. Application ID remains `com.wozway.app`; same-signer
 `adb install -r` preserves app data and preferences. The vendor-demo modules are removed.
@@ -64,15 +64,15 @@ whole-file SHA-256, without staging a full master on the phone.
 **Hardware verification (2026-09-16, Pixel 9a / X5):** corrected APK installed with `adb install -r`;
 existing finalized journal retained through update and reboot. Android quality selection exercised
 and restored to 8K30. SD was confirmed before publication; the viewer received both fisheyes at
-1280×640/~30 fps in the initial sample. Explicit End released media before owned SD finalization.
-A forced local SFU outage produced live → reconnecting → live while retaining the **same** SD
+1280Ã640/~30 fps in the initial sample. Explicit End released media before owned SD finalization.
+A forced local SFU outage produced live â reconnecting â live while retaining the **same** SD
 recording. A separate publication startup failure also retained SD until explicit End.
 
 Android sync correctly refused an active VPN. After explicitly pausing Tailscale, the local Sync
 button copied **five masters / 2,590,774,983 bytes**. Pause at 281,018,368 committed bytes and resume
 of a 1,489,293,661-byte file passed. All five whole-file SHA-256 values were independently checked
 on the archive; all originals remained in the camera inventory. Pending sync reached zero. Both
-3840×3840 HEVC lens tracks and stereo 48-kHz AAC were present; a complete two-lens decode of one
+3840Ã3840 HEVC lens tracks and stereo 48-kHz AAC were present; a complete two-lens decode of one
 21-second master passed. The prior HTTP framing failure was resolved by closing every source socket,
 not reusing surplus response bytes. Protocol errors are sanitized.
 
@@ -124,7 +124,7 @@ The same owner covers wake, USB startup and cleanup. Disconnect/Stop service can
 and suppresses late USB auto-connect persistently; explicit Connect re-arms it. The wake change
 added no recording or power-off operation; idle-only shutdown is now a separate command below. [SDK details and hardware evidence](../camera/README.md#x5-wake--usb-connection).
 
-Verified 2026-09-16 after `adb install -r`: dashboard wake → USB connection in **13.6 s**, full camera
+Verified 2026-09-16 after `adb install -r`: dashboard wake â USB connection in **13.6 s**, full camera
 identity validated, no advertiser remaining, no duplicate USB owner. **56 JVM tests** and
 camera/app lint passed. Hardware Stop-during-wake remains untested; cancellation/late callbacks
 are covered by JVM tests. Preview/audio acceptance remains separate.
@@ -138,7 +138,7 @@ the local **Shut down camera (idle only)** button, or the debug receiver's same 
 - Checks fresh identity/power/storage and capture-idle state, stops and joins media, checks again,
   then sends the SDK shutdown command. Recording, saving, unknown status or failed cleanup refuse
   power-off. No implicit stop-recording and no force flag.
-- Reports `shutting_down → shutdown` only after USB disappearance and successful SDK release.
+- Reports `shutting_down â shutdown` only after USB disappearance and successful SDK release.
   Pre-command refusals report an error while retaining the connection; uncertain post-command
   outcomes are failures, not success. [Safety details](../camera/README.md#guarded-camera-shutdown).
 - The phone service/control WS remains running. Auto-attach is suppressed until accepted explicit
@@ -151,14 +151,24 @@ No physical shutdown/wake cycle yet: the phone was charging on AC, with no camer
 
 ## Sensors and speech
 
-`Sensors` emits `sensor_update` with IMU (accel/gyro/mag) at 20 Hz — the previous app sent one
-message per sensor event, ~150/s — and GPS at 1 Hz when granted. `Speech` emits `speech_event`
+`Sensors` emits `sensor_update` with IMU (accel/gyro/mag) at 20 Hz â the previous app sent one
+message per sensor event, ~150/s â and GPS at 1 Hz when granted. `Speech` emits `speech_event`
 (`started`/`done`/`error`). TTS now respects the selected media volume, including mute; it no
 longer silently raises it to 80%. Remote `set_volume` changes only Android's media stream, not
 alarm/ringer/DND or Bluetooth communication volume.
 
+**TTS engine recovery (v70).** On 2026-10-14 the Play Store updated Google's speech engine in the
+middle of a drive. Android stopped the engine mid-phrase; that phrase never finished and every later
+phrase failed instantly until the service restarted, because a `TextToSpeech` does not reconnect
+itself. `Speech` now replaces the engine when it refuses a phrase and retries that phrase once.
+Phrases sent while an engine initializes wait for it (previously they failed instantly); an engine
+that has not initialized within 10 s is abandoned. A phrase lost with the old engine, or one that
+still cannot be spoken, reports `error` instead of staying silent. A phrase replaced by a newer one
+(`QUEUE_FLUSH`) reports nothing, as before. `SpeechTest` covers the recorded failure with a fake
+engine; Android's engine binding itself is not exercised by JVM tests.
+
 GPS: Android 14+ only allows the `location` foreground-service type from an eligible state
-(visible activity, device owner, …). The app therefore requests **background location ("Allow all
+(visible activity, device owner, â¦). The app therefore requests **background location ("Allow all
 the time")**, which lets GPS run regardless of the service type; the location type is still used
 when permitted. Without the background grant a true background start reports `GPS: pending`.
 Verified: cold background start with the screen off (process killed, started by ADB broadcast)
@@ -170,6 +180,12 @@ delivered IMU 20 Hz + GPS 1 Hz + camera connected; TTS events verified over the 
 `adb shell dpm set-device-owner com.wozway.app/.DeviceAdmin`. No factory reset is needed: remove the
 Google account, run the command, add the account back. It unlocks remote reboot, silent updates and
 permission grants; `clearDeviceOwnerApp()` reverses it. The rig phone was provisioned this way on 2026-09-15 and runs without any Google account, so Play-distributed apps (Tailscale, WebView, TTS engine) must be updated by sideloading.
+
+**Correction (2026-10-14):** having no account did not stop Play updates. After the phone had been
+off for weeks, the Play Store updated ~30 preinstalled Google apps (including the TTS engine) during
+a session. The Play Store is now disabled on the rig phone: `adb shell pm disable-user --user 0
+com.android.vending` (undo with `adb shell pm enable com.android.vending`). Update Google apps
+deliberately, while idle. Android OS updates are separate and were not changed.
 
 ## Setup and guarded phone management (2026-09-16 implementation)
 
@@ -194,7 +210,7 @@ Authenticated control commands use exact top-level fields; extra fields/coercion
 {"type":"command","action":"update_app","releaseId":"operator_staged_release_60"}
 ```
 
-- `set_volume`: device owner required, integer 0–100, media stream only, Android min/max enforced;
+- `set_volume`: device owner required, integer 0â100, media stream only, Android min/max enforced;
   fixed-volume devices refuse. No bypass of safe-volume, DND or audio-focus policies.
 - `collect_diagnostics`: sends a bounded `<64 KiB` `type: diagnostics` message on the existing
   authenticated control connection. It contains allowlisted phases, version/device-owner status,
@@ -225,11 +241,11 @@ Authenticated control commands use exact top-level fields; extra fields/coercion
 
 Only the configured backend origin is used, with `Authorization: Bearer <rig key>`:
 
-- `GET /api/device/releases/{releaseId}` → exactly `releaseId`, `packageName`, integer
+- `GET /api/device/releases/{releaseId}` â exactly `releaseId`, `packageName`, integer
   `versionCode`, integer `sizeBytes`, 64-hex `sha256`.
-- `GET /api/device/releases/{releaseId}/apk` → APK bytes. Release IDs are
+- `GET /api/device/releases/{releaseId}/apk` â APK bytes. Release IDs are
   `[A-Za-z0-9_-]{1,80}`; there are no caller-selected URLs and **no redirects**.
-- Metadata ≤8 KiB; APK 1–256 MiB with exact length and SHA-256. Validate archive package is our
+- Metadata â¤8 KiB; APK 1â256 MiB with exact length and SHA-256. Validate archive package is our
   own `com.wozway.app`, version matches metadata and strictly increases, and the APK's current
   signing-certificate set exactly equals the **installed app's** set. Signer rotation is not
   implicitly trusted. Revalidate before own-package `PackageInstaller` commit.
@@ -249,7 +265,7 @@ configuration fails closed. Provide `WOZWAY_KEYSTORE`, `WOZWAY_STORE_PASSWORD`, 
 Do not save secret values in shell history or this repository. No credentials are bundled.
 The keystore must itself use an **absolute path outside the working copy**, checked both lexically
 and after symlink resolution; relative/in-repo keystore paths are refused for signed releases.
-`WOZWAY_VERSION_CODE` optionally supplies a release version ≥60 (default **61**); the device still
+`WOZWAY_VERSION_CODE` optionally supplies a release version â¥60 (default **61**); the device still
 requires it to be greater than its installed version. This task only builds; no deployment.
 
 ### Local validation and remaining gates
@@ -275,13 +291,13 @@ inputs refused as intended; no trusted release key was supplied and no signed-in
 
 ### OTA replacement reporting follow-up
 
-Before PackageInstaller commit, one atomic ≤4 KiB record in app-private **no-backup** storage saves
+Before PackageInstaller commit, one atomic â¤4 KiB record in app-private **no-backup** storage saves
 nonce, installer session ID, own package, expected version, installed signer SHA-256 pins, creation
 time and bounded report bookkeeping. It contains no keys, server URL or capture authority.
 Callbacks must match nonce **and** session ID. A callback status alone never qualifies success:
 `completed/installed_verified` requires the currently installed own package, exact expected
-version and exact current signer set. Pending session → `accepted/install_pending`; absent or
-ambiguous outcome → `accepted/install_outcome_unknown`; installation rejection → `failed`.
+version and exact current signer set. Pending session â `accepted/install_pending`; absent or
+ambiguous outcome â `accepted/install_outcome_unknown`; installation rejection â `failed`.
 Intents older than 24 hours (or future-dated) cannot qualify a later installation as completed.
 
 `MY_PACKAGE_REPLACED` and matching installer callbacks reconcile in the new process. With no
@@ -295,7 +311,7 @@ erase evidence or claim dashboard delivery. Network-unavailable reports remain b
 
 **Migration caveat:** an older v60 updater cannot retroactively write this intent. Updating that
 binary directly to v61 reports `accepted/install_outcome_unknown_no_intent`, not fabricated
-completion. For the parent's positive 60→61 OTA gate, build outputs include a same-version v60
+completion. For the parent's positive 60â61 OTA gate, build outputs include a same-version v60
 baseline containing this persistence fix and a v61 target:
 
 - `build/outputs/ota/wozway-baseline60-debug.apk`
@@ -352,3 +368,44 @@ camera is not recording; normal update safety checks must not be bypassed silent
 Unit tests and a successful build are not physical fault qualification. Camera-only unplug/return,
 repeated chatter, screen-off recovery, End/Disconnect during retry, wrong serial, and a longer actual-
 rig recording remain required. See the [incident record](../../docs/migration/session-drop-2026-09-21.md).
+
+## Phone session log and direct R2 archiving â v71 (2026-11-28, built, not installed)
+
+After DigitalOcean deleted the droplet (and every server-side session log with it), the phone keeps
+and archives its own data. Built and tested; not yet on the rig phone. APK:
+`~/.local/share/wozway-tests/data-safety-20261128/wozway-v71-data-safety.apk`
+(SHA-256 `49e8669e427daf2f9125e926af9f427dde668e6388314cff357f64caf42fd1e6`). Also contains the v70 TTS
+engine recovery.
+
+- **`PhoneSessionLogs`**: while an SD recording is owned, every `sensor_update`/`speech_event` the
+  phone produces is appended to `files/session-logs/open/phone-log_<recording>_<opened ms>.jsonl`, with
+  phone wall time, `elapsedRealtimeNanos` and `sent` (whether the control socket accepted it â not
+  server receipt), plus control-connection and session-phase markers. Buffered, flushed every second.
+  The part closes (`ready/`) when the recording ends; a service restart closes the old part and starts
+  a new one. Writing stops with a marker below 512 MB free storage. Uploaded parts move to `archived/`
+  and are deleted 30 days later; unuploaded parts are never deleted.
+- **`ArchiveUploader`**: client for the gateway's import protocol (same as `/upload.html`). One read
+  for per-part SHA-256, then only parts R2 lacks; renews the hour-long upload capability with the rig
+  key; confirms an identical file already uploaded from a laptop instead of re-sending; refuses to send
+  bytes that no longer match their checksum. The gateway origin comes from the server's
+  `archive_config` message and is stored in prefs.
+- **`MasterIngest`** now uploads SD originals straight to R2 (no server staging, no server disk limit).
+  The camera-read checksum manifest is saved per file, so an interruption does not re-read the card.
+  Synced receipts are per archive origin.
+- **Automatic sync** (`AutoSync`, switch on the phone screen, default on): every minute, starts the same
+  guarded sync when the session workflow is idle and media released, at least 10 min after the last
+  session, the camera connected with fresh IDLE health, nothing owned or mid-transition, the phone
+  charging, the network unmetered, and finalized unarchived recordings are still on the card.
+  Historical "uncertain" journal entries do not block it (they would have, permanently, on the rig
+  phone — caught in a pre-install audit). Recordings whose files are gone from the card are skipped
+  and counted, not retried forever. Phone-log uploads wait until no session is running. Failures back off 5 min â 2 h. An automatic sync stops on a
+  metered network. **Start session pauses an automatic sync and starts** (it waits up to 20 s for the
+  pause); a manual sync still requires Pause sync, as before.
+- The phone screen shows phone-log and SD-archive status.
+
+Validation: 265 JVM tests (camera, media, app) including new `ArchiveUploaderTest` (a Kotlin model of
+the gateway protocol: multi-part, resume after a dropped link, expired capability, laptop duplicate,
+changed source, bad receipt, safety checks, the gateway's import-id formula), `PhoneSessionLogsTest`
+(no logging outside a recording, sent/unsent samples, restart parts, stray closing â which caught a real
+bug â low storage, upload/prune), and `AutoSyncTest`; media/app lint 0 errors. Server side: 306 tests.
+**Not yet exercised on the phone, camera or real Wi-Fi/cellular transitions.**

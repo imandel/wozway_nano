@@ -96,7 +96,7 @@ test('unsupported preview codecs stay distinct from read-session expiry, includi
 test('timeline integration preserves the same packed renderer and uses safe log URLs without query credentials',async()=>{
     const source=await Bun.file(new URL('../frontend/recordings.js',import.meta.url)).text();
     expect(source).toContain('createPackedViewer(video, canvas');expect(source).toContain('bindProjectionControls(projectionRoot, renderer)');
-    expect(source).toContain('showPlayer(file, record)');expect(source).toContain('resolveURL: libraryAssetURL');expect(source).toContain('timeline.dispose()');
+    expect(source).toContain('showPlayer(file, record)');expect(source).toContain('resolveURL: libraryAssetURL');expect(source).toContain('timeline?.dispose()');
     const timeline=await Bun.file(new URL('../frontend/timeline.js',import.meta.url)).text();
     expect(timeline).toContain('Authorization: `Bearer ${key}`');expect(timeline).not.toContain('response.text()');expect(timeline).not.toContain('response.blob()');
     expect(libraryAssetURL('/api/library/record/files/log','https://rig.invalid')).toBe('/api/library/record/files/log');

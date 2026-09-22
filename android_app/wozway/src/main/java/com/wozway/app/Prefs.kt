@@ -40,6 +40,24 @@ object Prefs {
             .putString(CAMERA_SERIAL, config.serial).putString(STREAM_PATH, config.streamPath).commit()) { "Configuration could not be saved" }
     }
 
+    /** The R2 gateway origin, learned from the rig server; lets the phone archive even while the server is down. */
+    fun archiveUrl(context: Context): String? = archiveOrigin(prefs(context).getString("pref_archive_url", null))
+    fun setArchiveUrl(context: Context, url: String): Boolean {
+        val origin = archiveOrigin(url) ?: return false
+        if (origin == archiveUrl(context)) return true
+        return prefs(context).edit().putString("pref_archive_url", origin).commit()
+    }
+    /** A bare HTTPS origin (no credentials, path, query or fragment), normalized; otherwise null. */
+    fun archiveOrigin(raw: String?): String? {
+        val uri = runCatching { java.net.URI(raw?.trim() ?: return null) }.getOrNull() ?: return null
+        if (uri.scheme != "https" || uri.host.isNullOrEmpty() || uri.rawUserInfo != null || uri.rawQuery != null || uri.rawFragment != null ||
+            !(uri.rawPath.isNullOrEmpty() || uri.rawPath == "/")) return null
+        return "https://${uri.host.lowercase()}${if (uri.port in listOf(-1, 443)) "" else ":${uri.port}"}"
+    }
+    /** Upload finalized SD originals on their own when idle on unmetered Wi-Fi. On by default. */
+    fun autoSync(context: Context) = prefs(context).getBoolean("pref_auto_sync", true)
+    fun setAutoSync(context: Context, enabled: Boolean) = prefs(context).edit().putBoolean("pref_auto_sync", enabled).apply()
+
     fun audioRoute(context: Context) = prefs(context).getString("pref_audio_route", "auto") ?: "auto"
     fun setAudioRoute(context: Context, route: String) {
         require(route in listOf("auto", "phone", "bluetooth"))

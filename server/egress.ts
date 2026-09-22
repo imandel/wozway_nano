@@ -24,7 +24,7 @@ export interface EgressServices {
 }
 const terminal = (p: Preview) => ['complete','failed'].includes(p.status);
 const sid = (v: unknown): v is string => typeof v === 'string' && /^[A-Za-z0-9_-]{1,128}$/.test(v);
-function validPreview(p: any) {
+export function validPreview(p: any) {
     return p && /^preview-[a-f0-9-]{36}$/.test(p.id) && p.output === `files/${p.id}.mp4` && validStreamId(p.streamId) &&
         [p.roomSid,p.participantSid,p.videoTrackId,p.audioTrackId].every(sid) &&
         ['starting','active','ending','complete','failed','uncertain'].includes(p.status) &&

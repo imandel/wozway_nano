@@ -32,6 +32,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.flow.first
 import org.json.JSONArray
@@ -95,6 +96,9 @@ class WozwayService : Service() {
         val cameraOperations: StateFlow<String> = mutableOperations.asStateFlow()
         private val mutableSession = MutableStateFlow(SessionWorkflow.State())
         val session: StateFlow<SessionWorkflow.State> = mutableSession.asStateFlow()
+        private val mutableArchiving = MutableStateFlow("")
+        /** Phone session log and automatic archive status, for the local screen. */
+        val archiving: StateFlow<String> = mutableArchiving.asStateFlow()
 
         fun start(context: Context) {
             if (instance?.shuttingDown == true || (instance == null && configurationBoundary.isHeld())) return
@@ -212,7 +216,7 @@ class WozwayService : Service() {
             if (::operations.isInitialized && it.startedAt != previous.startedAt) it.startedAt?.let(operations::linkPublication)
             reportState()
         } }
-        operations = CameraOperations(this, scope, owner, { streaming.state.value }, streaming::requireReleased, ::sendToControl)
+        operations = CameraOperations(this, scope, owner, { streaming.state.value }, streaming::requireReleased, ::sendToControl, ::unmeteredNetwork)
         workflow = SessionWorkflow(scope,
             { streaming.requireReleased(); enterMicrophoneForeground() }, operations::prepareSession, streaming::start,
             { streaming.stop() }, streaming::stopAndRequireReleased, operations::endSession,
@@ -224,8 +228,9 @@ class WozwayService : Service() {
         scope.launch { operations.state.collect { mutableOperations.value = it } }
         mutableRunning.value = true
         startControl()
-        speech = Speech(this, ::sendToControl)
-        sensors = Sensors(this, ::sendToControl)
+        speech = Speech(this, ::report)
+        sensors = Sensors(this, ::report)
+        startArchiving()
         startDiscontinuityWatch()
         androidx.core.content.ContextCompat.registerReceiver(this, usbPresenceReceiver, android.content.IntentFilter().apply {
             addAction(android.hardware.usb.UsbManager.ACTION_USB_DEVICE_ATTACHED)
@@ -275,6 +280,90 @@ class WozwayService : Service() {
     }
 
     private fun sendToControl(message: JSONObject) { control?.send(message) }
+    /** Sensor samples and speech events: also kept on the phone during an SD recording. */
+    private fun report(message: JSONObject) { phoneLogs.record(message, control?.send(message) == true) }
+
+    private val phoneLogs by lazy {
+        PhoneSessionLogs(File(filesDir, "session-logs"), header = {
+            JSONObject().put("app_version_code", runCatching { packageManager.getPackageInfo(packageName, 0).longVersionCode }.getOrDefault(-1L))
+                .put("device", "${Build.MANUFACTURER} ${Build.MODEL}")
+                .put("android_sdk", Build.VERSION.SDK_INT).put("time_zone", java.util.TimeZone.getDefault().id)
+                .put("stream_path", Prefs.streamPath(this))
+        }, elapsedNanos = android.os.SystemClock::elapsedRealtimeNanos)
+    }
+    private val archiveClient by lazy { archiveUploadClient() }
+    private fun archiveUploader(): ArchiveUploader? {
+        val origin = Prefs.archiveUrl(this) ?: return null
+        val key = Prefs.sharedSecret(this) ?: return null
+        return ArchiveUploader(OkHttpArchive(origin, archiveClient), key)
+    }
+    @Volatile private var phoneLogStatus = ""
+    @Volatile private var syncStatus = ""
+    private fun publishArchiving() { mutableArchiving.value = listOf(phoneLogStatus, syncStatus).filter { it.isNotEmpty() }.joinToString("\n") }
+    private fun unmeteredNetwork(): Boolean {
+        val connectivity = getSystemService(ConnectivityManager::class.java)
+        val caps = connectivity.getNetworkCapabilities(connectivity.activeNetwork) ?: return false
+        // No VALIDATED requirement: a VPN may never report it; a failed upload just backs off.
+        return caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED)
+    }
+    private var autoSyncFailures = 0
+    @Volatile private var autoSyncRetryAt = 0L
+
+    /**
+     * Phone logs: written every second, uploaded once closed. SD originals: started automatically only
+     * when everything is idle on unmetered Wi-Fi; any session request takes precedence.
+     */
+    private fun startArchiving() {
+        scope.launch { operations.ownedRecording.collect { if (it.known) phoneLogs.recordingChanged(it.id) } }
+        scope.launch { mutableControl.collect { phoneLogs.note("control_${it.name.lowercase()}") } }
+        scope.launch { workflow.state.collect { phoneLogs.note("session_${it.phase}") } }
+        scope.launch { while (isActive) { delay(1_000); phoneLogs.flush() } }
+        val upload = PhoneLogUpload(phoneLogs) { archiveUploader() }
+        scope.launch(Dispatchers.IO) {
+            while (isActive) {
+                delay(60_000)
+                // Never compete with live video for the uplink: logs wait until the session is over.
+                if (workflow.state.value.phase == "idle" && streaming.state.value.stream in listOf("idle", "error")) upload.run()
+                phoneLogStatus = "Phone log: ${upload.lastError ?: phoneLogs.summary()}"; publishArchiving()
+            }
+        }
+        scope.launch {
+            var wasRunning = false
+            var lastSessionAt = System.currentTimeMillis() // a fresh service start counts as just after a session
+            while (isActive) {
+                delay(60_000)
+                val now = System.currentTimeMillis()
+                if (workflow.state.value.phase != "idle" || operations.ownedRecording.value.id != null) lastSessionAt = now
+                val running = operations.syncRunning()
+                if (wasRunning && !running) {
+                    // An automatic attempt ended: back off after a failure, start over after success.
+                    // A pause (Start session) is not a failure; that path already set its own retry time.
+                    when (operations.lastIngestPhase()) {
+                        "error" -> { autoSyncFailures++; autoSyncRetryAt = maxOf(autoSyncRetryAt, now + AutoSync.retryDelayMs(autoSyncFailures)) }
+                        "complete" -> autoSyncFailures = 0
+                    }
+                }
+                val facts = AutoSync.Facts(enabled = Prefs.autoSync(this@WozwayService),
+                    rigIdle = !shuttingDown && !disconnecting && !management.isHeld() && workflow.state.value.phase == "idle" &&
+                        runCatching { streaming.requireReleased(); true }.getOrDefault(false),
+                    cameraIdle = operations.cameraIdleForSync(), pending = operations.autoSyncCandidates(),
+                    archiveConfigured = Prefs.archiveUrl(this@WozwayService) != null && Prefs.sharedSecret(this@WozwayService) != null,
+                    unmetered = unmeteredNetwork(), charging = getSystemService(BatteryManager::class.java).isCharging,
+                    msSinceSession = now - lastSessionAt, now = now, retryAt = autoSyncRetryAt)
+                wasRunning = (running && operations.autoSyncRunning) || (AutoSync.shouldStart(facts) && operations.startAutoSync().also {
+                    if (it) diagnostics.add("auto_sync_started")
+                })
+                val pending = operations.pendingSyncCount()
+                syncStatus = "SD originals: $pending not yet in R2" + when {
+                    pending == 0 -> ""
+                    operations.syncRunning() -> if (operations.autoSyncRunning) " · uploading automatically" else " · syncing"
+                    facts.pending < pending -> " · ${pending - facts.pending} no longer on the card"
+                    else -> " · ${AutoSync.waitingFor(facts)}"
+                }
+                publishArchiving()
+            }
+        }
+    }
 
     private var locationForeground = false
     private var microphoneForeground = false
@@ -333,7 +422,8 @@ class WozwayService : Service() {
         val uri = runCatching { java.net.URI(url) }.getOrNull() ?: return
         val debug = applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE != 0
         if (uri.rawUserInfo != null || uri.host == null || uri.scheme !in (if (debug) listOf("ws", "wss") else listOf("wss"))) return
-        val client = ControlClient(scope, url, onCommand = { handle(it, CommandSource.DASHBOARD) }, onConnected = { reportState(); operations.connected(); reportStoredUpdate() }, sharedSecret = key)
+        val client = ControlClient(scope, url, onCommand = { handle(it, CommandSource.DASHBOARD) }, onConnected = { reportState(); operations.connected(); reportStoredUpdate() }, sharedSecret = key,
+            onArchiveConfig = { if (!Prefs.setArchiveUrl(this, it)) Log.w(TAG, "Ignoring invalid archive origin") })
         control = client
         scope.launch { client.state.collect { mutableControl.value = it } }
         client.start()
@@ -421,8 +511,20 @@ class WozwayService : Service() {
                 }
             }
             Command.StartStream -> if (!disconnecting) {
-                if (owner.state.value.operation == "sync_recordings") operations.reject("Pause sync before starting a session")
-                else if (!workflow.start()) operations.reject("Session already starting, ending or publishing")
+                when (AutoSync.startDecision(owner.state.value.operation, operations.autoSyncRunning)) {
+                    AutoSync.StartDecision.REFUSE_MANUAL_SYNC -> operations.reject("Pause sync before starting a session")
+                    AutoSync.StartDecision.START -> if (!workflow.start()) operations.reject("Session already starting, ending or publishing")
+                    AutoSync.StartDecision.PAUSE_AUTO_SYNC_FIRST -> {
+                        // A background upload never blocks a session: pause it (progress is kept in R2), then start.
+                        operations.cancelSync(); diagnostics.add("auto_sync_yielded")
+                        autoSyncRetryAt = System.currentTimeMillis() + 30 * 60_000L
+                        scope.launch {
+                            val cleared = withTimeoutOrNull(20_000) { owner.state.first { it.operation != "sync_recordings" } } != null
+                            if (!cleared) operations.reject("Automatic sync did not pause in time; try Start again")
+                            else if (!workflow.start()) operations.reject("Session already starting, ending or publishing")
+                        }
+                    }
+                }
             }
             Command.StopStream -> if (!disconnecting) workflow.end()
             is Command.Speak -> speech?.speak(command.text)
@@ -673,8 +775,8 @@ class WozwayService : Service() {
                 installing = false; installToken = null
                 management.leave()
                 if (!shuttingDown) {
-                    if (speech == null) speech = Speech(this@WozwayService, ::sendToControl)
-                    if (sensors == null) sensors = Sensors(this@WozwayService, ::sendToControl)
+                    if (speech == null) speech = Speech(this@WozwayService, ::report)
+                    if (sensors == null) sensors = Sensors(this@WozwayService, ::report)
                     enterForeground()
                 }
             }
@@ -771,6 +873,7 @@ class WozwayService : Service() {
         if (instance === this) instance = null
         sensors?.stop(); sensors = null
         speech?.shutdown(); speech = null
+        phoneLogs.close() // the part stays open/; the next service run closes or continues the recording
         control?.stop(); control = null
         mutableControl.value = ControlClient.State.STOPPED
         streaming.stop()

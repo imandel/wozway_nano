@@ -6,7 +6,7 @@ import { HttpError } from './masters';
 
 export interface RemoteAsset { key: string; size: number; sha256: string }
 export function validRemote(v: any): v is RemoteAsset {
-    return v && typeof v.key === 'string' && v.key.length <= 400 && /^wozway\/(masters|previews)\/[A-Za-z0-9_./-]+$/.test(v.key) &&
+    return v && typeof v.key === 'string' && v.key.length <= 400 && /^wozway\/(masters|previews|logs|state)\/[A-Za-z0-9_./-]+$/.test(v.key) &&
         v.key.split('/').every((x: string) => x && x !== '.' && x !== '..') && Number.isSafeInteger(v.size) && v.size > 0 && /^[a-f0-9]{64}$/.test(v.sha256);
 }
 const hash = (v: string | Uint8Array) => createHash('sha256').update(v).digest('hex');
@@ -32,7 +32,11 @@ export class R2Archive {
         if (!r.ok || Number(r.headers.get('content-length')) !== ref.size || r.headers.get('x-content-sha256') !== ref.sha256) throw new HttpError(502, 'R2 verification failed; local original retained');
         return true;
     }
-    async upload(root: string, path: string, key: string, mime: string, expectedHash?: string): Promise<RemoteAsset> {
+    /**
+     * `keepReceipt: false` is for many small one-off objects (backup segments) whose caller keeps its
+     * own record: the resumable progress journal still exists during the upload, then is removed.
+     */
+    async upload(root: string, path: string, key: string, mime: string, expectedHash?: string, options: { keepReceipt?: boolean } = {}): Promise<RemoteAsset> {
         if (this.busy.has(key)) throw new HttpError(409, 'R2 upload already running');
         this.busy.add(key);
         let fd: Awaited<ReturnType<typeof safeFile>>['fd'] | undefined;
@@ -48,7 +52,7 @@ export class R2Archive {
             if (!validRemote(ref) || expectedHash && ref.sha256 !== expectedHash) throw new HttpError(422,'Archive source checksum mismatch');
             await mkdir(this.root,{recursive:true,mode:0o700});
             const stateName = `${hash(key)}.json`;
-            const commit = () => atomicJson(join(this.root,stateName),{ref,complete:true});
+            const commit = () => options.keepReceipt === false ? rm(join(this.root,stateName),{force:true}) : atomicJson(join(this.root,stateName),{ref,complete:true});
             if(await this.remoteMatches(ref)){await commit();return ref;}
             let progress: any;
             try { progress = await readJson(this.root,stateName); } catch(e:any) { if(e.code!=='ENOENT')throw e; }
@@ -111,6 +115,29 @@ export class R2Archive {
         await rename(temporary, target);
         return { path: target, size: written };
     }
+    /** Every object under a prefix. Needs the archive writer token; the rig key cannot enumerate. */
+    async *list(prefix: string): AsyncGenerator<{ key: string; size: number; sha256: string | null }> {
+        let cursor = '';
+        for (let page = 0; page < 100_000; page++) {
+            const u = new URL(`${this.endpoint}/v1/list`); u.searchParams.set('prefix', prefix); if (cursor) u.searchParams.set('cursor', cursor);
+            const r = await this.call(u.toString());
+            if (!r.ok) { await r.body?.cancel(); throw new HttpError(502, 'R2 listing unavailable'); }
+            const v: any = await r.json();
+            if (!Array.isArray(v.objects) || (v.cursor !== null && typeof v.cursor !== 'string')) throw new Error('Invalid R2 listing');
+            for (const o of v.objects) yield { key: String(o.key), size: Number(o.size), sha256: typeof o.sha256 === 'string' ? o.sha256 : null };
+            if (!v.cursor) return;
+            cursor = v.cursor;
+        }
+        throw new Error('R2 listing did not terminate');
+    }
+    /** Record an object already verified in the archive (restore), so library reads find it again. */
+    async adopt(ref: RemoteAsset): Promise<boolean> {
+        if (!validRemote(ref)) throw new HttpError(409, 'Invalid remote archive metadata');
+        if (await this.reference(ref.key)) return false;
+        await mkdir(this.root, { recursive: true, mode: 0o700 });
+        await atomicJson(join(this.root, `${hash(ref.key)}.json`), { ref, complete: true });
+        return true;
+    }
     async reference(key: string): Promise<RemoteAsset | null> {
         try { const v=await readJson(this.root,`${hash(key)}.json`); return v.complete&&validRemote(v.ref)&&v.ref.key===key?v.ref:null; }
         catch(e:any){if(e.code==='ENOENT')return null;throw e;}
@@ -125,6 +152,18 @@ export class R2Archive {
         if(new URL(req.url).searchParams.get('download')==='1')out.set('Content-Disposition',`attachment; filename="${filename.replace(/[^a-zA-Z0-9_.-]/g,'_')}"`);
         return new Response(req.method==='HEAD'?null:r.body,{status:r.status,headers:out});
     }
+}
+/**
+ * Sent to the rig phone when it connects, so it can archive its own session logs and SD originals
+ * straight to the gateway even while this server is down. The gateway origin is not a secret.
+ */
+export function archiveConfigMessage(env: Record<string,string|undefined>) {
+    if (!env.R2_ARCHIVE_URL) return null;
+    try {
+        const u = new URL(env.R2_ARCHIVE_URL);
+        if (u.protocol !== 'https:' || u.username || u.password || u.search || u.hash || u.pathname !== '/') return null;
+        return { type: 'archive_config' as const, url: u.origin };
+    } catch { return null; }
 }
 export function r2FromEnv(env: Record<string,string|undefined>) {
     if(!env.R2_ARCHIVE_URL && !env.R2_ARCHIVE_TOKEN)return null;

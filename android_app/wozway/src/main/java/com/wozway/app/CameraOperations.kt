@@ -12,7 +12,15 @@ import java.io.File
 /** Thin command adapter. All SDK work, including ingest, runs on the existing camera owner. */
 class CameraOperations(private val context: Context, private val scope: CoroutineScope,
     private val owner: CameraConnectionOwner, private val stream: () -> Streaming.State,
-    private val requireMediaReleased: () -> Unit, private val send: (JSONObject) -> Unit) {
+    private val requireMediaReleased: () -> Unit, private val send: (JSONObject) -> Unit,
+    private val unmetered: () -> Boolean = { false }) {
+    /** The owned SD recording, once the journal is known; before that the phone log must not guess. */
+    data class OwnedRecording(val known: Boolean, val id: String?)
+    private val owned = MutableStateFlow(OwnedRecording(false, null))
+    val ownedRecording = owned.asStateFlow()
+    /** True while a sync this phone started on its own is running; Start session pauses it. */
+    @Volatile var autoSyncRunning = false
+        private set
     @Volatile private var book: MasterRecordingController? = null
     private val ingest = MasterIngest(context)
     @Volatile private var inventory: JSONObject? = null
@@ -28,7 +36,7 @@ class CameraOperations(private val context: Context, private val scope: Coroutin
             try {
                 val b = MasterRecordingController(RecordingJournal(File(context.filesDir, "master-journal")), Prefs.expectedCameraSerial(context))
                 book = b; error = null
-                b.state.collect { publish() }
+                b.state.collect { owned.value = OwnedRecording(true, it.ownedId); publish() }
             } catch (e: Exception) { error = "Recording journal unavailable; SD operations disabled: ${e.message}"; publish() }
         }
         scope.launch { ingest.state.collect { publish() } }
@@ -112,19 +120,43 @@ class CameraOperations(private val context: Context, private val scope: Coroutin
     fun linkPublication(wallMs: Long) {
         owner.execute("link_publication") { book?.linkPublication(wallMs) }
     }
+    /** Receipts are per archive: a recording counts as archived only where the phone verified it. */
     private fun pending(): List<MasterRecording> {
-        val base = Prefs.httpBase(context)
+        val archive = Prefs.archiveUrl(context)
         return book?.state?.value?.recordings.orEmpty().filter { it.phase == "finalized" && it.serial == Prefs.expectedCameraSerial(context) &&
-            (base == null || !Prefs.masterSynced(context, base, it.id)) }
+            (archive == null || !Prefs.masterSynced(context, archive, it.id)) }
     }
+    fun pendingSyncCount() = pending().size
+    /** Finalized recordings whose files were not on the card at the last sync; automatic sync skips them. */
+    @Volatile private var notOnCard: Set<String> = emptySet()
+    fun autoSyncCandidates() = pending().count { it.id !in notOnCard }
+    fun lastIngestPhase() = ingest.state.value.phase
+    fun syncRunning() = owner.state.value.operation == "sync_recordings"
+    fun cancelSync() = owner.cancelOperation("sync_recordings")
+    /**
+     * Connected, nothing running, fresh IDLE capture, nothing owned, no recording mid-transition.
+     * Historical "uncertain" journal entries do not block reading finalized files (the manual sync
+     * never required that either); they still block phone updates and reboots.
+     */
+    fun cameraIdleForSync(): Boolean {
+        val b = book?.state?.value ?: return false
+        val h = b.health ?: return false
+        return b.ownedId == null && b.error == null && b.recordings.none { it.phase in listOf("preparing", "recording", "stopping") } &&
+            owner.state.value.phase == CameraConnectionOwner.Phase.CONNECTED && owner.state.value.operation == null &&
+            h.capture == CaptureState.IDLE && System.currentTimeMillis() - h.sampledAt in 0..14_999
+    }
+    /** Starts the same guarded sync as the operator's button, marked automatic: unmetered network only. */
+    fun startAutoSync(): Boolean = handle(Command.SyncRecordings, auto = true)
     @Synchronized fun connected() { sentRecords.clear(); publish() }
     @Synchronized fun reject(message: String) { error = message; publish() }
     private companion object { const val TRANSIENT_REFUSAL = ": camera disconnected or busy" }
     private fun idleMedia() = requireMediaReleased()
-    fun handle(command: Command) {
+    /** [auto] marks a sync the phone started itself (unmetered network only). True when accepted. */
+    fun handle(command: Command, auto: Boolean = false): Boolean {
         if (command == Command.CancelIngest) {
-            if (!owner.cancelOperation("sync_recordings")) reject("No sync is running")
-            return
+            val cancelled = owner.cancelOperation("sync_recordings")
+            if (!cancelled) reject("No sync is running")
+            return cancelled
         }
         if (command is Command.SetRecordingProfile) {
             try {
@@ -135,11 +167,13 @@ class CameraOperations(private val context: Context, private val scope: Coroutin
                     System.currentTimeMillis() - h.sampledAt in 0..14_999) { "Change quality only while the camera is idle" }
                 Prefs.setRecordingProfile(context, command.profile); error = null; publish()
             }
-            catch (e: Exception) { reject(e.message ?: "Could not save quality") }
-            return // Idle-only preference; never mutates the active capture.
+            catch (e: Exception) { reject(e.message ?: "Could not save quality"); return false }
+            return true // Idle-only preference; never mutates the active capture.
         }
-        val b = book ?: run { publish(); return }
-        if (command is Command.ListRecordings) { recordOffset = command.offset; publish(); return }
+        val b = book ?: run { publish(); return false }
+        if (command is Command.ListRecordings) { recordOffset = command.offset; publish(); return true }
+        // Marked before submission so Start session can never mistake a queued automatic sync for a manual one.
+        if (command == Command.SyncRecordings && auto) autoSyncRunning = true
         val accepted = owner.execute(command.action, if (command == Command.SyncRecordings) 24 * 60 * 60_000L else 45_000L) { session ->
             val camera = session.controls
             when (command) {
@@ -176,10 +210,10 @@ class CameraOperations(private val context: Context, private val scope: Coroutin
                     idleMedia()
                     b.refresh(camera)
                     check(b.state.value.ownedId == null) { "End the session before deleting recordings" }
-                    val base = Prefs.httpBase(context) ?: error("Archive server not configured")
+                    val archive = Prefs.archiveUrl(context) ?: error("Archive not configured")
                     val archived = b.state.value.recordings.filter {
                         it.phase == "finalized" && it.serial == Prefs.expectedCameraSerial(context) &&
-                            Prefs.masterSynced(context, base, it.id)
+                            Prefs.masterSynced(context, archive, it.id)
                     }
                     check(archived.isNotEmpty()) { "No verified archived recordings to delete; sync them first" }
                     b.deleteRecordings(camera, archived.map { it.id })
@@ -193,23 +227,38 @@ class CameraOperations(private val context: Context, private val scope: Coroutin
                     b.formatStorage(camera)
                 }
                 Command.SyncRecordings -> {
-                    idleMedia()
-                    b.refresh(camera)
-                    check(b.state.value.ownedId == null && b.state.value.health?.capture == CaptureState.IDLE) { "End the session before syncing" }
-                    val base = Prefs.httpBase(context) ?: error("Archive server not configured")
-                    val key = Prefs.sharedSecret(context) ?: error("Rig key not configured")
-                    val records = pending()
-                    for (record in records) {
-                        ingest.run(b.finalized(record.id), camera, base, key)
-                        Prefs.markMasterSynced(context, base, record.id)
-                        publish()
-                    }
-                    if (records.isEmpty()) ingest.alreadySynced()
+                    autoSyncRunning = auto
+                    try {
+                        idleMedia()
+                        b.refresh(camera)
+                        check(b.state.value.ownedId == null && b.state.value.health?.capture == CaptureState.IDLE) { "End the session before syncing" }
+                        val archive = Prefs.archiveUrl(context) ?: error("Archive not configured; connect to the rig server once so the phone learns it")
+                        val key = Prefs.sharedSecret(context) ?: error("Rig key not configured")
+                        // Automatic syncs never spend mobile data; a manual one follows Android's routing.
+                        val network = { if (auto) check(unmetered()) { "Waiting for unmetered Wi-Fi; automatic sync paused" } }
+                        val records = pending()
+                        // A finalized recording whose files are gone from the card (deleted, formatted) cannot be
+                        // archived from here; skip it instead of stopping every sync behind it. Never marked archived.
+                        val onCard = camera.files().toSet()
+                        val missing = records.filter { r -> !r.files.all { it in onCard } }.map { it.id }.toSet()
+                        notOnCard = missing
+                        for (record in records) {
+                            if (record.id in missing) continue
+                            ingest.run(b.finalized(record.id), camera, archive, key, network)
+                            Prefs.markMasterSynced(context, archive, record.id)
+                            publish()
+                        }
+                        if (records.size == missing.size) ingest.alreadySynced()
+                        if (missing.isNotEmpty()) error = "${missing.size} finalized recording(s) are no longer on the SD card and could not be archived from the phone"
+                    } finally { autoSyncRunning = false }
                 }
                 else -> error("Not a camera operation")
             }
         }
-        if (!accepted) reject("${command.action}$TRANSIENT_REFUSAL") else { error = null; publish() }
+        if (!accepted && command == Command.SyncRecordings && auto) autoSyncRunning = false
+        // A declined automatic attempt is not an operator-visible error; it simply waits.
+        if (!accepted) { if (!auto) reject("${command.action}$TRANSIENT_REFUSAL") } else { error = null; publish() }
+        return accepted
     }
 
     @Synchronized private fun publish() {
@@ -233,12 +282,12 @@ class CameraOperations(private val context: Context, private val scope: Coroutin
             .put("recordOffset", recordOffset).put("recordTotal", b?.recordings?.size ?: 0)
             .put("configuredProfile", Prefs.recordingProfile(context).id)
             .put("calibration", calibration ?: JSONObject.NULL)
-            .put("pendingSync", pending().size)
+            .put("pendingSync", pending().size).put("notOnCard", notOnCard.size)
             .put("archivedCount", b?.recordings.orEmpty().count { it.phase == "finalized" &&
-                Prefs.httpBase(context)?.let { base -> Prefs.masterSynced(context, base, it.id) } == true })
+                Prefs.archiveUrl(context)?.let { archive -> Prefs.masterSynced(context, archive, it.id) } == true })
             .put("inventory", inventory ?: JSONObject.NULL).put("clock", clock ?: JSONObject.NULL)
             .put("error", (owner.state.value.error ?: error ?: b?.error)?.take(1500) ?: JSONObject.NULL)
-            .put("ingest", JSONObject().put("phase", i.phase).put("recordingId", i.recordingId ?: JSONObject.NULL)
+            .put("ingest", JSONObject().put("phase", i.phase).put("auto", autoSyncRunning).put("recordingId", i.recordingId ?: JSONObject.NULL)
                 .put("bytes", i.bytes).put("total", i.total).put("error", i.error ?: JSONObject.NULL))
         mutable.value = message.toString(); send(message)
         for (record in (records + b?.recordings.orEmpty().take(1)).distinctBy { it.id }) {

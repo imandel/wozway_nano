@@ -169,7 +169,7 @@ pre { font: 12px/1.5 'SFMono-Regular', Consolas, monospace; white-space: pre-wra
 .library-heading h2 { margin: 0; }
 .library-grid { display: grid; grid-template-columns: minmax(220px, 1fr) minmax(0, 3fr); gap: 24px; margin-top: 16px; }
 #library-list { display: flex; flex-direction: column; gap: 8px; max-height: 600px; overflow: auto; }
-.recording-item { display: flex; flex-direction: column; gap: 4px; text-align: left; }
+.recording-item { display: flex; flex-direction: column; flex-shrink: 0; gap: 4px; text-align: left; overflow-wrap: anywhere; }
 .recording-item span { font-size: 13px; }
 #library-detail { min-width: 0; }
 .asset-list { padding: 0; list-style: none; }

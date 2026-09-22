@@ -2,11 +2,20 @@ import { createPackedViewer, bindProjectionControls, projectionControls } from '
 import { savedPreviewCalibration } from './preview-calibration.js';
 import { createSavedTimeline } from './timeline.js';
 
+const RECORDING_ID = /^(?:(?:preview|master)-[a-f0-9-]{36}|(?:session|offline-preview)-[a-f0-9]{64})$/;
 export function recordingFromURL(value) {
     try {
         const id = new URL(value).searchParams.get('recording');
-        return /^(?:(?:preview|master)-[a-f0-9-]{36}|session-[a-f0-9]{64})$/.test(id || '') ? id : null;
+        return RECORDING_ID.test(id || '') ? id : null;
     } catch { return null; }
+}
+export function recordingTitle(record) {
+    return record.kind === 'offline-preview' ? `Offline preview / ${record.status === 'complete' ? 'Ready' : record.status}` : `${record.kind} / ${record.status}`;
+}
+export function recordingTimingNotice(record) {
+    return record.kind === 'offline-preview'
+        ? 'Camera proxy with camera audio. No aligned sensor timeline; adjust the view manually.'
+        : 'Preview alignment is approximate. Native camera clock units are not calibrated; no frame-exact master/sensor alignment is implied.';
 }
 
 // Only server-returned same-origin library routes are eligible media/download URLs.
@@ -164,12 +173,13 @@ export function createLibraryPanel(root, getKey) {
         const timelineRoot = node('section'); timelineRoot.setAttribute('aria-label', 'Saved preview sensor and event timeline');
         section.append(stage, controls, projectionRoot, error, timelineRoot); detail.prepend(section);
         let renderer, unbind = () => {};
-        const timeline = createSavedTimeline({ root: timelineRoot, video, record, key: getKey(), resolveURL: libraryAssetURL,
+        const timeline = record.kind === 'offline-preview' ? null : createSavedTimeline({ root: timelineRoot, video, record, key: getKey(), resolveURL: libraryAssetURL,
             onCameraUp: value => renderer?.applyCameraUp(value) });
+        if (!timeline) timelineRoot.remove();
         const controller = new AbortController(), on = (target, event, fn) => target.addEventListener(event, fn, { signal: controller.signal });
         try {
             renderer = createPackedViewer(video, canvas, { mountHeading: false, onError: text => { error.textContent = text; } });
-            renderer.applyPreviewCalibration(savedPreviewCalibration(record));
+            renderer.applyPreviewCalibration(record.kind === 'offline-preview' ? null : savedPreviewCalibration(record));
             unbind = bindProjectionControls(projectionRoot, renderer);
             if (file.projection !== 'dual-fisheye') { projectionRoot.hidden = true; error.textContent = 'Unknown projection: showing raw video only.'; }
             video.src = libraryAssetURL(file.url);
@@ -180,9 +190,13 @@ export function createLibraryPanel(root, getKey) {
         const duration = () => { if (Number.isFinite(video.duration)) { seek.max = String(video.duration); seek.disabled = false; } };
         on(video, 'loadedmetadata', duration); on(video, 'durationchange', duration);
         on(video, 'timeupdate', () => { seek.value = String(video.currentTime); time.textContent = `${Math.floor(video.currentTime/60)}:${String(Math.floor(video.currentTime%60)).padStart(2,'0')} / ${Number.isFinite(video.duration) ? `${Math.floor(video.duration/60)}:${String(Math.floor(video.duration%60)).padStart(2,'0')}` : '—'}`; });
-        on(seek, 'input', () => { timeline.seekTo(Number(seek.value)); });
+        on(seek, 'input', () => {
+            const seconds = Number(seek.value);
+            if (timeline) timeline.seekTo(seconds);
+            else if (Number.isFinite(seconds) && Number.isFinite(video.duration)) video.currentTime = Math.max(0, Math.min(video.duration, seconds));
+        });
         on(video, 'error', () => { error.textContent = previewPlaybackError(video.error); });
-        player = { dispose() { timeline.dispose(); controller.abort(); unbind(); renderer?.dispose(); video.pause(); video.removeAttribute('src'); video.load(); section.remove(); } };
+        player = { dispose() { timeline?.dispose(); controller.abort(); unbind(); renderer?.dispose(); video.pause(); video.removeAttribute('src'); video.load(); section.remove(); } };
     }
     async function select(item) {
         request?.abort(); compatibilityPanel?.dispose(); compatibilityPanel = null;
@@ -191,9 +205,10 @@ export function createLibraryPanel(root, getKey) {
         try {
             const record = await json(`/api/library/${encodeURIComponent(item.id)}`, request.signal, key);
             if (current !== epoch || disposed) return;
-            detail.append(node('h3', `${record.kind || item.kind} / ${record.status || item.status}`));
+            detail.append(node('h3', recordingTitle(record)));
+            if (record.name) detail.append(node('p', record.name, 'camera-note'));
             if (record.error) { const warning = node('p', `Capture error: ${String(record.error).slice(0, 400)}`, 'playback-error'); warning.setAttribute('role', 'alert'); detail.append(warning); }
-            const alignment = node('p', 'Preview alignment is approximate. Native camera clock units are not calibrated; no frame-exact master/sensor alignment is implied.', 'camera-note'); detail.append(alignment);
+            detail.append(node('p', recordingTimingNotice(record), 'camera-note'));
             const files = node('ul', null, 'asset-list');
             const renderFiles = fresh => {
                 if (current !== epoch || disposed) return;
@@ -202,12 +217,15 @@ export function createLibraryPanel(root, getKey) {
                 for (const file of sorted) {
                     const li = node('li'); li.append(assetLink(file), node('span', ` ${file.kind} · ${(Number(file.size)/1024**2).toFixed(1)} MiB${file.storage === 'r2' ? ' · R2 archive' : ''}`, 'telemetry'));
                     if (isPlayablePreview(file)) {
-                        const supported = supportsPreview(file, codecProbe), button = node('button', file.id === 'compatibility' ? 'Play compatible copy' : 'Play original preview');
+                        const supported = supportsPreview(file, codecProbe), button = node('button', fresh.kind === 'offline-preview' ? 'Play offline preview' : file.id === 'compatibility' ? 'Play compatible copy' : 'Play original preview');
                         button.disabled = !supported;
                         button.onclick = () => showPlayer(file, fresh); li.append(button);
-                        if (!supported) li.append(node('span', 'This browser reports no support for these video/audio codecs. Download the original or prepare a compatible copy below.', 'camera-note'));
+                        if (!supported) li.append(node('span', fresh.kind === 'offline-preview'
+                            ? 'This browser cannot play H.264 / AAC. Download the preview or open it in a browser with MP4 support.'
+                            : 'This browser reports no support for these video/audio codecs. Download the original or prepare a compatible copy below.', 'camera-note'));
                     } else if (file.kind === 'original') li.append(node('span', ' Original only · download for Insta360 / native tools', 'camera-note'));
                     else if (file.kind === 'import') li.append(node('span', ` ${String(file.note || 'Uploaded original.').slice(0, 300)} Download for Insta360 / native tools.`, 'camera-note'));
+                    else if (file.kind === 'phone-log') li.append(node('span', ` ${String(file.note || "The phone's own session log.").slice(0, 300)}`, 'camera-note'));
                     files.append(li);
                 }
                 if (!files.childElementCount) files.append(node('li', 'No finalized files available yet.'));
@@ -223,8 +241,8 @@ export function createLibraryPanel(root, getKey) {
             for (const session of record.sessions || []) {
                 if (session.logUrl) { const line = node('p'); line.append(assetLink({ url: `${libraryAssetURL(session.logUrl)}?download=1` }, 'Download associated sensor / event log')); detail.append(line); }
             }
-            for (const preview of record.previews || []) { if (preview.id === record.id) continue; const b = node('button', `Associated preview · ${preview.status}`); b.onclick = () => void select(preview); detail.append(b); }
-            status.textContent = `Selected ${record.kind} · ${record.status}. Downloads stream directly to the browser.`;
+            for (const preview of record.previews || []) { if (preview.id === record.id) continue; const b = node('button', preview.kind === 'offline-preview' ? `Offline preview · ${preview.name}` : `Associated preview · ${preview.status}`); b.onclick = () => void select(preview); detail.append(b); }
+            status.textContent = `${recordingTitle(record)}. Downloads stream directly to the browser.`;
         } catch (e) { if (current === epoch && !disposed) status.textContent = e.message || 'Recording unavailable.'; }
     }
     async function refresh(offset = 0) {
@@ -241,7 +259,10 @@ export function createLibraryPanel(root, getKey) {
             list.querySelector('[data-more]')?.remove();
             for (const item of page.items || []) {
                 const b = node('button', null, 'recording-item'); const when = new Date(item.createdAt);
-                b.append(node('strong', `${item.kind} / ${item.status}`), node('span', `${Number.isNaN(when.valueOf()) ? 'Time unavailable' : when.toLocaleString()} · ${item.streamId || 'stream unknown'}`));
+                b.append(node('strong', recordingTitle(item)));
+                if (item.kind === 'offline-preview') {
+                    b.append(node('span', item.name), node('span', `${Math.floor(item.durationSeconds / 60)}:${String(Math.floor(item.durationSeconds % 60)).padStart(2, '0')} · Added ${when.toLocaleString()}`));
+                } else b.append(node('span', `${Number.isNaN(when.valueOf()) ? 'Time unavailable' : when.toLocaleString()} · ${item.streamId || 'stream unknown'}`));
                 b.onclick = () => void select(item); list.append(b);
             }
             if (page.nextOffset != null) { const more = node('button', 'Load more'); more.dataset.more = ''; more.onclick = () => void refresh(page.nextOffset); list.append(more); }
@@ -250,7 +271,7 @@ export function createLibraryPanel(root, getKey) {
     }
     root.querySelector('#library-refresh').addEventListener('click', () => void refresh(), { signal: events.signal });
     return { reset, async open(id) {
-        if(!/^(?:(?:preview|master)-[a-f0-9-]{36}|session-[a-f0-9]{64})$/.test(id || '') || disposed) return;
+        if(!RECORDING_ID.test(id || '') || disposed) return;
         root.open = true;
         const current = ++epoch, key = getKey();
         if(!key) { status.textContent = 'Enter the rig key, then reopen this recording link or refresh the library.'; return; }

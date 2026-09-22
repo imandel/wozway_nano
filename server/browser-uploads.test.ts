@@ -142,3 +142,23 @@ test('incremental browser SHA-256 matches independent whole-file and chunk hashe
     const full = await createSHA256(); full.update(new TextEncoder().encode('abc')); full.update(new TextEncoder().encode('def'));
     expect(full.digest('hex')).toBe(hash('abcdef'));
 });
+test('the rig phone (no page Origin) imports with the rig key; several rig origins are allowed, others are not', async () => {
+    const r = rig(), env = { ...r.env, UPLOAD_ORIGIN: 'https://wozway.farlab.me, https://wozway-jp.farlab.me' };
+    const call = (path: string, init: { method?: string; body?: any; token?: string; origin?: string } = {}) => worker.fetch(new Request(`https://archive.example${path}`,
+        { method: init.method ?? 'GET', body: init.body, headers: { Authorization: `Bearer ${init.token ?? 'rig-key'}`, ...(init.origin ? { Origin: init.origin } : {}) } }), env);
+    expect((await call('/browser/files')).status).toBe(200);
+    expect((await call('/browser/files', { token: 'wrong' })).status).toBe(401); // no Origin is not a bypass of the key
+    expect((await call('/browser/files', { origin: 'https://wozway-jp.farlab.me' })).status).toBe(200);
+    expect((await call('/browser/files', { origin: 'https://wozway.farlab.me' })).status).toBe(200);
+    expect((await call('/browser/files', { origin: 'https://evil.example' })).status).toBe(403);
+    const log = Buffer.from('{"type":"phone_log_header"}\n{"type":"sensor_update"}\n'), name = 'phone-log_11111111-2222-4333-8444-555555555555_1795880000000.jsonl';
+    const manifest = { name, size: log.length, sha256: hash(log), hashes: [hash(log)], recordingId: '11111111-2222-4333-8444-555555555555', uploader: 'phone' };
+    const state: any = await (await call('/browser/uploads', { method: 'POST', body: JSON.stringify(manifest) })).json();
+    expect((await call(`/browser/uploads/${state.id}/parts/1`, { method: 'PUT', body: log, token: state.token })).status).toBe(200);
+    const done: any = await (await call(`/browser/uploads/${state.id}/complete`, { method: 'POST', token: state.token })).json();
+    expect(done.receipt).toMatchObject({ name, uploader: 'phone', provenance: 'rig-phone', sha256: hash(log), recordingId: manifest.recordingId });
+    expect(validImport({ ...manifest, uploader: 'server' })).toBe(false);
+    expect(validImport({ ...manifest, name: 'phone-log.json' })).toBe(false);
+    // The import id the phone computes locally (to resume or confirm an existing import) is this exact JSON.
+    expect(state.id).toBe(hash(`{"name":"${name}","size":${log.length},"sha256":"${hash(log)}"}`));
+});

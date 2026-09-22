@@ -20,8 +20,11 @@ async function input(req, limit = 1024 * 1024) {
     try { return JSON.parse(new TextDecoder().decode(await body(req, limit))); }
     catch (e) { if (e.status) throw e; fail(400, 'Invalid JSON'); }
 }
+// `uploader` is declared by the client: 'phone' for the rig app's own SD sync and session logs.
+const UPLOADERS = ['browser', 'phone'];
 export function validImport(v) {
-    return v && typeof v.name === 'string' && /^[A-Za-z0-9][A-Za-z0-9_. -]{0,159}\.(insv|lrv|mp4|mov|webm|wav)$/i.test(v.name) &&
+    return v && typeof v.name === 'string' && /^[A-Za-z0-9][A-Za-z0-9_. -]{0,159}\.(insv|lrv|mp4|mov|webm|wav|jsonl)$/i.test(v.name) &&
+        (v.uploader === undefined || UPLOADERS.includes(v.uploader)) &&
         Number.isSafeInteger(v.size) && v.size > 0 && v.size <= PART_SIZE * 10000 && /^[a-f0-9]{64}$/.test(v.sha256) &&
         (v.recordingId === null || /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/.test(v.recordingId)) &&
         Array.isArray(v.hashes) && v.hashes.length === Math.ceil(v.size / PART_SIZE) && v.hashes.every(x => typeof x === 'string' && /^[a-f0-9]{64}$/.test(x));
@@ -63,9 +66,12 @@ async function completed(env, s) {
     return true;
 }
 function publicReceipt(s) {
-    return { id: s.id, name: s.name, size: s.size, sha256: s.sha256, recordingId: s.recordingId, provenance: 'operator-import',
-        association: s.recordingId ? 'operator-declared, not camera-verified' : 'unassociated', completedAt: s.completedAt,
-        integrity: 'Every part SHA-256 checked against the client manifest; R2 completion size checked. Whole-file SHA-256 computed by the browser.' };
+    const phone = s.uploader === 'phone';
+    return { id: s.id, name: s.name, size: s.size, sha256: s.sha256, recordingId: s.recordingId, uploader: phone ? 'phone' : 'browser',
+        provenance: phone ? 'rig-phone' : 'operator-import',
+        association: !s.recordingId ? 'unassociated' : phone ? 'declared by the rig phone from its recording journal' : 'operator-declared, not camera-verified',
+        completedAt: s.completedAt,
+        integrity: `Every part SHA-256 checked against the client manifest; R2 completion size checked. Whole-file SHA-256 computed by the ${phone ? 'phone' : 'browser'}.` };
 }
 async function commit(env, s) {
     // Idempotent recovery after a lost completion response. Metadata failure never acknowledges success.
@@ -85,7 +91,10 @@ async function status(env, s) {
 }
 export async function browserUploads(req, env, rigAuthorized) {
     const url = new URL(req.url), origin = req.headers.get('origin');
-    const allowed = origin === env.UPLOAD_ORIGIN || origin === url.origin;
+    // Browsers must come from a rig's own page (one per region, comma-separated). A request with no
+    // Origin is not from a browser page (e.g. the rig phone); the rig key or capability still applies.
+    const origins = String(env.UPLOAD_ORIGIN ?? '').split(',').map(s => s.trim()).filter(Boolean);
+    const allowed = !origin || origins.includes(origin) || origin === url.origin;
     const headers = { 'Access-Control-Allow-Origin': origin || '', 'Vary': 'Origin', 'Access-Control-Allow-Methods': 'GET, POST, PUT, OPTIONS',
         'Access-Control-Allow-Headers': 'Authorization, Content-Type', 'Access-Control-Max-Age': '600' };
     if (!allowed) return json({ error: 'Allowed page origin required' }, 403);
@@ -111,7 +120,7 @@ export async function browserUploads(req, env, rigAuthorized) {
                 const key = `wozway/masters/imports/${id}/${v.name.replace(/[^A-Za-z0-9_.-]/g, '_')}`;
                 const upload = await env.RECORDINGS.createMultipartUpload(key, { httpMetadata: { contentType: 'application/octet-stream' }, customMetadata: { sha256: v.sha256, size: String(v.size) } });
                 const s = { id, key, name: v.name, size: v.size, sha256: v.sha256, hashes: v.hashes, recordingId: v.recordingId,
-                    uploadId: upload.uploadId, generation: crypto.randomUUID(), createdAt: Date.now() };
+                    uploader: v.uploader ?? 'browser', uploadId: upload.uploadId, generation: crypto.randomUUID(), createdAt: Date.now() };
                 const saved = await env.RECORDINGS.put(stateKey(id), JSON.stringify(s), { httpMetadata: { contentType: 'application/json' },
                     onlyIf: old ? { etagMatches: old.etag } : { etagDoesNotMatch: '*' } });
                 if (!saved) { await upload.abort(); response = json(await status(env, (await load(env, id)).state)); }

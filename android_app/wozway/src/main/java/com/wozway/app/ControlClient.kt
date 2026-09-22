@@ -32,6 +32,8 @@ class ControlClient(
     private val onCommand: (Command) -> Unit,
     private val onConnected: () -> Unit,
     private val sharedSecret: String? = null,
+    /** The server announces its R2 gateway so the phone can archive directly, even when the server is gone. */
+    private val onArchiveConfig: (String) -> Unit = {},
 ) {
     enum class State { STOPPED, CONNECTING, CONNECTED, WAITING }
 
@@ -94,6 +96,9 @@ class ControlClient(
                     "ping" -> webSocket.send(JSONObject().put("type", "pong").put("timestamp", System.currentTimeMillis()).toString())
                     "command" -> try { Command.parse(json)?.let(onCommand) ?: Log.w(TAG, "invalid command") }
                         catch (e: Exception) { Log.e(TAG, "Command handler failed: ${e.javaClass.simpleName}") }
+                    "archive_config" -> (json.opt("url") as? String)?.let {
+                        try { onArchiveConfig(it) } catch (e: Exception) { Log.w(TAG, "archive config rejected: ${e.javaClass.simpleName}") }
+                    }
                     "error" -> Log.w(TAG, "server reported error")
                     else -> {}
                 }

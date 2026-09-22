@@ -61,6 +61,11 @@ class MainActivity : Activity() {
             isChecked = Prefs.autoStart(this@MainActivity)
             setOnCheckedChangeListener { _, checked -> Prefs.setAutoStart(this@MainActivity, checked) }
         }
+        val autoSync = Switch(this).apply {
+            text = "Upload SD originals automatically on Wi-Fi (idle only)"
+            isChecked = Prefs.autoSync(this@MainActivity)
+            setOnCheckedChangeListener { _, checked -> Prefs.setAutoSync(this@MainActivity, checked) }
+        }
         val setup = Button(this).apply {
             text = "Rig setup (service must be stopped)"
             setOnClickListener { showSetup() }
@@ -95,7 +100,7 @@ class MainActivity : Activity() {
         }
         ingestButton = command("Sync recordings", Command.SyncRecordings)
         listOf(status, startService, connect, startSession, endSession, profileButton, operationsText,
-            ingestButton, command("Pause sync (resume later)", Command.CancelIngest),
+            ingestButton, command("Pause sync (resume later)", Command.CancelIngest), autoSync,
             command("Refresh camera health", Command.RefreshCamera), disconnect, shutdownCamera, shutdown,
             setup, audioRoute, autoStart, battery).forEach { root.addView(it) }
         setContentView(ScrollView(this).apply { addView(root) })
@@ -224,6 +229,7 @@ class MainActivity : Activity() {
         fun value(j: JSONObject?, k: String) = if (j == null || j.isNull(k)) "unknown" else j.opt(k)?.toString() ?: "unknown"
         operationsText.text = buildString {
             appendLine("Session: "+session.phase)
+            WozwayService.archiving.value.takeIf { it.isNotEmpty() }?.let { appendLine(it) }
             session.error?.let { appendLine(it) }
             appendLine("SD master: "+(if (fresh) value(h, "capture") else "unknown / stale"))
             appendLine("SD continues during network/media outages. End session finalizes it.")

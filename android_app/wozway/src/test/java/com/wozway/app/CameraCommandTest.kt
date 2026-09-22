@@ -6,14 +6,14 @@ import org.junit.Test
 
 class CameraCommandTest {
     @Test fun archiveUsesAndroidRoutingWithoutWifiOrVpnBypass() {
-        val client = archiveHttpClient()
+        val client = archiveUploadClient()
         try {
             assertSame(okhttp3.Dns.SYSTEM, client.dns)
             assertNull(client.proxy) // Android/system proxy selection, not forced direct sockets.
             assertFalse(client.followRedirects)
             assertFalse(client.followSslRedirects)
             assertFalse(client.retryOnConnectionFailure)
-            assertEquals(90_000, client.callTimeoutMillis)
+            assertEquals(300_000, client.callTimeoutMillis)
         } finally { client.connectionPool.evictAll(); client.dispatcher.executorService.shutdownNow() }
     }
     @Test fun operationalVocabularyHasStrictParameters() {

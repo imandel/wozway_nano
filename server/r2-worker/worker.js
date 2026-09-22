@@ -4,9 +4,15 @@ const PART = 8 * 1024 * 1024;
 const hex = bytes => [...new Uint8Array(bytes)].map(x => x.toString(16).padStart(2, '0')).join('');
 const sha = async bytes => hex(await crypto.subtle.digest('SHA-256', bytes));
 const json = (value, status = 200) => Response.json(value, { status, headers: { 'Cache-Control': 'no-store' } });
+// masters/previews: recordings. logs/state: the server's own session logs and records (see r2-backup.ts).
 export function safeKey(key) {
-    return typeof key === 'string' && key.length <= 400 && /^wozway\/(masters|previews)\/[A-Za-z0-9_./-]+$/.test(key) &&
+    return typeof key === 'string' && key.length <= 400 && /^wozway\/(masters|previews|logs|state)\/[A-Za-z0-9_./-]+$/.test(key) &&
         key.split('/').every(p => p && p !== '.' && p !== '..');
+}
+// A listing exists only for restore: the archive writer may enumerate, rig-key readers may not.
+export function safePrefix(prefix) {
+    return typeof prefix === 'string' && prefix.length <= 400 && /^wozway\/(masters|previews|logs|state)\/[A-Za-z0-9_./-]*$/.test(prefix) &&
+        !prefix.split('/').some(p => p === '.' || p === '..');
 }
 async function matches(value, secret) {
     if (!secret || !value || value.length > 512) return false;
@@ -36,6 +42,17 @@ export default {
         if (u.pathname.startsWith('/browser/')) return browserUploads(req, env, await matches(req.headers.get('authorization'), env.RIG_KEY));
         const writer = await matches(req.headers.get('authorization'), env.ARCHIVE_TOKEN);
         if (!writer && !(read && await matches(req.headers.get('authorization'), env.RIG_KEY))) return json({error:'Unauthorized'},401);
+        if (u.pathname === '/v1/list') {
+            if (!writer) return json({error:'Forbidden'},403);
+            if (req.method !== 'GET') return json({error:'Method not allowed'},405);
+            const prefix = u.searchParams.get('prefix'), cursor = u.searchParams.get('cursor') || undefined;
+            if (!safePrefix(prefix) || cursor?.length > 2048) return json({error:'Invalid prefix'},400);
+            try {
+                const page = await env.RECORDINGS.list({ prefix, cursor, limit: 1000, include: ['customMetadata'] });
+                return json({ objects: page.objects.map(o => ({ key: o.key, size: o.size, sha256: o.customMetadata?.sha256 ?? null })),
+                    cursor: page.truncated ? page.cursor : null });
+            } catch { return json({error:'Listing failed; retry'},502); }
+        }
         const route = /^\/v1\/(objects|uploads)\/(.+)$/.exec(u.pathname);
         let key; try { key = route && decodeURIComponent(route[2]); } catch {}
         if (!route || !safeKey(key)) return json({error:'Unknown object'},404);

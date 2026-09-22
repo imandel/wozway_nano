@@ -7,8 +7,9 @@ import { fileResponse, readJson, safeFile } from './storage';
 import type { PreviewCapture } from './egress';
 import type { CompatibilityCopies } from './compatibility';
 import { validRemote, type R2Archive, type RemoteAsset } from './r2-archive';
-import type { BrowserImports } from './r2-imports';
+import { importKey, type BrowserImports, type ImportReceipt } from './r2-imports';
 import type { SessionPurpose } from './session-purpose';
+import { readOfflinePreviews, offlinePreviewId, offlinePreviewName, offlineMasterAsset, type OfflinePreview } from './offline-previews';
 
 const COOKIE = 'woz_library';
 const TTL = 1800;
@@ -116,6 +117,18 @@ export class RecordingLibrary {
                 } catch { /* malformed or unsafe logs are never served */ }
             }
         }
+        const offline = await readOfflinePreviews(this.recordings);
+        if (offline.length && !this.r2) throw new HttpError(503, 'Offline preview archive unavailable');
+        for (const receipt of offline) {
+            // A declared association must match an existing master and its camera filename.
+            // Unassociated uploads still get their own playable library entry.
+            const master = receipt.masterRecordingId ? items.find(i => i.kind === 'master' && i.masterRecordingId === receipt.masterRecordingId &&
+                i.record.files.some((path: string) => basename(path) === receipt.sourceMaster.name)) : undefined;
+            items.push({ id: offlinePreviewId(receipt), kind: 'offline-preview', status: 'complete',
+                name: offlinePreviewName(receipt), createdAt: Date.parse(receipt.createdAt), streamId: master?.streamId ?? '',
+                ...(master ? { masterRecordingId: master.masterRecordingId } : {}),
+                durationSeconds: receipt.output.durationSeconds, provenance: receipt.provenance, offlinePreview: receipt });
+        }
         await this.purposes?.refresh().catch(() => {});
         const label = (id?: string) => (id ? this.purposes?.get(id) ?? null : null);
         for (const item of items) {
@@ -135,7 +148,7 @@ export class RecordingLibrary {
      */
     private async importedOriginals(item: Item, inventory: Item[], assets: Asset[]) {
         const notes: string[] = [];
-        if (!this.imports || !this.r2) return notes;
+        if (!this.imports || !this.r2 || item.kind === 'offline-preview') return notes;
         const master = item.kind === 'master' ? item
             : item.masterRecordingId ? inventory.find(i => i.kind === 'master' && i.masterRecordingId === item.masterRecordingId) : undefined;
         const paths: string[] = master?.record?.files ?? [];
@@ -146,9 +159,23 @@ export class RecordingLibrary {
             const { match, note } = await this.imports.match(path, master!.masterRecordingId);
             if (note) notes.push(note);
             if (!match || !validRemote(match.remote)) continue;
+            const phone = match.receipt.uploader === 'phone';
             assets.push({ id: `import-${match.receipt.id}`, root: '', path: '', name, kind: 'import', mime: 'application/octet-stream',
                 size: match.remote.size, projection: 'unknown', browserPlayable: false, remote: match.remote,
-                note: `Full-quality original uploaded from a laptop, matched by camera filename${match.declared ? ' and an operator-declared recording ID' : ''}. Verified checksum on upload; the archive did not witness the capture.` });
+                note: phone
+                    ? `Full-quality original uploaded by the rig phone from its SD journal, matched by camera filename${match.declared ? ' and recording ID' : ''}. Verified checksum on upload.`
+                    : `Full-quality original uploaded from a laptop, matched by camera filename${match.declared ? ' and an operator-declared recording ID' : ''}. Verified checksum on upload; the archive did not witness the capture.` });
+        }
+        // The phone's own log survives a dropped connection or a lost server; the server log may not.
+        let logs: ImportReceipt[] = [];
+        try { if (master) logs = await this.imports.phoneLogs(master.masterRecordingId); }
+        catch { notes.push('Phone log index unavailable; retry later.'); }
+        for (const receipt of logs.slice(0, 32)) {
+            const remote = { key: importKey(receipt), size: receipt.size, sha256: receipt.sha256 };
+            if (!validRemote(remote)) continue;
+            assets.push({ id: `phone-log-${receipt.id}`, root: '', path: '', name: receipt.name, kind: 'phone-log', mime: 'application/x-ndjson',
+                size: receipt.size, projection: 'unknown', browserPlayable: false, remote,
+                note: "The phone's own record of sensors, speech and session events, written whether or not the server received them." });
         }
         return notes;
     }
@@ -164,6 +191,15 @@ export class RecordingLibrary {
             else await add('video',this.previewRoot,item.output,`${item.id}.mp4`,'preview','video/mp4',true);
             const compatible=this.compatibility?.asset(item.id);
             if(compatible)await add('compatibility',this.previewRoot,compatible.path,compatible.name,'preview','video/webm',true);
+        }
+        if (item.kind === 'offline-preview') {
+            if (!this.r2) throw new HttpError(503, 'Offline preview archive unavailable');
+            const receipt: OfflinePreview = item.offlinePreview;
+            assets.push({ id: 'video', root: '', path: '', name: offlinePreviewName(receipt), kind: 'preview', mime: 'video/mp4',
+                size: receipt.output.size, projection: 'dual-fisheye', browserPlayable: true, remote: receipt.output });
+            assets.push({ id: 'source', root: '', path: '', name: receipt.sourceMaster.name, kind: 'import', mime: 'application/octet-stream',
+                size: receipt.sourceMaster.size, projection: 'unknown', browserPlayable: false, remote: offlineMasterAsset(receipt),
+                note: 'Full-quality uploaded original paired by camera filename. This preview uses the camera proxy and camera audio.' });
         }
         if (item.kind === 'session') await add('log',this.recordings,item._path,basename(item._path),'sensor-log','application/x-ndjson');
         if (item.kind === 'master') {
@@ -191,6 +227,7 @@ export class RecordingLibrary {
             const parts = u.pathname.split('/');
             if (parts.length===5 && parts[4]==='compatibility' && req.method==='POST') {
                 this.auth.mutationAllowed(req);
+                if (parts[3]?.startsWith('offline-preview-')) throw new HttpError(409, 'Offline previews do not use live-preview compatibility conversion');
                 if (!this.compatibility) throw new HttpError(503,'Compatibility worker unavailable');
                 // No request-controlled paths, URLs, codecs, args or resource limits.
                 if ((await boundedBody(req,1024)).length) throw new HttpError(400,'Compatibility request takes no payload');
@@ -212,15 +249,21 @@ export class RecordingLibrary {
             const assets = await this.assets(item);
             const importNotes = await this.importedOriginals(item, inventory, assets);
             if (parts.length === 4) {
-                const linkedPreviews = inventory.filter(i=>i.kind==='preview' && (i.id===item.id || item.kind==='master' && i.masterRecordingId===item.masterRecordingId || item.kind==='session' && i.sessionId===item.sessionId));
-                const sessions = inventory.filter(i=>i.kind==='session' && (i.id===item.id || linkedPreviews.some(p=>p.sessionId===i.sessionId) || item.kind==='master' && i.masterRecordingId===item.masterRecordingId));
+                const linkedPreviews = inventory.filter(i => ['preview', 'offline-preview'].includes(i.kind) && (i.id === item.id ||
+                    ['master', 'offline-preview'].includes(item.kind) && item.masterRecordingId && i.masterRecordingId === item.masterRecordingId ||
+                    item.kind === 'session' && (i.kind === 'preview' && i.sessionId === item.sessionId || i.kind === 'offline-preview' && item.masterRecordingId && i.masterRecordingId === item.masterRecordingId)));
+                const sessions = inventory.filter(i => i.kind === 'session' && (i.id === item.id ||
+                    item.kind !== 'offline-preview' && linkedPreviews.some(p => p.kind === 'preview' && p.sessionId === i.sessionId) ||
+                    ['master', 'offline-preview'].includes(item.kind) && item.masterRecordingId && i.masterRecordingId === item.masterRecordingId));
                 return json({ ...this.publicItem(item), files:assets.map(a=>this.assetView(item,a)),
                     compatibility: item.kind==='preview' ? this.compatibility?.status(item.id)??null : null,
                     compatibilityRequests: item.kind==='preview' ? this.compatibility?.accepting === true : false,
                     previews: linkedPreviews.map(p=>this.publicItem(p)),
                     sessions: sessions.map(s=>({sessionId:s.sessionId,streamStartTime:linkedPreviews.find(p=>p.sessionId===s.sessionId)?.streamStartTime ?? s.streamStartTime ?? null,logUrl:`/api/library/${s.id}/files/log`})),
                     metadataUrl: `/api/library/${item.id}/metadata`, importNotes,
-                    alignment:{cameraClockUnit:'sdk-native',cameraClockUnitsCalibrated:false,egressTimeUnit:'nanoseconds',streamStartTimeUnit:'phone-epoch-ms',frameExact:false} });
+                    alignment: item.kind === 'offline-preview'
+                        ? { timeBasis: 'source-proxy', sensorAligned: false, frameExact: false, audioSource: 'camera-proxy' }
+                        : {cameraClockUnit:'sdk-native',cameraClockUnitsCalibrated:false,egressTimeUnit:'nanoseconds',streamStartTimeUnit:'phone-epoch-ms',frameExact:false} });
             }
             if (parts.length===5 && parts[4]==='metadata') return json(this.publicItem(item),200,{'Content-Disposition':`attachment; filename="${item.id}.json"`});
             if (parts.length===6 && parts[4]==='files') {

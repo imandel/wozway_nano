@@ -109,3 +109,27 @@ test('an unrelated filename attaches nothing and reports no note', async () => {
         expect(body.importNotes).toEqual([]);
     } finally { await ctx.cleanup(); }
 });
+test("the phone's own session logs attach to their recording as downloads; others' never do", async () => {
+    const log = (over: any) => receipt({ id: 'c'.repeat(64), uploader: 'phone', recordingId: MASTER, name: `phone-log_${MASTER}_1795880000000.jsonl`, ...over });
+    const ctx = await libraryWith([
+        log({}), log({ id: 'd'.repeat(64), name: `phone-log_${MASTER}_1795880999999.jsonl` }),
+        log({ id: 'e'.repeat(64), recordingId: '11111111-2222-4333-8444-555555555555', name: 'phone-log_11111111-2222-4333-8444-555555555555_1795880000000.jsonl' }),
+        log({ id: 'f'.repeat(64), uploader: 'browser' }), // a laptop file merely named like a phone log
+    ]);
+    try {
+        const { body } = await ctx.detail();
+        const logs = body.files.filter((f: any) => f.kind === 'phone-log');
+        expect(logs.map((f: any) => f.name)).toEqual([`phone-log_${MASTER}_1795880000000.jsonl`, `phone-log_${MASTER}_1795880999999.jsonl`]);
+        expect(logs.every((f: any) => f.storage === 'r2' && f.browserPlayable === false && f.mime === 'application/x-ndjson')).toBe(true);
+        expect(logs[0].note).toContain("phone's own record");
+        const fromPreview = await ctx.detail('preview-634ee2bb-096e-49a9-b01f-300a57edf7ff');
+        expect(fromPreview.body.files.filter((f: any) => f.kind === 'phone-log')).toHaveLength(2);
+    } finally { await ctx.cleanup(); }
+});
+test('a phone-uploaded original says so', async () => {
+    const ctx = await libraryWith([receipt({ uploader: 'phone', recordingId: MASTER })]);
+    try {
+        const file = (await ctx.detail()).body.files.find((f: any) => f.kind === 'import');
+        expect(file.note).toContain('uploaded by the rig phone');
+    } finally { await ctx.cleanup(); }
+});
