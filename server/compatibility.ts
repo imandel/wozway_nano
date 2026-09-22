@@ -17,6 +17,13 @@ export interface CompatibilityOptions {
     // Tests may lower limits. Production deliberately has no HTTP/configurable codec/resource arguments.
     maxSourceBytes?: number; maxDurationSeconds?: number; timeoutMs?: number;
     maxOutputBytes?: number; reserveBytes?: number;
+    /**
+     * Current browsers decode the H.264/AAC original, so new conversions are off by default. Copies
+     * already on disk stay playable, which keeps one fixture for codec-less automation.
+     */
+    acceptRequests?: boolean;
+    /** Bring an archived preview back to its journal path when local storage no longer holds it. */
+    restore?: (id: string, output: string) => Promise<void>;
 }
 class JobError extends Error {}
 const statuses = ['queued','running','ready','failed','interrupted'];
@@ -105,12 +112,21 @@ export class CompatibilityCopies {
         if (!p || p.status!=='complete' || p.output!==`files/${id}.mp4` || !p.egressId ||
             !Number.isInteger(p.width) || !Number.isInteger(p.height) || p.width!==p.height*2 || p.width>1920 || p.height<16 || p.height%2)
             throw new HttpError(409,'Only complete journal-owned packed MP4 previews are eligible');
-        const source=await safeFile(this.root,p.output);
+        let source;
+        try { source=await safeFile(this.root,p.output); }
+        catch (e: any) {
+            if (e.code!=='ENOENT' || !this.options.restore) throw e;
+            // The local copy is a cache; a verified archive copy is restored before any conversion.
+            await this.options.restore(id,p.output);
+            source=await safeFile(this.root,p.output);
+        }
         if (!source.stat.size || source.stat.size>this.limits.source) { await source.fd.close(); throw new HttpError(413,'Preview exceeds compatibility source-size limit'); }
         if (p.size !== source.stat.size) { await source.fd.close(); throw new HttpError(409,'Preview size does not match completed journal'); }
         return {...source,preview:p};
     }
+    get accepting() { return this.options.acceptRequests === true; }
     async request(id: string) {
+        if (!this.accepting) throw new HttpError(409,'Compatible copies are disabled: current browsers play the original H.264/AAC preview. Existing copies remain available.');
         if (this.pendingRequests>=8) throw new HttpError(429,'Compatibility admission busy');
         this.pendingRequests++;
         const result=this.requests.catch(()=>{}).then(async()=>{

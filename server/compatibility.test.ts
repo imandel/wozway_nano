@@ -21,7 +21,8 @@ async function fixture(options:ConstructorParameters<typeof CompatibilityCopies>
     const previews=ids.map(id=>({id,streamId:'live/stream',status:'complete',egressId:'EG_test',width:128,height:64,createdAt:1,updatedAt:1,output:`files/${id}.mp4`,size:sourceBytes.length}));
     for(const p of previews)await writeFile(join(root,p.output),sourceBytes);
     await writeFile(join(root,'journal.json'),JSON.stringify({version:1,previews}));
-    const worker=new CompatibilityCopies(root,options);workers.push(worker);await worker.ready;return{root,worker,previews};
+    // These tests exercise the conversion path itself, which production keeps switched off.
+    const worker=new CompatibilityCopies(root,{acceptRequests:true,...options});workers.push(worker);await worker.ready;return{root,worker,previews};
 }
 async function wait(worker:CompatibilityCopies,id:string,accept:(status:any)=>boolean,timeout=5000) {
     const deadline=Date.now()+timeout;while(Date.now()<deadline){const value=worker.status(id);if(accept(value))return value!;await Bun.sleep(10);}throw Error('Timed out: '+JSON.stringify(worker.status(id)));
@@ -72,11 +73,11 @@ test('duration/output limits and a mislabeled MP4 output fail validation instead
     const short=await fixture({maxDurationSeconds:0.1});await short.worker.request(ids[0]!);expect((await wait(short.worker,ids[0]!,s=>s?.status==='failed')).error).toContain('duration');
     const limited=await fixture({maxOutputBytes:100});await limited.worker.request(ids[0]!);expect((await wait(limited.worker,ids[0]!,s=>s?.status==='failed')).status).toBe('failed');expect(limited.worker.asset(ids[0]!)).toBeNull();
     const wrong=await fixture();await wrong.worker.shutdown();const fake=await script(wrong.root,'fake-ffmpeg',`for out do :; done\ncp '${join(wrong.root,wrong.previews[0]!.output)}' "$out"`);
-    const worker=new CompatibilityCopies(wrong.root,{ffmpeg:fake});workers.push(worker);await worker.request(ids[0]!);expect((await wait(worker,ids[0]!,s=>s?.status==='failed')).error).toContain('codec');expect(worker.asset(ids[0]!)).toBeNull();
+    const worker=new CompatibilityCopies(wrong.root,{acceptRequests:true,ffmpeg:fake});workers.push(worker);await worker.request(ids[0]!);expect((await wait(worker,ids[0]!,s=>s?.status==='failed')).error).toContain('codec');expect(worker.asset(ids[0]!)).toBeNull();
 });
 test('single active child plus two queued jobs, duplicate admission, bounded shutdown and restart interruption',async()=>{
     const f=await fixture();await f.worker.shutdown();const slow=await script(f.root,'slow-ffmpeg','exec sleep 60');
-    const worker=new CompatibilityCopies(f.root,{ffmpeg:slow});workers.push(worker);
+    const worker=new CompatibilityCopies(f.root,{acceptRequests:true,ffmpeg:slow});workers.push(worker);
     await worker.request(ids[0]!);await wait(worker,ids[0]!,s=>s?.phase==='encoding');
     const duplicate=await worker.request(ids[0]!);expect(duplicate.status).toBe('running');
     await Promise.all([worker.request(ids[1]!),worker.request(ids[2]!)]);await expect(worker.request(ids[3]!)).rejects.toMatchObject({status:429});
@@ -84,19 +85,19 @@ test('single active child plus two queued jobs, duplicate admission, bounded shu
     for(const id of ids.slice(0,3))expect(worker.status(id)!.status).toBe('interrupted');
     const journal=JSON.parse(await readFile(join(f.root,'compatibility-journal.json'),'utf8'));journal.jobs[0].status='running';await writeFile(join(f.root,'compatibility-journal.json'),JSON.stringify(journal));
     await mkdir(join(f.root,journal.jobs[0].temporary));await writeFile(join(f.root,journal.jobs[0].temporary,'owned.partial'),'temporary');
-    const restart=new CompatibilityCopies(f.root);workers.push(restart);await restart.ready;expect(restart.status(ids[0]!)!.status).toBe('interrupted');await Bun.sleep(50);expect(restart.asset(ids[0]!)).toBeNull();
+    const restart=new CompatibilityCopies(f.root,{acceptRequests:true});workers.push(restart);await restart.ready;expect(restart.status(ids[0]!)!.status).toBe('interrupted');await Bun.sleep(50);expect(restart.asset(ids[0]!)).toBeNull();
     expect((await readdir(join(f.root,'compatibility'))).some(n=>n.startsWith('.tmp-'))).toBe(false);
     await restart.request(ids[0]!);expect((await wait(restart,ids[0]!,s=>s?.status==='ready')).status).toBe('ready');expect(hash(await readFile(join(f.root,f.previews[0]!.output)))).toBe(hash(sourceBytes));
 });
 test('tool failure and timeouts stay failed; explicit retry after restart can prepare safely',async()=>{
     const f=await fixture({ffmpeg:'/nonexistent/ffmpeg'});await f.worker.request(ids[0]!);const failed=await wait(f.worker,ids[0]!,s=>s?.status==='failed');expect(failed.error).not.toContain(f.root);await f.worker.shutdown();
-    const retry=new CompatibilityCopies(f.root);workers.push(retry);await retry.request(ids[0]!);await wait(retry,ids[0]!,s=>s?.status==='ready');await retry.shutdown();
-    const slow=await script(f.root,'timeout-ffmpeg','exec sleep 60');const timed=new CompatibilityCopies(f.root,{ffmpeg:slow,timeoutMs:200});workers.push(timed);await timed.request(ids[1]!);expect((await wait(timed,ids[1]!,s=>s?.status==='failed')).error).toContain('time limit');
+    const retry=new CompatibilityCopies(f.root,{acceptRequests:true});workers.push(retry);await retry.request(ids[0]!);await wait(retry,ids[0]!,s=>s?.status==='ready');await retry.shutdown();
+    const slow=await script(f.root,'timeout-ffmpeg','exec sleep 60');const timed=new CompatibilityCopies(f.root,{acceptRequests:true,ffmpeg:slow,timeoutMs:200});workers.push(timed);await timed.request(ids[1]!);expect((await wait(timed,ids[1]!,s=>s?.status==='failed')).error).toContain('time limit');
 });
 test('tampered derived journal paths and symlinked derived directory fail closed',async()=>{
     const f=await fixture();await f.worker.shutdown();await writeFile(join(f.root,'compatibility-journal.json'),JSON.stringify({version:1,jobs:[{id:ids[0],attempt:'00000000-0000-0000-0000-000000000001',status:'running',output:'../original.mp4',temporary:'../files',createdAt:1,updatedAt:1}]}));
-    const corrupt=new CompatibilityCopies(f.root);await expect(corrupt.ready).rejects.toThrow('journal');
+    const corrupt=new CompatibilityCopies(f.root,{acceptRequests:true});await expect(corrupt.ready).rejects.toThrow('journal');
     expect(hash(await readFile(join(f.root,f.previews[0]!.output)))).toBe(hash(sourceBytes));
     await rm(join(f.root,'compatibility'),{recursive:true});await symlink('/tmp',join(f.root,'compatibility'));
-    const unsafe=new CompatibilityCopies(f.root);await expect(unsafe.ready).rejects.toThrow('Unsafe compatibility directory');
+    const unsafe=new CompatibilityCopies(f.root,{acceptRequests:true});await expect(unsafe.ready).rejects.toThrow('Unsafe compatibility directory');
 });

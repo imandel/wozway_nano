@@ -1,0 +1,9 @@
+{
+  "name": "wozway-recordings",
+  "main": "worker.js",
+  "compatibility_date": "2026-09-01",
+  "account_id": "b43193ff696d5d7ed4757f6de948692f",
+  "r2_buckets": [{ "binding": "RECORDINGS", "bucket_name": "wozway-recordings" }],
+  "vars": { "UPLOAD_ORIGIN": "https://174.138.77.90.sslip.io" },
+  "observability": { "enabled": false }
+}

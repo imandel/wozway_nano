@@ -1,3 +1,6 @@
+import { normalizeCameraUp } from './frontend/camera-up.js';
+import { reportedProjection } from './preview-projection';
+import { normalizePreviewCalibration } from './frontend/preview-calibration.js';
 import { liveKitFromEnv, mintToken } from './livekit';
 import { ViewerFaultLog } from './viewer-faults';
 import { WebhookReceiver } from 'livekit-server-sdk';
@@ -23,6 +26,10 @@ import type {
 } from './types';
 import { mkdir, exists, readdir, readFile } from 'fs/promises';
 import { Sessions, appendSessionLog } from './sessions';
+import { r2FromEnv } from './r2-archive';
+import { DiagnosticsLog } from './diagnostics';
+import { importsFromEnv } from './r2-imports';
+import { mirrorPreviews, previewKey, pruneLocalPreviews } from './r2-previews';
 import { validCommandAction, validateCommand, validateDeviceState, validateSensorData, validateSpeechEvent, validStreamId } from './validation';
 import { join, resolve } from 'path';
 
@@ -69,7 +76,8 @@ function safeFrameShape(f: any): Record<string, unknown> | null {
 }
 
 const viewerFaults = new ViewerFaultLog(config.recordingsPath);
-const masterArchive = new MasterArchive(Bun.env.MASTER_RECORDINGS_PATH ?? join(config.recordingsPath, 'masters'));
+const r2Archive = r2FromEnv(Bun.env);
+const masterArchive = new MasterArchive(Bun.env.MASTER_RECORDINGS_PATH ?? join(config.recordingsPath, 'masters'), r2Archive);
 let connectionCounter = 0;
 
 // Track devices and wizards per stream
@@ -87,7 +95,13 @@ let capture = liveKit && sharedSecret && Bun.env.LIVEKIT_EGRESS_ENABLED === '1'
             stream_start_time:p.streamStartTime, egress_started_at_ns:p.startedAt, egress_ended_at_ns:p.endedAt });
     }) : null;
 const webhookReceiver = liveKit ? new WebhookReceiver(liveKit.apiKey, liveKit.apiSecret) : null;
-let compatibility: CompatibilityCopies | undefined = new CompatibilityCopies(previewRoot,{ffmpeg:Bun.env.FFMPEG_PATH,ffprobe:Bun.env.FFPROBE_PATH});
+let compatibility: CompatibilityCopies | undefined = new CompatibilityCopies(previewRoot,{ffmpeg:Bun.env.FFMPEG_PATH,ffprobe:Bun.env.FFPROBE_PATH,
+    acceptRequests: Bun.env.COMPATIBILITY_COPIES === 'on',
+    restore: r2Archive ? async (id,output) => {
+        const ref=await r2Archive.reference(previewKey(id));
+        if(!ref)throw Object.assign(new Error('Preview is not in the archive'),{code:'ENOENT'});
+        await r2Archive.download(ref,previewRoot,output);
+    } : undefined});
 void compatibility.ready.catch(() => {});
 void capture?.ready.catch(() => {});
 function previewFailure(error: unknown) { console.error('Preview capture unavailable (SD untouched):', error); }
@@ -266,12 +280,15 @@ async function handleDeviceMessage(ws: any, connInfo: ConnectionInfo, data: any)
             const d = data.diagnostics;
             if (Number.isSafeInteger(d.versionCode) && typeof d.deviceOwner === 'boolean' && ['cameraPhase','mediaPhase','sessionPhase'].every(k => typeof d[k] === 'string' && /^[A-Za-z0-9_-]{1,80}$/.test(d[k])) && Array.isArray(d.events) && d.events.length <= 256 && d.events.every((e: any) => Number.isSafeInteger(e.at) && typeof e.event === 'string' && /^[A-Za-z0-9_.:-]{1,120}$/.test(e.event)))
                 safe = { type: data.type, diagnostics: { versionCode:d.versionCode, deviceOwner:d.deviceOwner, cameraPhase:d.cameraPhase, mediaPhase:d.mediaPhase, sessionPhase:d.sessionPhase,
+                    ...(['present','absent','multiple','unknown'].includes(d.cameraUsb) ? {cameraUsb:d.cameraUsb} : {}),
+                    ...(typeof d.cameraAutoConnect === 'boolean' ? {cameraAutoConnect:d.cameraAutoConnect} : {}),
                     ...(['phone','bluetooth','wired','unknown'].includes(d.micRoute) ? {micRoute:d.micRoute} : {}),
                     ...(['auto','phone','bluetooth'].includes(d.configuredAudioRoute) ? {configuredAudioRoute:d.configuredAudioRoute} : {}),
                     ...(typeof d.configurationBoundaryHeld === 'boolean' ? {configurationBoundaryHeld:d.configurationBoundaryHeld} : {}),
                     // Which protection the system removed, in the operator's words. Dropped once by this
                     // very projection; six discontinuities were recorded with no way to read their cause.
                     ...(safeProtections(d.protections) ? {protections:safeProtections(d.protections)} : {}),
+                    ...(normalizeCameraUp(d.cameraUp) ? {cameraUp:normalizeCameraUp(d.cameraUp)} : {}),
                     ...(safeFrameShape(d.frameShape) ? {frameShape:safeFrameShape(d.frameShape)} : {}),
                     ...(typeof d.diagnosticStorageError === 'string' && /^[A-Za-z0-9_]{1,100}$/.test(d.diagnosticStorageError) ? {diagnosticStorageError:d.diagnosticStorageError} : {}),
                     // Bounded, identifier-free: counts and phases only, never paths or ids.
@@ -340,8 +357,36 @@ async function handleDeviceMessage(ws: any, connInfo: ConnectionInfo, data: any)
                 lifecycleEntry.error_message = data.error;
             }
 
-            await writeLogEntry(session, lifecycleEntry);
-            if (capture) await capture.bind(streamId, { sessionId: session.sessionId,
+            const calibrationReport = { video_track_id: data.videoTrackId ?? null,
+                stream_start_time: data.streamStartTime ?? null, calibration: normalizePreviewCalibration(data.calibration) };
+            const calibrationKey = JSON.stringify(calibrationReport);
+            if (session.previewCalibrationKey !== calibrationKey) {
+                session.previewCalibrationKey = calibrationKey; // reserve before yielding to another WS event
+                await appendSessionLog(session, { type: 'preview_calibration', server_timestamp: Date.now(), ...calibrationReport }).catch(error => {
+                    if (session!.previewCalibrationKey === calibrationKey) delete session!.previewCalibrationKey;
+                    console.error('Preview calibration log write failed:', error);
+                });
+            }
+            // Camera-level heartbeats are not lifecycle transitions (nor thousands of timeline events).
+            const lifecycleKey = JSON.stringify([data.camera,data.stream,data.session,data.masterRecordingId,data.streamStartTime,data.videoTrackId,data.error]);
+            if (session.lifecycleKey !== lifecycleKey) {
+                session.lifecycleKey = lifecycleKey;
+                await appendSessionLog(session, lifecycleEntry).catch(error => {
+                    if (session!.lifecycleKey === lifecycleKey) delete session!.lifecycleKey;
+                    console.error('Session log write failed:', error);
+                });
+            }
+            const upReport = { video_track_id: data.videoTrackId ?? null, stream_start_time: data.streamStartTime ?? null,
+                camera_up: ['live','starting'].includes(data.stream) && data.camera === 'connected' ? normalizeCameraUp(data.cameraUp) : null };
+            const upKey = JSON.stringify(upReport);
+            if (session.cameraUpKey !== upKey) {
+                session.cameraUpKey = upKey;
+                await appendSessionLog(session, { type: 'camera_up', server_timestamp: Date.now(), ...upReport }).catch(error => {
+                    if (session!.cameraUpKey === upKey) delete session!.cameraUpKey;
+                    console.error('Camera up log write failed:', error);
+                });
+            }
+            if (capture) await capture.bind(streamId, { sessionId: session.sessionId, previewProjection: reportedProjection(data),
                 ...(data.masterRecordingId ? { masterRecordingId: data.masterRecordingId } : {}),
                 ...(data.streamStartTime ? { streamStartTime: data.streamStartTime } : {}) }).catch(previewFailure);
 
@@ -486,7 +531,26 @@ if (capture) {
     }
 }
 
-const library = new RecordingLibrary(config.recordingsPath, Bun.env.MASTER_RECORDINGS_PATH ?? join(config.recordingsPath, 'masters'), previewRoot, capture, sharedSecret, Bun.env.WIZARD_PUBLIC_ORIGIN, compatibility);
+const diagnostics = new DiagnosticsLog(config.recordingsPath, sharedSecret);
+const library = new RecordingLibrary(config.recordingsPath, Bun.env.MASTER_RECORDINGS_PATH ?? join(config.recordingsPath, 'masters'), previewRoot, capture, sharedSecret, Bun.env.WIZARD_PUBLIC_ORIGIN, compatibility, r2Archive, importsFromEnv(Bun.env));
+// Durable multipart progress survives restart; active previews are never touched.
+let r2MirrorBusy = false;
+const r2MirrorTimer = r2Archive ? setInterval(async () => {
+    if(r2MirrorBusy || !capture)return;
+    r2MirrorBusy=true;
+    try {
+        const previews=capture.list();
+        await mirrorPreviews(r2Archive,previewRoot,previews);
+        // Local previews become a cache only after a verified archive copy and the retention window.
+        const retentionMs=Math.max(0,Number(Bun.env.PREVIEW_LOCAL_RETENTION_HOURS ?? 24))*3600_000;
+        const removed=await pruneLocalPreviews(r2Archive,previewRoot,previews,
+            {retentionMs,busy:id=>['queued','running'].includes(compatibility?.status(id)?.status ?? '')});
+        if(removed.length)console.log(`Local preview cache released for ${removed.length} archived preview(s)`);
+    }
+    catch { console.warn('R2 preview mirror pending; local originals retained for retry'); }
+    finally { r2MirrorBusy=false; }
+},60_000) : null;
+r2MirrorTimer?.unref();
 
 const server = Bun.serve<WebSocketData, {}>({
     hostname: Bun.env.WIZARD_SERVER_HOST ?? '0.0.0.0',
@@ -532,6 +596,7 @@ const server = Bun.serve<WebSocketData, {}>({
             catch(e:any) { previewFailure(e); return Response.json({error:e instanceof HttpError ? e.message : 'Preview reconciliation failed'}, {status:e instanceof HttpError ? e.status : 503,headers:{'Cache-Control':'no-store'}}); }
         }
         if (url.pathname === '/api/library' || url.pathname.startsWith('/api/library/')) return library.handle(req);
+        if (url.pathname === '/api/diagnostics') return diagnostics.handle(req);
         if (url.pathname.startsWith('/api/device/releases/')) return deviceRelease(req,Bun.env.DEVICE_RELEASES_PATH,sharedSecret);
 
         // Legacy HTTP hooks/status/session/bundles require Bearer, even on loopback: a local

@@ -4,6 +4,7 @@ import { join, resolve } from 'node:path';
 import { atomicJson, readJson, safeFile } from './storage';
 import { boundedBody, HttpError } from './masters';
 import { validStreamId } from './validation';
+import { validPreviewProjection, mergePreviewProjection, type PreviewProjection } from './preview-projection';
 import type { LiveKitConfig } from './livekit';
 
 export interface Preview {
@@ -13,8 +14,9 @@ export interface Preview {
     egressId?: string; error?: string; output: string;
     startedAt?: string; endedAt?: string; durationNs?: string; size?: number;
     sessionId?: string; masterRecordingId?: string; streamStartTime?: number;
+    previewProjection?: PreviewProjection | null;
 }
-interface Binding { sessionId: string; masterRecordingId?: string; streamStartTime?: number; stopped?: boolean }
+interface Binding { sessionId: string; masterRecordingId?: string; streamStartTime?: number; stopped?: boolean; previewProjection?: PreviewProjection | null }
 interface Journal { version: 1; previews: Preview[]; bindings: Record<string, Binding>; seen: string[] }
 export interface EgressServices {
     rooms(): Promise<any[]>; participants(room: string): Promise<any[]>;
@@ -27,7 +29,7 @@ function validPreview(p: any) {
         [p.roomSid,p.participantSid,p.videoTrackId,p.audioTrackId].every(sid) &&
         ['starting','active','ending','complete','failed','uncertain'].includes(p.status) &&
         Number.isFinite(p.createdAt) && p.createdAt > 0 && Number.isFinite(p.updatedAt) &&
-        Number.isFinite(p.width) && Number.isFinite(p.height) && (!p.egressId || sid(p.egressId));
+        Number.isFinite(p.width) && Number.isFinite(p.height) && (!p.egressId || sid(p.egressId)) && validPreviewProjection(p.previewProjection);
 }
 const text = (v: any) => typeof v === 'string' ? v.slice(0, 1000) : String(v ?? '').slice(0, 1000);
 const filePath = (info: any) => info.request?.case === 'trackComposite' ? info.request.value.fileOutputs?.[0]?.filepath : undefined;
@@ -43,7 +45,9 @@ export function sdkEgress(config: LiveKitConfig, host = config.url.replace(/^ws/
         start: (p, path) => egress.startTrackCompositeEgress(p.streamId,
             new EncodedFileOutput({ fileType: EncodedFileType.MP4, filepath: path, disableManifest: true }),
             { videoTrackId: p.videoTrackId, audioTrackId: p.audioTrackId, encodingOptions: new EncodingOptions({
-                width:p.width,height:p.height,framerate:30,videoCodec:VideoCodec.H264_BASELINE,videoBitrate:4000,
+                // Transcode at the publish ceiling: a saved preview should not look worse than the
+                // live view it came from. This is still a second encode, not a copy of the original.
+                width:p.width,height:p.height,framerate:30,videoCodec:VideoCodec.H264_BASELINE,videoBitrate:12000,
                 audioCodec:AudioCodec.AAC,audioBitrate:128,audioFrequency:48000 }) }),
     };
 }
@@ -69,7 +73,7 @@ export class PreviewCapture {
             if (state.version !== 1 || !Array.isArray(state.previews) || state.previews.length > this.maxRecords ||
                 !Array.isArray(state.seen) || state.seen.length > 1024 || !state.bindings || Object.keys(state.bindings).length > 64) throw new Error('Invalid preview journal');
             if (!state.previews.every(validPreview) || state.seen.some((id:any) => typeof id !== 'string' || id.length > 200) ||
-                Object.entries(state.bindings).some(([stream,b]:[string,any]) => !validStreamId(stream) || !b || typeof b.sessionId !== 'string' || b.sessionId.length > 100)) throw new Error('Invalid preview journal entries');
+                Object.entries(state.bindings).some(([stream,b]:[string,any]) => !validStreamId(stream) || !b || typeof b.sessionId !== 'string' || b.sessionId.length > 100 || !validPreviewProjection(b.previewProjection))) throw new Error('Invalid preview journal entries');
             this.state = state;
             this.state.bindings = Object.assign(Object.create(null), state.bindings);
         } catch (e: any) { if (e.code !== 'ENOENT') { this.error = 'Preview journal unavailable; capture disabled'; throw e; } }
@@ -88,7 +92,9 @@ export class PreviewCapture {
     async bind(stream: string, binding: Binding) {
         return this.serial(async () => {
             if (!this.state.bindings[stream] && Object.keys(this.state.bindings).length >= 64) throw new Error('Preview stream capacity reached');
+            if (!validPreviewProjection(binding.previewProjection)) throw new Error('Invalid preview projection');
             const old = this.state.bindings[stream];
+            if (binding.previewProjection) binding.previewProjection = mergePreviewProjection(old?.previewProjection, binding.previewProjection);
             // A stopped generation cannot be reopened by a delayed same-session snapshot.
             if (old?.stopped && (old.sessionId === binding.sessionId ||
                 old.streamStartTime !== undefined && old.streamStartTime === binding.streamStartTime)) binding.stopped = true;
@@ -99,6 +105,11 @@ export class PreviewCapture {
                 p.sessionId ??= binding.sessionId;
                 p.masterRecordingId ??= binding.masterRecordingId;
                 p.streamStartTime ??= binding.streamStartTime;
+                if (binding.previewProjection?.videoTrackId === p.videoTrackId) {
+                    p.previewProjection = mergePreviewProjection(p.previewProjection, binding.previewProjection);
+                    // The exact publication wins over a previous attempt's early session binding.
+                    p.streamStartTime = p.previewProjection.streamStartTime;
+                }
             }
             await this.save();
         });
@@ -218,6 +229,8 @@ export class PreviewCapture {
             const p: Preview = { id, streamId: name, roomSid: room.sid, participantSid: phone.sid,
                 videoTrackId: video.sid, audioTrackId: audio.sid, width: video.width ?? 0, height: video.height ?? 0, createdAt: Date.now(), updatedAt: Date.now(),
                 output: `files/${id}.mp4`, status: 'starting', ...this.state.bindings[name] };
+            if (p.previewProjection?.videoTrackId !== p.videoTrackId) delete p.previewProjection;
+            else if (p.previewProjection) p.streamStartTime = p.previewProjection.streamStartTime;
             this.state.previews.push(p); await this.save();
             if (video.mimeType?.toLowerCase() !== 'video/h264' || audio.mimeType?.toLowerCase() !== 'audio/opus' ||
                 !Number.isInteger(p.width) || !Number.isInteger(p.height) || p.width !== p.height * 2 || p.width > 1920 || p.height < 16 || p.height % 2) {

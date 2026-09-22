@@ -6,6 +6,8 @@ import { HttpError, validRecording, validManifest, boundedBody } from './masters
 import { fileResponse, readJson, safeFile } from './storage';
 import type { PreviewCapture } from './egress';
 import type { CompatibilityCopies } from './compatibility';
+import { validRemote, type R2Archive, type RemoteAsset } from './r2-archive';
+import type { BrowserImports } from './r2-imports';
 
 const COOKIE = 'woz_library';
 const TTL = 1800;
@@ -48,14 +50,14 @@ export class LibraryAuth {
         return expected.length === actual.length && timingSafeEqual(expected, actual);
     }
 }
-interface Asset { id: string; name: string; kind: string; mime: string; size: number; projection: string; browserPlayable: boolean; root: string; path: string }
+interface Asset { id: string; name: string; kind: string; mime: string; size: number; projection: string; browserPlayable: boolean; root: string; path: string; remote?: RemoteAsset; note?: string }
 interface Item { id: string; kind: string; streamId: string; createdAt: number; status: string; [key:string]: any }
 const opaque = (s: string) => createHash('sha256').update(s).digest('hex');
 export class RecordingLibrary {
     readonly auth: LibraryAuth;
     constructor(private recordings: string, private masters: string, private previewRoot: string,
         private capture: PreviewCapture | null, secret: string | null, origin?: string,
-        private compatibility?: CompatibilityCopies) { this.auth = new LibraryAuth(secret, origin); }
+        private compatibility?: CompatibilityCopies, private r2?: R2Archive | null, private imports?: BrowserImports | null) { this.auth = new LibraryAuth(secret, origin); }
     private async names(root: string) {
         try { return (await readdir(root, { withFileTypes: true })).filter(e => !e.isSymbolicLink()); }
         catch (e: any) { if (e.code === 'ENOENT') return []; throw e; }
@@ -118,6 +120,29 @@ export class RecordingLibrary {
     private publicItem(item: Item) {
         return Object.fromEntries(Object.entries(item).filter(([k]) => !k.startsWith('_') && !['output','roomSid','participantSid'].includes(k)));
     }
+    /**
+     * Laptop uploads are attached by camera filename only, and always as downloads. A filename
+     * match is not proof that these bytes are this session's capture, so the claim stays visible.
+     */
+    private async importedOriginals(item: Item, inventory: Item[], assets: Asset[]) {
+        const notes: string[] = [];
+        if (!this.imports || !this.r2) return notes;
+        const master = item.kind === 'master' ? item
+            : item.masterRecordingId ? inventory.find(i => i.kind === 'master' && i.masterRecordingId === item.masterRecordingId) : undefined;
+        const paths: string[] = master?.record?.files ?? [];
+        for (const path of paths.slice(0, 16)) {
+            if (typeof path !== 'string') continue;
+            const name = basename(path);
+            if (assets.some(a => a.kind === 'original' && a.name === name)) continue;
+            const { match, note } = await this.imports.match(path, master!.masterRecordingId);
+            if (note) notes.push(note);
+            if (!match || !validRemote(match.remote)) continue;
+            assets.push({ id: `import-${match.receipt.id}`, root: '', path: '', name, kind: 'import', mime: 'application/octet-stream',
+                size: match.remote.size, projection: 'unknown', browserPlayable: false, remote: match.remote,
+                note: `Full-quality original uploaded from a laptop, matched by camera filename${match.declared ? ' and an operator-declared recording ID' : ''}. Verified checksum on upload; the archive did not witness the capture.` });
+        }
+        return notes;
+    }
     private async assets(item: Item): Promise<Asset[]> {
         const assets: Asset[] = [];
         const add = async (id: string, root: string, path: string, name: string, kind: string, mime: string, playable = false) => {
@@ -125,7 +150,9 @@ export class RecordingLibrary {
             catch (e: any) { if (e.code !== 'ENOENT') throw e; }
         };
         if (item.kind === 'preview' && item.status === 'complete') {
-            await add('video',this.previewRoot,item.output,`${item.id}.mp4`,'preview','video/mp4',true);
+            const remote = await this.r2?.reference(`wozway/previews/${item.id}.mp4`);
+            if(remote) assets.push({id:'video',root:'',path:'',name:`${item.id}.mp4`,kind:'preview',mime:'video/mp4',size:remote.size,projection:'dual-fisheye',browserPlayable:true,remote});
+            else await add('video',this.previewRoot,item.output,`${item.id}.mp4`,'preview','video/mp4',true);
             const compatible=this.compatibility?.asset(item.id);
             if(compatible)await add('compatibility',this.previewRoot,compatible.path,compatible.name,'preview','video/webm',true);
         }
@@ -133,14 +160,20 @@ export class RecordingLibrary {
         if (item.kind === 'master') {
             await add('metadata',this.masters,`${item._dir}/recording.json`,'recording.json','metadata','application/json');
             await add('manifest',this.masters,`${item._dir}/manifest.json`,'manifest.json','metadata','application/json');
-            for (const f of item._manifest?.manifest.files ?? []) if (item._manifest.files[f.id]?.complete)
-                await add(f.id,this.masters,`${item._dir}/${f.id}-${basename(f.path)}`,basename(f.path),'original','application/octet-stream');
+            for (const f of item._manifest?.manifest.files ?? []) if (item._manifest.files[f.id]?.complete) {
+                const remote = item._manifest.files[f.id].remote;
+                if(remote) {
+                    if(!this.r2 || !validRemote(remote) || remote.size!==f.size || remote.sha256!==item._manifest.files[f.id].sha256 ||
+                        remote.key!==`wozway/masters/${item._dir}/${remote.sha256}-${basename(f.path)}`) throw new HttpError(503,'Remote archive unavailable');
+                    assets.push({id:f.id,root:'',path:'',name:basename(f.path),kind:'original',mime:'application/octet-stream',size:f.size,projection:'unknown',browserPlayable:false,remote});
+                } else await add(f.id,this.masters,`${item._dir}/${f.id}-${basename(f.path)}`,basename(f.path),'original','application/octet-stream');
+            }
         }
         return assets;
     }
     private assetView(item: Item, a: Asset) {
-        const {root,path,...view} = a; const url = `/api/library/${item.id}/files/${a.id}`;
-        return { ...view, url, downloadUrl: `${url}?download=1` };
+        const {root,path,remote,...view} = a; const url = `/api/library/${item.id}/files/${a.id}`;
+        return { ...view, storage: remote ? 'r2' : 'local', url, downloadUrl: `${url}?download=1` };
     }
     async handle(req: Request): Promise<Response> {
         try {
@@ -168,19 +201,22 @@ export class RecordingLibrary {
             const item = inventory.find(i=>i.id===parts[3]); if (!item) throw new HttpError(404,'Recording not found');
             if(item.kind==='preview')await this.compatibility?.refresh(item.id);
             const assets = await this.assets(item);
+            const importNotes = await this.importedOriginals(item, inventory, assets);
             if (parts.length === 4) {
                 const linkedPreviews = inventory.filter(i=>i.kind==='preview' && (i.id===item.id || item.kind==='master' && i.masterRecordingId===item.masterRecordingId || item.kind==='session' && i.sessionId===item.sessionId));
                 const sessions = inventory.filter(i=>i.kind==='session' && (i.id===item.id || linkedPreviews.some(p=>p.sessionId===i.sessionId) || item.kind==='master' && i.masterRecordingId===item.masterRecordingId));
                 return json({ ...this.publicItem(item), files:assets.map(a=>this.assetView(item,a)),
                     compatibility: item.kind==='preview' ? this.compatibility?.status(item.id)??null : null,
+                    compatibilityRequests: item.kind==='preview' ? this.compatibility?.accepting === true : false,
                     previews: linkedPreviews.map(p=>this.publicItem(p)),
                     sessions: sessions.map(s=>({sessionId:s.sessionId,streamStartTime:linkedPreviews.find(p=>p.sessionId===s.sessionId)?.streamStartTime ?? s.streamStartTime ?? null,logUrl:`/api/library/${s.id}/files/log`})),
-                    metadataUrl: `/api/library/${item.id}/metadata`,
+                    metadataUrl: `/api/library/${item.id}/metadata`, importNotes,
                     alignment:{cameraClockUnit:'sdk-native',cameraClockUnitsCalibrated:false,egressTimeUnit:'nanoseconds',streamStartTimeUnit:'phone-epoch-ms',frameExact:false} });
             }
             if (parts.length===5 && parts[4]==='metadata') return json(this.publicItem(item),200,{'Content-Disposition':`attachment; filename="${item.id}.json"`});
             if (parts.length===6 && parts[4]==='files') {
                 const a = assets.find(a=>a.id===parts[5]); if(!a) throw new HttpError(404,'File not available');
+                if(a.remote) return await this.r2!.response(req,a.remote,a.name);
                 return await fileResponse(req,a.root,a.path,a.name,a.mime);
             }
             throw new HttpError(404,'Unknown library route');

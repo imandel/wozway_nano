@@ -1,0 +1,10 @@
+import { r2FromEnv } from '../r2-archive';
+import { mirrorPreviews } from '../r2-previews';
+import { readJson } from '../storage';
+const archive=r2FromEnv(Bun.env);if(!archive)throw new Error('R2 not configured');
+const id=process.argv[2];if(!/^preview-[a-f0-9-]{36}$/.test(id??''))throw new Error('Provide one completed preview ID');
+const root=Bun.env.PREVIEW_RECORDINGS_PATH;if(!root)throw new Error('Preview root missing');
+const journal=await readJson(root,'journal.json');const preview=journal.previews.find((p:any)=>p.id===id&&p.status==='complete');if(!preview)throw new Error('Completed preview not found');
+console.log('Mirroring completed preview',id);
+await mirrorPreviews(archive,root,[preview]);
+console.log('R2 verified',await archive.reference(`wozway/previews/${id}.mp4`));

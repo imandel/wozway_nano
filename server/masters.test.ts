@@ -196,3 +196,11 @@ test('card maintenance commands validate confirmation and stay out of other acti
     expect(validateCommand({ type: 'command', action: 'stop_stream', confirm: 'TESTCAM0000001' })).toBe(false);
     expect(validateCommand({ type: 'command', action: 'format_storage', confirm: 'TESTCAM0000001', recordingId: 'x' })).toBe(false);
 });
+
+test('explicit camera-query calibration keeps its distinct schema and cannot be mistaken for preview calibration',async()=>{
+    const {validCalibration}=await import('./validation');
+    const status={type:'camera_status',timestamp:1000,health:null,recordings:[],calibration:{mediaOffset:'2_500_500',mediaOffsetV2:null,mediaOffsetV3:'opaque_3',mediaOffsetV6:'',originOffset:'2_500_500',originOffsetV2:null,originOffsetV3:null,rollingShutterMs:5.53125}};
+    expect(validCameraStatus(status)).toBe(true);expect(validCalibration(status.calibration)).toBe(false);
+    expect(validCameraStatus({...status,calibration:{offsetV1:'different preview schema'}})).toBe(false);
+    for(const bad of [{rollingShutterMs:'5'},{mediaOffset:'<script>'},{mediaOffset:'a'.repeat(4097)}])expect(validCameraStatus({...status,calibration:bad})).toBe(false);
+});

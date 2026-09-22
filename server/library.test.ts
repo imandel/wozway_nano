@@ -102,3 +102,16 @@ test('library exposes verified SD originals as downloads, links SD-only logs and
     expect(preview.files[0].browserPlayable).toBe(true);expect(preview.files[0].projection).toBe('dual-fisheye');expect(preview.files[0].kind).toBe('preview');
     expect(await (await library.handle(request(preview.files[0].url,{headers:{...bearer,range:'bytes=0-2'}}))).text()).toBe('pre');
 });
+
+test('saved preview detail and metadata retain exact SDK provenance even with capture disabled',async()=>{
+    const root=await fixture(),previews=join(root,'previews'),id='preview-00000000-0000-0000-0000-000000000003';
+    await mkdir(previews);
+    const previewProjection={version:1,videoTrackId:'TR_one',streamStartTime:1000,changed:false,calibration:{offsetV1:'synthetic',offsetV3:'opaque_3',cropOffsetX:12,previewWidth:1920}};
+    const item={id,streamId:'live/stream',createdAt:123,status:'failed',output:`files/${id}.mp4`,videoTrackId:'TR_one',streamStartTime:1000,previewProjection};
+    await writeFile(join(previews,'journal.json'),JSON.stringify({version:1,previews:[item]}));
+    const library=new RecordingLibrary(root,join(root,'masters'),previews,null,'secret');
+    for(const suffix of ['', '/metadata']){
+        const response=await library.handle(request(`/api/library/${id}${suffix}`,{headers:bearer}));expect(response.status).toBe(200);
+        const detail:any=await response.json();expect(detail.previewProjection).toEqual(previewProjection);expect(detail.videoTrackId).toBe('TR_one');expect(detail.output).toBeUndefined();
+    }
+});

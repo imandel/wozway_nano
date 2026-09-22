@@ -1,4 +1,5 @@
-import { mkdir, lstat, readFile, rename, open, statfs, realpath } from 'node:fs/promises';
+import { mkdir, lstat, readFile, rename, open, statfs, realpath, unlink } from 'node:fs/promises';
+import type { R2Archive, RemoteAsset } from './r2-archive';
 import { constants } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { resolve, join, basename, dirname } from 'node:path';
@@ -38,7 +39,7 @@ export async function boundedBody(req: Request, limit: number): Promise<Uint8Arr
     } catch (e) { await reader.cancel().catch(() => {}); throw e; }
 }
 export class HttpError extends Error { constructor(readonly status: number, message: string) { super(message); } }
-interface UploadState { manifest: MasterManifest; files: Record<string, { offset: number; sha256?: string; complete: boolean }>; complete: boolean }
+interface UploadState { manifest: MasterManifest; files: Record<string, { offset: number; sha256?: string; complete: boolean; remote?: RemoteAsset }>; complete: boolean }
 
 /** One trusted-rig archive. No arbitrary paths, overwrites of completed files, or SD deletion. */
 export class MasterArchive {
@@ -46,7 +47,7 @@ export class MasterArchive {
     private noteTails = new Map<string, Promise<void>>();
     private notesPending = 0;
     private root: Promise<string>;
-    constructor(directory: string) {
+    constructor(directory: string, private r2?: R2Archive | null) {
         this.root = mkdir(resolve(directory), { recursive: true, mode: 0o700 }).then(() => realpath(resolve(directory)));
     }
     private async directory(id: string, create = false): Promise<string> {
@@ -181,9 +182,20 @@ export class MasterArchive {
                     } finally { await input.close(); }
                     if (digest.digest('hex') !== value.sha256) throw new HttpError(422, 'Whole-file checksum mismatch');
                     if (!done) await rename(part, complete);
+                    // A configured R2 destination must be verified BEFORE the phone hears 'complete'.
+                    // Whole-file local staging is retained on every remote failure; retries resume multipart upload.
+                    if (this.r2) {
+                        progress.remote = await this.r2.upload(dir, basename(complete),
+                            `wozway/masters/${id}/${value.sha256}-${basename(file.path)}`, 'application/octet-stream', value.sha256);
+                        await this.atomic(join(dir,'r2-recording.json'),state.manifest.record);
+                        await this.r2.upload(dir,'r2-recording.json',`wozway/masters/${id}/recording.json`,'application/json');
+                    }
                     progress.complete = true; progress.sha256 = value.sha256;
                     state.complete = Object.values(state.files).every(f => f.complete);
-                    await this.atomic(join(dir, 'manifest.json'), state); return reply(progress);
+                    await this.atomic(join(dir, 'manifest.json'), state);
+                    // Durable R2 receipt + durable manifest precede removal of the verified staging copy.
+                    if (progress.remote) await unlink(complete).catch(() => console.warn('R2 archive verified; local staging cleanup pending'));
+                    return reply(progress);
                 }
                 throw new HttpError(405, 'Method not allowed');
             });
