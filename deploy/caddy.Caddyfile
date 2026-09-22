@@ -1,0 +1,25 @@
+174.138.77.90.sslip.io {
+	# route: evaluate in this order, not by matcher specificity. LiveKit first, or the generic
+	# WebSocket matcher below captures its signalling socket and hands it to the wrong server.
+	route {
+		@livekit path /rtc /rtc/* /twirp/*
+		reverse_proxy @livekit 127.0.0.1:7880
+
+		@ws {
+			header Connection *Upgrade*
+			header Upgrade websocket
+		}
+		reverse_proxy @ws 127.0.0.1:3003
+
+		@backend path /api/* /health /status /hooks/livekit
+		reverse_proxy @backend 127.0.0.1:3003
+
+		@private path /recordings /recordings/* /hooks/* /live/* /*/whep /*/whip
+		respond @private "Not Found" 404
+
+		root * /srv/wozway-preview/server/dist
+		try_files {path} /index.html
+		file_server
+	}
+	# No access logging: the browser WS upgrade carries the rig key in its query.
+}

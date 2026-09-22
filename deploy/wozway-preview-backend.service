@@ -1,0 +1,18 @@
+[Unit]
+Description=Wozway rig backend
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+WorkingDirectory=/srv/wozway-preview/server
+EnvironmentFile=/etc/wozway-preview/backend.env
+ExecStart=/usr/local/bin/bun index.ts
+Restart=always
+RestartSec=3
+NoNewPrivileges=true
+ProtectSystem=strict
+ReadWritePaths=/srv/wozway-preview /srv/wozway-masters
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target
