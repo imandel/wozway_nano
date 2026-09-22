@@ -4,3 +4,6 @@ __pycache__
 
 # Impeccable ships a large platform binary; never version it.
 .pi/skills/impeccable/scripts/bin/
+
+# Agent tooling and working notes; not product source.
+.pi/
