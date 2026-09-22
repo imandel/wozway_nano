@@ -46,6 +46,7 @@ pre { font: 12px/1.5 'SFMono-Regular', Consolas, monospace; white-space: pre-wra
 #sd-state { font-size: 14px; white-space: nowrap; }
 #sd-state[data-recording=true] { color: var(--danger); }
 #session-hint { color: var(--muted); font-size: 12px; }
+#test-session-chip { padding: 2px 8px; border: 1px solid var(--warning-ink); border-radius: 3px; color: var(--warning-ink); font-size: 12px; white-space: nowrap; }
 .rig-vitals { display: flex; flex-wrap: wrap; gap: 12px; color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; }
 .session-actions { margin-left: auto; display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
 .end-session:not(:disabled) { border-color: var(--danger); color: var(--danger); }

@@ -28,6 +28,7 @@ import { mkdir, exists, readdir, readFile } from 'fs/promises';
 import { Sessions, appendSessionLog } from './sessions';
 import { r2FromEnv } from './r2-archive';
 import { DiagnosticsLog } from './diagnostics';
+import { SessionPurpose, validPurpose } from './session-purpose';
 import { importsFromEnv } from './r2-imports';
 import { mirrorPreviews, previewKey, pruneLocalPreviews } from './r2-previews';
 import { validCommandAction, validateCommand, validateDeviceState, validateSensorData, validateSpeechEvent, validStreamId } from './validation';
@@ -386,6 +387,7 @@ async function handleDeviceMessage(ws: any, connInfo: ConnectionInfo, data: any)
                     console.error('Camera up log write failed:', error);
                 });
             }
+            await sessionPurpose.attach(streamId, session.sessionId).catch(() => {});
             if (capture) await capture.bind(streamId, { sessionId: session.sessionId, previewProjection: reportedProjection(data),
                 ...(data.masterRecordingId ? { masterRecordingId: data.masterRecordingId } : {}),
                 ...(data.streamStartTime ? { streamStartTime: data.streamStartTime } : {}) }).catch(previewFailure);
@@ -489,6 +491,14 @@ function handleWizardMessage(ws: any, connInfo: ConnectionInfo, data: any): void
         return;
     }
 
+    if (data.type === 'session_purpose' && sharedSecret && validPurpose(data.purpose)) {
+        // Declare only. The label is written against a session the device reports, so a console
+        // can never create a session log by asserting one exists.
+        sessionPurpose.declare(streamId, data.purpose);
+        sendMessage(ws, { type: 'session_purpose', purpose: data.purpose });
+        return;
+    }
+
     // Commands - forward to device
     if (validateCommand(data)) {
         console.log(`Command: ${data.action}${data.text ? ` "${data.text}"` : ''} (wizard #${connInfo.connectionId}, connected ${Math.round((Date.now() - connInfo.connectedAt.getTime()) / 1000)}s ago)`);
@@ -532,7 +542,9 @@ if (capture) {
 }
 
 const diagnostics = new DiagnosticsLog(config.recordingsPath, sharedSecret);
-const library = new RecordingLibrary(config.recordingsPath, Bun.env.MASTER_RECORDINGS_PATH ?? join(config.recordingsPath, 'masters'), previewRoot, capture, sharedSecret, Bun.env.WIZARD_PUBLIC_ORIGIN, compatibility, r2Archive, importsFromEnv(Bun.env));
+// Labels only: separating real runs from bench tests never deletes or hides either.
+const sessionPurpose = new SessionPurpose(config.recordingsPath);
+const library = new RecordingLibrary(config.recordingsPath, Bun.env.MASTER_RECORDINGS_PATH ?? join(config.recordingsPath, 'masters'), previewRoot, capture, sharedSecret, Bun.env.WIZARD_PUBLIC_ORIGIN, compatibility, r2Archive, importsFromEnv(Bun.env), sessionPurpose);
 // Durable multipart progress survives restart; active previews are never touched.
 let r2MirrorBusy = false;
 const r2MirrorTimer = r2Archive ? setInterval(async () => {

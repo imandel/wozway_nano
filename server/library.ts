@@ -8,6 +8,7 @@ import type { PreviewCapture } from './egress';
 import type { CompatibilityCopies } from './compatibility';
 import { validRemote, type R2Archive, type RemoteAsset } from './r2-archive';
 import type { BrowserImports } from './r2-imports';
+import type { SessionPurpose } from './session-purpose';
 
 const COOKIE = 'woz_library';
 const TTL = 1800;
@@ -57,7 +58,7 @@ export class RecordingLibrary {
     readonly auth: LibraryAuth;
     constructor(private recordings: string, private masters: string, private previewRoot: string,
         private capture: PreviewCapture | null, secret: string | null, origin?: string,
-        private compatibility?: CompatibilityCopies, private r2?: R2Archive | null, private imports?: BrowserImports | null) { this.auth = new LibraryAuth(secret, origin); }
+        private compatibility?: CompatibilityCopies, private r2?: R2Archive | null, private imports?: BrowserImports | null, private purposes?: SessionPurpose) { this.auth = new LibraryAuth(secret, origin); }
     private async names(root: string) {
         try { return (await readdir(root, { withFileTypes: true })).filter(e => !e.isSymbolicLink()); }
         catch (e: any) { if (e.code === 'ENOENT') return []; throw e; }
@@ -115,6 +116,14 @@ export class RecordingLibrary {
                 } catch { /* malformed or unsafe logs are never served */ }
             }
         }
+        await this.purposes?.refresh().catch(() => {});
+        const label = (id?: string) => (id ? this.purposes?.get(id) ?? null : null);
+        for (const item of items) {
+            const own = item.kind === 'session' ? label(item.sessionId) : null;
+            const inherited = own ?? (item.sessionId ? label(item.sessionId) : null);
+            if (inherited) item.purpose = inherited.purpose, item.purposeSource = inherited.source;
+        }
+        // A master or preview without its own session keeps no label rather than borrowing one.
         return items.sort((a,b) => b.createdAt - a.createdAt);
     }
     private publicItem(item: Item) {

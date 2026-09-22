@@ -121,6 +121,15 @@ setupButton.onclick = () => { setup.open = !setup.open; if (setup.open) document
 setup.addEventListener('toggle', () => setupButton.setAttribute('aria-expanded', String(setup.open)));
 const archive = document.getElementById('recordings-panel');
 archive.addEventListener('toggle', () => { if (archive.open) liveViewer.pauseTalk(); else libraryPanel.pause(); });
+// ?mode=test marks this session as a bench test for later filtering. Unflagged always means real.
+const testSession = new URLSearchParams(location.search).get("mode") === "test";
+const declarePurpose = () => { if (testSession && sensorWs.readyState === WebSocket.OPEN) sensorWs.send(JSON.stringify({ type: "session_purpose", purpose: "test" })); };
+if (testSession) {
+    const chip = document.createElement("span");
+    chip.id = "test-session-chip"; chip.textContent = "Test session";
+    chip.title = "Recorded as a bench test, not field data. Remove ?mode=test for a real run.";
+    document.querySelector(".session-status")?.append(chip);
+}
 const linkedRecording = recordingFromURL(window.location.href);
 if (linkedRecording) void libraryPanel.open(linkedRecording);
 const rigKeyInput = document.getElementById('rig-key');
@@ -151,6 +160,7 @@ window.wizardCommands = {
 };
 
 sensorWs.onopen = () => {
+    declarePurpose();   // Re-declare on every reconnect: the backend holds it per connection lifetime.
     console.log('Wizard WebSocket connected');
     updateDeviceStatusUI();
 };
