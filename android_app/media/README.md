@@ -93,3 +93,47 @@ Required physical tests (parent coordinates; **not performed here**):
 JVM route-policy tests check rejected USB/wired/unknown routes and explicit-selection fallback
 refusals. These supplement existing preview/streaming/workflow ownership tests, not hardware audio
 acceptance. No unsupported SDK USB charging control was added.
+
+## Study-monitor microphone — v69
+
+Implemented for live acoustic monitoring of phone/car-speaker TTS. **This is the default for new
+publications, not an optional UI toggle.** `StudyMicrophone.options` disables echo cancellation and
+noise suppression in `RoomOptions.audioTrackCaptureDefaults` **before** the SDK creates/prewarms
+its owned microphone. The Java audio-device customizer uses the same flags to disable Android
+hardware AEC/NS after LiveKit's default setup. Disabling only the software or hardware layer is
+insufficient. Every new publisher applies the policy; no active AudioRecord is rebuilt or patched.
+
+Gain control, high-pass/typing-filter defaults, the VOICE_COMMUNICATION capture source,
+AudioSwitch routing/focus, phone/BT selection, microphone permission/privacy/mute handling,
+TTS volume, and the existing start/stop/failure lifecycle are unchanged. No synthetic TTS audio
+is mixed into the stream, no second audio owner/track is added, and camera/SD capture is unchanged.
+The existing Egress still records that same phone/BT microphone track.
+
+This is **AEC/NS-disabled monitoring, not guaranteed raw audio or confirmed TTS audibility**.
+Android/vendor processing may remain; a car's Bluetooth hands-free DSP can suppress sound outside
+our control. Test the **phone-required route first**. More background noise and returned wizard
+speech are expected risks: use observer headphones and push-to-talk, not an open remote mic.
+
+Local validation: 238 JVM tests (127 camera, 15 media, 96 app), media/app lint with zero errors,
+and v69 debug APK assembly/signature verification passed. The two new JVM tests check requested
+processing options and preservation of unrelated defaults; they do not measure actual hardware
+AEC/NS state. Existing lint warnings remain. At that build checkpoint the rig was off, so no
+installation or acoustic test was performed. The APK and build logs are in
+`~/.local/share/wozway-tests/study-audio-20260923/`.
+
+**Installed September 23:** the paired-ADB guarded updater installed v69 over the actual v68 APK,
+with matching signer and installed APK SHA-256 verified. Fresh same-camera, unowned IDLE health,
+matching service-instance release and USB-handle cleanup passed; prior connection intent was
+restored. All 31 master-journal files were byte-identical, including 11 historical uncertain records
+preserved through the documented historical-record option. Today's test was already finalized.
+Preferences matched at the updater checkpoint; a later read differed only in the normal diagnostic
+acknowledgement cursor, not configuration. No recording or TTS playback was started. The actual
+v68 rollback APK, stopped backup and update receipt are retained privately under
+`~/.local/share/wozway-tests/phone-update-2026-09-23T14-10-56-862Z/`.
+
+**Acoustic acceptance remains pending.** Next physical gate: use the phone-required microphone
+route and listen remotely on headphones while TTS actually plays from the phone speaker. Compare normal volume and explicit
+mute, ordinary occupant speech, and a short PTT reply for echo/feedback. Then test the selected BT
+route separately and verify restart/reconnect/cleanup. A speech-event callback or nonzero audio
+energy alone is not acceptance that the observer heard the words. Do not bypass the existing
+update/recording-ownership guards for future installs.

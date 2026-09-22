@@ -42,7 +42,8 @@ import livekit.org.webrtc.RtpParameters
  * encoder -> one track. Audio: phone microphone, routed by LiveKit's AudioSwitch handler with
  * Bluetooth hands-free preferred (car kit), speakerphone otherwise; wired/USB audio is refused.
  * A local next-attempt preference can require phone or Bluetooth. Remote audio
- * (wizard push-to-talk) plays on the same route. Reconnection is the SDK's.
+ * (wizard push-to-talk) plays on the same route. Study monitoring disables software/hardware
+ * AEC and noise suppression to retain acoustic TTS pickup. Reconnection is the SDK's.
  */
 class LiveKitPublisher(private val context: Context, private val scope: CoroutineScope, private val routePreference: String = "auto") : Publisher {
     private val mutableState = MutableStateFlow(PublishState(PublishPhase.IDLE))
@@ -78,10 +79,15 @@ class LiveKitPublisher(private val context: Context, private val scope: Coroutin
             }.also { audioHandler = it }
             val r = LiveKit.create(
                 context,
-                RoomOptions(adaptiveStream = false, dynacast = false),
+                // Defaults must be set before the SDK creates/prewarms its owned microphone.
+                RoomOptions(adaptiveStream = false, dynacast = false, audioTrackCaptureDefaults = StudyMicrophone.options),
                 LiveKitOverrides(
                     videoEncoderFactory = PinnedBaselineEncoderFactory(eglBase.eglBaseContext) { Log.i(TAG, "encoder configured: $it") },
                     audioOptions = AudioOptions(audioHandler = handler, javaAudioDeviceModuleCustomizer = { builder ->
+                        // LiveKit enables hardware effects on Android 10+ before this customizer.
+                        // Keep them consistent with the software/prewarm capture options above.
+                        builder.setUseHardwareAcousticEchoCanceler(StudyMicrophone.options.echoCancellation)
+                        builder.setUseHardwareNoiseSuppressor(StudyMicrophone.options.noiseSuppression)
                         builder.setAudioTrackErrorCallback(object : JavaAudioDeviceModule.AudioTrackErrorCallback {
                             override fun onWebRtcAudioTrackInitError(message: String?) = fail("Audio playback initialization failed")
                             override fun onWebRtcAudioTrackStartError(code: JavaAudioDeviceModule.AudioTrackStartErrorCode?, message: String?) = fail("Audio playback start failed")
