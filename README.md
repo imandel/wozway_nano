@@ -1,5 +1,7 @@
 # WozWay Nano
 
+[Operator quickstart](docs/quickstart.md) · [Illustrated PDF](docs/quickstart.pdf)
+
 ## Migration and improvements
 
 See the [current integration/acceptance checkpoint](docs/migration/acceptance.md), [scoped plan](docs/migration/README.md) and [key findings](docs/migration/findings.md). The baseline is one camera, one packed upload and one viewer; five is a ceiling. SDK 2.1.5, SD-backed Android sessions, LiveKit dashboard/PTT, GPU front/rear/sphere views, preview recording and recording/archive interfaces are implemented locally. Short hardware gates passed; audible audio, cellular media, sustained operation and production cutover remain open. The droplet is deployed. See the [audit remediation](docs/migration/audit-remediation-2026-09-19.md) for current fixes and remaining gates; no push has occurred.
@@ -39,6 +41,8 @@ SDK USB disappearance and electrical power consumption are different observation
 ## Console notes
 
 With the foreground service running and authenticated, the console header reports the phone as connected.
+
+On phones, the same page defaults to a **quick remote**: start/end a session, check fresh SD recording status, send a message, or expand **Check video** for a small preview. **Open full console** restores the complete dashboard; `?view=remote` / `?view=console` explicitly choose either view. Share `https://YOUR_HOST/?key=YOUR_RIG_KEY` to auto-connect; the key stays in the copyable URL. Anyone with that link can control the rig.
 
 Setup → Phrases accepts a `txt` upload or pasted text, one phrase per line; lines starting with `#` become collapsible sections in the console's **Saved** column.
 

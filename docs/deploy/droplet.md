@@ -8,7 +8,45 @@ in `nyc3`, with subsequent changes recorded below. Where the first attempt faile
 and the fix are recorded rather than smoothed over. The result was a browser joining the SFU over
 the public internet with ICE `connected`, 22 ms RTT, on a UDP host candidate.
 
-## Current deployment amendment — 2026-09-19
+## Current deployment amendment — 2026-09-20
+
+The phone now runs same-signer **v62**, installed with `adb install -r`; settings and the recording
+journal were preserved byte-for-byte. The operator had physically stopped/disconnected the camera
+and formatted its test card before installation. This does not reconcile old uncertain metadata.
+
+The audited backend/console corrections from `795f59ff` are now deployed. Deployment also removed
+stale JSZip/orphan entries from `server/bun.lock` (no dependency upgrades) so frozen installation
+succeeds, and installed Ubuntu's FFmpeg/ffprobe for the existing compatibility-copy feature.
+The source was staged and built with the production origin before a brief idle backend stop/swap/start.
+The previous server tree and private environment are retained under
+`/srv/wozway-preview/deployments/deploy-20260920T184240Z-795f59ff/rollback/`.
+No recordings, secrets, phone preferences or journals were cleared. No container or Caddy restart
+was needed; no camera Start/Stop, formatting or reboot was performed by the deployment.
+
+A subsequent operator-authorized research-key rotation retained the phone's minimum 16-character
+validation and left the independent LiveKit/Redis secrets unchanged. The phone service was stopped
+gracefully; only the credential field in its stopped preferences was replaced, and the identical
+same-signer v62 APK was reinstalled to reload Android's cached preferences. Recording metadata was
+retained rather than rewriting the uncertain test record to bypass full-configuration guards.
+Actual keys stay in private configuration, not this guide. For a code rollback, use the retained
+`rollback/backend.env.rollback-ready`, which preserves the current key and `/out` mapping; the
+original environment backup predates these changes and must not be restored blindly.
+
+**Two distinct output fixes were required.** The September 19 directory permission repair below
+proved writeability, but the subsequent Egress job still failed with
+`Local upload failed: mkdir /srv/wozway-preview: permission denied`: the backend supplied its host
+path to the container. The running backend now has **`EGRESS_OUTPUT_PATH=/out`**, alongside
+`PREVIEW_RECORDINGS_PATH=/srv/wozway-preview/previews`. This is a base directory, **not `/out/files`**;
+the recorder appends `files/preview-<uuid>.mp4`. A fresh actual-container-user write followed by
+reading the same file through the host mount succeeded, and the temporary probe was removed.
+
+Verification: 174 local Bun tests / 14,169 expectations, typecheck/build, and 171 host tests /
+14,130 expectations (the three repository-wide deployment tests run locally). Public health/console
+returned 200; private routes refused unauthenticated requests; authenticated library, credentials and
+fault history worked. Fresh phone diagnostics reported v62 with camera owner IDLE and session/media
+idle. Chromium normal and `?monitor=1` viewer joins passed at 1440/1280 desktop widths without runtime
+exceptions or horizontal overflow. Egress had no active jobs at cutover. These are deployment checks,
+**not a successful live recording or physical-audio acceptance test**; the camera remained disconnected.
 
 The host is now **4 vCPU / 8 GiB**. Egress v1.14.1 is enabled with 4 CPUs, 4 GiB memory
 and 512 MiB shared memory. `LIVEKIT_EGRESS_ENABLED=1`; the LiveKit webhook targets
@@ -31,9 +69,14 @@ chmod 2750 /srv/wozway-preview/previews/files
 podman exec wozway-egress sh -c 'p=$(mktemp /out/files/.write-probe.XXXXXX) && printf ok > "$p" && test -s "$p" && rm "$p"'
 ```
 
-**No successful MP4 has been verified.** After installing the capture-safety fix, qualify a
-two-minute session, explicit End, finalized nonempty MP4, ffprobe, audible playback and correct
-SD/session binding. Do not start the older unsafe phone build merely to test Egress.
+**Subsequent recording check, September 20:** the operator's 16 min 37 s session produced a
+complete 491 MiB H.264/AAC MP4, verified by ffprobe, frame samples, overlapping decode checks,
+non-silent audio measurements, authenticated range retrieval and correct preview/SD/session binding.
+Phone metadata reports the 8K master finalized; original SD bytes have not been archived/probed.
+Browser/audible playback and physical audio acceptance remain open. A duplicate near-empty log
+appeared after End; no second recording was observed. See the
+[recording evidence and limits](../migration/recording-check-2026-09-20.md). An enabled service or
+a write probe alone would not have established this result.
 
 ## What runs where
 
@@ -105,7 +148,7 @@ left inactive: the cloud firewall is the single place rules live.
 ssh root@<IP>
 export DEBIAN_FRONTEND=noninteractive
 apt-get update -qq
-apt-get install -y -qq podman podman-compose git ca-certificates curl unzip \
+apt-get install -y -qq podman podman-compose git ca-certificates curl unzip ffmpeg \
   debian-keyring debian-archive-keyring apt-transport-https
 curl -1sLf https://dl.cloudsmith.io/public/caddy/stable/gpg.key \
   | gpg --dearmor -o /usr/share/keyrings/caddy-stable-archive-keyring.gpg
@@ -133,7 +176,7 @@ of the remote and nothing gets pushed without review. From the repository root o
 rsync -az --delete \
   --exclude .jj --exclude .git --exclude node_modules --exclude dist --exclude .DS_Store \
   --exclude android_app --exclude experiments \
-  --exclude recordings --exclude previews --exclude releases \
+  --exclude recordings --exclude previews --exclude releases --exclude deployments \
   --exclude .env.local --exclude .env.production --exclude '*.apk' \
   --exclude wizbots/.venv --exclude __pycache__ \
   ./ root@<IP>:/srv/wozway-preview/
@@ -196,6 +239,7 @@ LIVEKIT_EGRESS_ENABLED=0
 RECORDINGS_PATH=/srv/wozway-preview/recordings
 MASTER_RECORDINGS_PATH=/srv/wozway-masters
 PREVIEW_RECORDINGS_PATH=/srv/wozway-preview/previews
+EGRESS_OUTPUT_PATH=/out
 DEVICE_RELEASES_PATH=/srv/wozway-preview/releases
 EOF
 ```
@@ -360,8 +404,8 @@ arrive, hold **Talk**, send a TTS phrase, **End session**. Repeat on cellular. S
   && bun run build`; `systemctl restart wozway-preview-backend`. Containers are version-pinned and
   restarted separately.
 - **Logs**: `journalctl -u wozway-preview-backend`, `podman logs wozway-livekit`. Console-side faults
-  (reception and script errors) are at `GET /api/viewer-faults` with the rig key. After deploying
-  remediation they persist as a bounded atomic ring; the older deployed backend is memory-only.
+  (reception and script errors) are at `GET /api/viewer-faults` with the rig key. The deployed
+  remediation persists these as a bounded atomic ring; it does not recover the old memory-only history.
 - **Restarts**: all three units are `restart always`/`Restart=always`, so a reboot brings the stack
   back. Caddy renews the certificate itself.
 - **Do not** paste rig keys, Authorization headers or control WebSocket query strings into issues.
@@ -377,3 +421,76 @@ arrive, hold **Talk**, send a TTS phrase, **End session**. Repeat on cellular. S
 - **Master sync to the droplet.** 8K masters are ~56 GB/hour; this disk is 80 GB. Sync to a local
   archive with adequate capacity. The network rule is unmetered Wi-Fi; it does not require a local destination. Never promise retention without a capacity policy.
 - **A real domain.** Cosmetic. Three edits, listed in §0.
+
+## Camera-level update — 2026-09-21
+
+The phone now runs **v63**, installed over the existing paired Tailscale ADB connection with
+`adb install -r` after a graceful, idle service stop. Same signer verified; stopped preferences
+and master journals remained byte-identical across installation and control-only restart.
+The old uncertain master remains unchanged. No camera was connected or recording during cutover.
+
+The matching backend/console and previously local preview-calibration/projection work are deployed.
+New source-bound camera-level reports support automatic opposite starting views, independent pane
+dragging and Reset views; confirmation is no longer required. The original optics qualification
+limits remain. See [implementation and pending physical bench acceptance](../migration/auto-level-2026-09-21.md).
+
+Rollback (server tree plus unchanged current environment):
+`/srv/wozway-preview/deployments/auto-level-20260921T021929Z/rollback/`.
+Frozen host install, typecheck, 199 host tests and production build passed before idle swap.
+No container/Caddy restart, secret rotation, network change, SD command or capture start was made.
+Phone v63/control reconnect and production normal/monitor console checks passed. The operator's
+new live rotation recording is still required to qualify the complete physical path.
+
+## Connection reliability update — 2026-09-21 (v64)
+
+Current phone: **v64**, same signer, paired-ADB update through
+`android_app/tools/update-phone.mjs`. The complete pre-maintenance preferences and master journal
+match after installation and a real stop/reconnect check. This supersedes the v63 procedure that
+preserved its stopped baseline but forgot to restore previously enabled connection intent.
+
+Backend/console rollback:
+`/srv/wozway-preview/deployments/reconnect-20260921T031655Z/rollback/`.
+Host stage: 202 tests/typecheck/build passed; local 205 plus five installer-policy tests and
+207 JVM/lint/APK checks. Verified actual camera identity/fresh IDLE, explicit Stop remains paused,
+matching native/media release receipt, and the deployed Connect button restores Ready / SD idle.
+No capture start, SD deletion, phone-network change, key rotation or container/Caddy restart.
+
+Use [the full reliability report](../migration/connection-reliability-2026-09-21.md) for safeguards,
+the SDK retry's evidence limits and the still-pending operator IMU recording test.
+
+## Quick remote and shared-link console — 2026-09-21
+
+The mobile quick remote, simplified camera controls and `?key=...` auto-connect links are now
+**deployed** at the public origin. This was a static-frontend-only release: production-origin Vite
+build, checksum-verified asset upload, then an atomic `dist/index.html` replacement. Old hashed
+assets remain available for already-open tabs. Backend PID/start time stayed unchanged; no Caddy,
+container or phone restart, camera command, session change or secret rotation occurred.
+
+Release/source snapshot and rollback:
+`/srv/wozway-preview/deployments/console-remote-20260921T045046Z/`.
+`staged/` contains the new frontend source, package/lock snapshot and built assets;
+`rollback/dist/index.html` restores the prior entry (its assets are retained). The live backend
+source tree was deliberately not replaced; any later host build must include the updated frontend.
+
+Validation: 222 local tests, typecheck and production build passed. All nine publicly served build
+files matched local SHA-256 checksums. Real Chromium query-key links authenticated without manual
+entry in both the default 390px remote and the 1440px full console; both reported Phone connected,
+the full viewer joined, and no runtime exceptions, horizontal overflow or device commands occurred.
+This verifies deployment/authentication, not a new physical recording or audio test.
+
+Final phone follow-up is **v65**: the native adapter now waits for actual live USB handles to close
+before releasing its SDK lease or permitting the startup retry. A v64→v65 update passed the new
+service-instance receipt gate; a real v65 Disconnect/reconnect passed the native handle barrier
+and returned fresh unowned IDLE health. Current JVM count: 211. Backend/console are unchanged
+from the v64 deployment above. The IMU recording test is still the operator's next step.
+
+## Operator quickstart — 2026-09-21
+
+Shareable documentation is served statically at `/guide/quickstart.pdf`, `/guide/quickstart.md`
+and `/guide/quickstart-source.zip`. The PDF embeds its illustrations/fonts; the ZIP includes the
+Markdown and relative PNG assets. No rig key or live camera/location data is included.
+Source files are under local `docs/quickstart*`; the published snapshot/checksums are retained in
+`/srv/wozway-preview/deployments/quickstart-20260921T052313Z/staged/guide/`.
+All public files matched source checksums. Backend/phone/camera state was untouched.
+Preserve `dist/guide` across frontend replacements, or copy these documentation assets back after
+a clean Vite build (which empties `dist`).
