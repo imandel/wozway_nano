@@ -32,7 +32,14 @@ interface CameraControls {
     /** Complete, bounded file inventory; paths are camera-relative, not caller-supplied URLs. */
     suspend fun files(): List<String>
     suspend fun profiles(): List<RecordingProfile>
+    /** Also puts exposure and colour on auto (best effort; see [imagingWarning]). Strict idle. */
     suspend fun applyProfile(profile: RecordingProfile)
+    /** Exposure/colour/stabilisation settings as the camera reports them; unreadable ones are absent. Strict idle. */
+    suspend fun imaging(): Map<String, String> = emptyMap()
+    /** Applies [AutoImaging.plan] and returns the settings read back afterwards. Strict idle. */
+    suspend fun applyAutoImaging(): Map<String, String> = emptyMap()
+    /** Why the last automatic switch to auto did not fully apply, or null. Never blocks recording. */
+    val imagingWarning: String? get() = null
     /** Return only after SDK working acknowledgement and fresh native state agree. */
     suspend fun startRecording(): CameraHealth
     suspend fun stopRecording(generation: Long)

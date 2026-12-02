@@ -10,7 +10,8 @@ data class RigConfiguration(val serverUrl: String, val rigKey: String, val seria
             !uri.host.isNullOrBlank() && uri.rawUserInfo == null && uri.rawQuery == null && uri.rawFragment == null &&
             uri.rawPath in listOf("", "/") && (uri.port == -1 || uri.port in 1..65535)) { "Use a WSS server origin without path, credentials or query" }
         require(rigKey.length in 16..512 && rigKey.all { it.code in 33..126 }) { "Rig key must be 16–512 printable non-space characters" }
-        require(serial.matches(Regex("[A-Za-z0-9]{7,64}"))) { "Expected camera serial is required" }
+        // Optional: any X5 connects over USB; a serial only lets the phone wake a sleeping camera over Bluetooth.
+        require(serial.isEmpty() || serial.matches(Regex("[A-Za-z0-9]{7,64}"))) { "Camera serial must be 7–64 letters or digits, or left blank" }
         require(streamPath.matches(Regex("[A-Za-z0-9_-]{1,80}/[A-Za-z0-9_-]{1,80}"))) { "Stream path must be namespace/name" }
     }
     override fun toString() = "RigConfiguration(redacted)"

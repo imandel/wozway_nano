@@ -27,6 +27,7 @@ class CameraOperations(private val context: Context, private val scope: Coroutin
     @Volatile private var recordOffset = 0
     @Volatile private var clock: JSONObject? = null
     @Volatile private var calibration: JSONObject? = null
+    @Volatile private var imaging: Map<String, String>? = null
     @Volatile private var error: String? = "Recording journal loading"
     private val sentRecords = mutableMapOf<String, String>()
     private val mutable = MutableStateFlow("{}")
@@ -34,7 +35,7 @@ class CameraOperations(private val context: Context, private val scope: Coroutin
     fun start() {
         scope.launch {
             try {
-                val b = MasterRecordingController(RecordingJournal(File(context.filesDir, "master-journal")), Prefs.expectedCameraSerial(context))
+                val b = MasterRecordingController(RecordingJournal(File(context.filesDir, "master-journal")))
                 book = b; error = null
                 b.state.collect { owned.value = OwnedRecording(true, it.ownedId); publish() }
             } catch (e: Exception) { error = "Recording journal unavailable; SD operations disabled: ${e.message}"; publish() }
@@ -60,7 +61,7 @@ class CameraOperations(private val context: Context, private val scope: Coroutin
     }
     /** Also called synchronously BEFORE allocating a replacement SDK, not just via conflating state flows. */
     fun connectionLost() {
-        book?.disconnected(); inventory = null; clock = null; calibration = null
+        book?.disconnected(); inventory = null; clock = null; calibration = null; imaging = null
     }
 
     fun managementJournalSafe(): Boolean = book?.state?.value?.let { b ->
@@ -120,16 +121,22 @@ class CameraOperations(private val context: Context, private val scope: Coroutin
     fun linkPublication(wallMs: Long) {
         owner.execute("link_publication") { book?.linkPublication(wallMs) }
     }
-    /** Receipts are per archive: a recording counts as archived only where the phone verified it. */
+    /** Receipts are per archive: a recording counts as archived only where the phone verified it. Any camera. */
     private fun pending(): List<MasterRecording> {
         val archive = Prefs.archiveUrl(context)
-        return book?.state?.value?.recordings.orEmpty().filter { it.phase == "finalized" && it.serial == Prefs.expectedCameraSerial(context) &&
+        return book?.state?.value?.recordings.orEmpty().filter { it.phase == "finalized" &&
             (archive == null || !Prefs.masterSynced(context, archive, it.id)) }
     }
+    /** Serial of the camera connected right now (fresh health), or null. Files are read only from their own camera. */
+    private fun connectedSerial(): String? = book?.state?.value?.health?.serial?.takeIf { it.isNotBlank() }
     fun pendingSyncCount() = pending().size
     /** Finalized recordings whose files were not on the card at the last sync; automatic sync skips them. */
     @Volatile private var notOnCard: Set<String> = emptySet()
-    fun autoSyncCandidates() = pending().count { it.id !in notOnCard }
+    /** Unarchived recordings this camera can supply: made by it and not known to be missing from its card. */
+    fun autoSyncCandidates(): Int {
+        val serial = connectedSerial() ?: return 0
+        return pending().count { it.serial == serial && it.id !in notOnCard }
+    }
     fun lastIngestPhase() = ingest.state.value.phase
     fun syncRunning() = owner.state.value.operation == "sync_recordings"
     fun cancelSync() = owner.cancelOperation("sync_recordings")
@@ -192,6 +199,13 @@ class CameraOperations(private val context: Context, private val scope: Coroutin
                         .put("rollingShutterMs", c.rollingShutterMs ?: JSONObject.NULL)
                     publish()
                 }
+                Command.ReadCameraSettings, Command.ApplyCameraAuto -> {
+                    idleMedia()
+                    b.refresh(camera)
+                    check(b.state.value.ownedId == null && b.state.value.health?.capture == CaptureState.IDLE) { "Camera settings change only while idle" }
+                    imaging = if (command == Command.ApplyCameraAuto) camera.applyAutoImaging() else camera.imaging()
+                    publish()
+                }
                 Command.ReadCameraClock -> {
                     b.refresh(camera)
                     val a = camera.clock()
@@ -212,7 +226,7 @@ class CameraOperations(private val context: Context, private val scope: Coroutin
                     check(b.state.value.ownedId == null) { "End the session before deleting recordings" }
                     val archive = Prefs.archiveUrl(context) ?: error("Archive not configured")
                     val archived = b.state.value.recordings.filter {
-                        it.phase == "finalized" && it.serial == Prefs.expectedCameraSerial(context) &&
+                        it.phase == "finalized" && it.serial == b.state.value.health?.serial &&
                             Prefs.masterSynced(context, archive, it.id)
                     }
                     check(archived.isNotEmpty()) { "No verified archived recordings to delete; sync them first" }
@@ -222,8 +236,9 @@ class CameraOperations(private val context: Context, private val scope: Coroutin
                     idleMedia()
                     b.refresh(camera)
                     check(b.state.value.ownedId == null) { "End the session before formatting the card" }
-                    val serial = Prefs.expectedCameraSerial(context) ?: error("Configure the camera serial before formatting")
-                    check(command.confirm == serial) { "Type the exact camera serial to confirm formatting" }
+                    // Confirmed with the serial of the camera actually connected: its card is what gets erased.
+                    val serial = b.state.value.health?.serial?.takeIf { it.isNotBlank() } ?: error("Camera identity unavailable; refresh and retry")
+                    check(command.confirm == serial) { "Type the connected camera's exact serial to confirm formatting" }
                     b.formatStorage(camera)
                 }
                 Command.SyncRecordings -> {
@@ -239,8 +254,10 @@ class CameraOperations(private val context: Context, private val scope: Coroutin
                         val records = pending()
                         // A finalized recording whose files are gone from the card (deleted, formatted) cannot be
                         // archived from here; skip it instead of stopping every sync behind it. Never marked archived.
+                        // Recordings made by another camera are on that camera's card, not this one.
                         val onCard = camera.files().toSet()
-                        val missing = records.filter { r -> !r.files.all { it in onCard } }.map { it.id }.toSet()
+                        val here = b.state.value.health?.serial
+                        val missing = records.filter { r -> r.serial != here || !r.files.all { it in onCard } }.map { it.id }.toSet()
                         notOnCard = missing
                         for (record in records) {
                             if (record.id in missing) continue
@@ -249,7 +266,7 @@ class CameraOperations(private val context: Context, private val scope: Coroutin
                             publish()
                         }
                         if (records.size == missing.size) ingest.alreadySynced()
-                        if (missing.isNotEmpty()) error = "${missing.size} finalized recording(s) are no longer on the SD card and could not be archived from the phone"
+                        if (missing.isNotEmpty()) error = "${missing.size} finalized recording(s) are not on this camera's SD card (another camera, or deleted) and were not archived"
                     } finally { autoSyncRunning = false }
                 }
                 else -> error("Not a camera operation")
@@ -282,6 +299,9 @@ class CameraOperations(private val context: Context, private val scope: Coroutin
             .put("recordOffset", recordOffset).put("recordTotal", b?.recordings?.size ?: 0)
             .put("configuredProfile", Prefs.recordingProfile(context).id)
             .put("calibration", calibration ?: JSONObject.NULL)
+            .put("imaging", imaging?.let { JSONObject(it) } ?: JSONObject.NULL)
+            .put("imagingSummary", imaging?.let { AutoImaging.summary(it) } ?: JSONObject.NULL)
+            .put("imagingWarning", owner.connectedSession()?.controls?.imagingWarning ?: JSONObject.NULL)
             .put("pendingSync", pending().size).put("notOnCard", notOnCard.size)
             .put("archivedCount", b?.recordings.orEmpty().count { it.phase == "finalized" &&
                 Prefs.archiveUrl(context)?.let { archive -> Prefs.masterSynced(context, archive, it.id) } == true })

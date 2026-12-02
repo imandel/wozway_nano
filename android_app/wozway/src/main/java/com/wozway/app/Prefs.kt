@@ -113,6 +113,13 @@ object Prefs {
         return saved
     }
 
-    /** Expected camera identity; null accepts any single Insta360 camera. Set once the rig is known. */
+    /** Optional operator-entered camera serial. Any X5 is accepted; this only seeds Bluetooth wake. */
     fun expectedCameraSerial(context: Context): String? = prefs(context).getString(CAMERA_SERIAL, null)?.takeIf { it.isNotBlank() }
+    /** The last camera that connected over USB: the one Bluetooth wake targets. */
+    fun lastCameraSerial(context: Context): String? = prefs(context).getString("pref_last_camera_serial", null)?.takeIf { it.isNotBlank() }
+    fun setLastCameraSerial(context: Context, serial: String) {
+        if (serial.isBlank() || serial == lastCameraSerial(context)) return
+        prefs(context).edit().putString("pref_last_camera_serial", serial).apply()
+    }
+    fun wakeCameraSerial(context: Context): String? = lastCameraSerial(context) ?: expectedCameraSerial(context)
 }

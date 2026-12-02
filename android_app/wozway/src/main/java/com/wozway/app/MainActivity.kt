@@ -74,7 +74,7 @@ class MainActivity : Activity() {
             text = "Audio route for next live attempt"
             setOnClickListener {
                 val values = listOf("auto", "phone", "bluetooth")
-                AlertDialog.Builder(this@MainActivity).setTitle("Phone / Bluetooth only · no camera USB audio")
+                AlertDialog.Builder(this@MainActivity).setTitle("Phone / Bluetooth only Â· no camera USB audio")
                     .setSingleChoiceItems(arrayOf("Automatic: Bluetooth then phone", "Phone speaker / microphone", "Bluetooth hands-free (required)"), values.indexOf(Prefs.audioRoute(this@MainActivity))) { dialog, i ->
                         Prefs.setAudioRoute(this@MainActivity, values[i]); dialog.dismiss()
                     }.setNegativeButton("Cancel", null).show()
@@ -91,7 +91,7 @@ class MainActivity : Activity() {
             text = "SD quality for next session"
             setOnClickListener {
                 val choices = RecordingProfile.entries
-                AlertDialog.Builder(this@MainActivity).setTitle("SD master quality · next session")
+                AlertDialog.Builder(this@MainActivity).setTitle("SD master quality Â· next session")
                     .setSingleChoiceItems(choices.map { it.id }.toTypedArray(), choices.indexOf(Prefs.recordingProfile(this@MainActivity))) { dialog, i ->
                         WozwayService.send(this@MainActivity, Command.SetRecordingProfile(choices[i]), CommandSource.LOCAL_UI)
                         dialog.dismiss()
@@ -99,7 +99,9 @@ class MainActivity : Activity() {
             }
         }
         ingestButton = command("Sync recordings", Command.SyncRecordings)
-        listOf(status, startService, connect, startSession, endSession, profileButton, operationsText,
+        val cameraAuto = command("Apply rig camera settings (idle only)", Command.ApplyCameraAuto)
+        val cameraSettings = command("Read camera settings", Command.ReadCameraSettings)
+        listOf(status, startService, connect, startSession, endSession, profileButton, cameraAuto, cameraSettings, operationsText,
             ingestButton, command("Pause sync (resume later)", Command.CancelIngest), autoSync,
             command("Refresh camera health", Command.RefreshCamera), disconnect, shutdownCamera, shutdown,
             setup, audioRoute, autoStart, battery).forEach { root.addView(it) }
@@ -138,8 +140,8 @@ class MainActivity : Activity() {
             raw.isNotBlank() && !raw.contains("://") -> "wss://$raw"
             else -> raw
         })
-        val key = field("Rig key · leave blank to preserve existing key", "", true)
-        val serial = field("Expected camera serial", Prefs.expectedCameraSerial(this).orEmpty(), true)
+        val key = field("Rig key Â· leave blank to preserve existing key", "", true)
+        val serial = field("Camera serial for Bluetooth wake (optional Â· any X5 works over USB)", Prefs.expectedCameraSerial(this).orEmpty(), true)
         val path = field("Stream path", Prefs.streamPath(this))
         val result = TextView(this).apply { text = "End session, pause sync, then Stop service before saving. No automatic restart or SD stop." }
         fields.addView(result)
@@ -180,14 +182,8 @@ class MainActivity : Activity() {
 
     private fun handleUsbAttach(intent: Intent?) {
         if (intent?.action != UsbManager.ACTION_USB_DEVICE_ATTACHED) return
-        val device = IntentCompat.getParcelableExtra(intent, UsbManager.EXTRA_DEVICE, UsbDevice::class.java) ?: return
-        val expected = Prefs.expectedCameraSerial(this)
-        val usb = getSystemService(UsbManager::class.java)
-        val serial = if (usb.hasPermission(device)) device.serialNumber else null
-        if (expected != null && serial != expected) {
-            status.text = "Ignored USB device: expected camera identity did not match"
-            return
-        }
+        if (IntentCompat.getParcelableExtra(intent, UsbManager.EXTRA_DEVICE, UsbDevice::class.java) == null) return
+        // Any X5 (the manifest filter already limits this to Insta360 devices); recordings carry their own camera serial.
         WozwayService.usbAttached(this)
     }
 
@@ -232,13 +228,15 @@ class MainActivity : Activity() {
             WozwayService.archiving.value.takeIf { it.isNotEmpty() }?.let { appendLine(it) }
             session.error?.let { appendLine(it) }
             appendLine("SD master: "+(if (fresh) value(h, "capture") else "unknown / stale"))
+            s.optString("imagingSummary").takeIf { it.isNotEmpty() && it != "null" }?.let { appendLine("Camera settings: $it") }
+            s.optString("imagingWarning").takeIf { it.isNotEmpty() && it != "null" }?.let { appendLine("Camera settings warning: $it") }
             appendLine("SD continues during network/media outages. End session finalizes it.")
             if (fresh) appendLine("Camera battery: "+value(h,"batteryPercent")+"; SD free: "+value(h,"freeBytes")+" bytes; current profile: "+value(h,"profile"))
             if (!s.isNull("operation")) appendLine("Operation: "+s.optString("operation"))
             if (!s.isNull("error")) appendLine(s.optString("error"))
             appendLine("Completed sessions awaiting sync: "+s.optInt("pendingSync"))
             s.optJSONObject("ingest")?.let {
-                appendLine("Sync: "+it.optString("phase")+" · "+it.optLong("bytes")+" / "+it.optLong("total")+" verified bytes (current file set)")
+                appendLine("Sync: "+it.optString("phase")+" Â· "+it.optLong("bytes")+" / "+it.optLong("total")+" verified bytes (current file set)")
                 if (!it.isNull("error")) appendLine(it.optString("error"))
             }
             append("After the session, keep camera USB attached and tap Sync here. Uploads use the current connection, including VPN or cellular, and may use substantial mobile data. No automatic uploads or SD deletion.")
@@ -260,7 +258,7 @@ class MainActivity : Activity() {
             camera.error?.let { appendLine("Error: $it") }
             WozwayService.stream.value.let { appendLine("Stream: ${it.stream}${it.micRoute?.let { r -> " mic=$r" } ?: ""}${it.error?.let { e -> " ($e)" } ?: ""}") }
             appendLine(usbLine)
-            appendLine("Expected camera: ${if (Prefs.expectedCameraSerial(this@MainActivity) != null) "configured (masked)" else "unset (wake disabled)"}")
+            appendLine("Camera: any X5 Â· Bluetooth wake: ${if (Prefs.wakeCameraSerial(this@MainActivity) != null) "last connected camera" else "unavailable until a camera connects over USB"}")
             appendLine("USB auto-connect: ${if (Prefs.usbAttachSuppressed(this@MainActivity)) "stopped until explicit Connect" else "enabled"}")
             appendLine("Battery unrestricted: ${pm.isIgnoringBatteryOptimizations(packageName)}; background location: ${checkSelfPermission(android.Manifest.permission.ACCESS_BACKGROUND_LOCATION) == android.content.pm.PackageManager.PERMISSION_GRANTED}; device owner: ${DeviceAdmin.isDeviceOwner(this@MainActivity)}")
             append("Server: ${Prefs.serverUrl(this@MainActivity).ifBlank { "(unset)" }} / ${Prefs.streamPath(this@MainActivity)}")

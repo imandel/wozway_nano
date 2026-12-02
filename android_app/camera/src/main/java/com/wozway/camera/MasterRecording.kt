@@ -22,10 +22,15 @@ interface RecordingStore {
     /** Drops app-private metadata only, after the camera confirmed the media itself is gone. */
     fun delete(id: String)
 }
-class MasterRecordingController(private val store: RecordingStore, private val expectedSerial: String?) {
+/**
+ * Works with any camera. Identity is per recording, not per phone: each record keeps the serial of the
+ * camera that made it, the capture lease is bound to that serial, and a different camera on the cable is
+ * a continuity change (never stop or finalize authority). Files are only read or deleted on their own camera.
+ */
+class MasterRecordingController(private val store: RecordingStore) {
     data class State(val health: CameraHealth? = null, val ownedId: String? = null,
         val recordings: List<MasterRecording> = emptyList(), val error: String? = null)
-    private data class Lease(val id: String, val connection: String, val generation: Long, val profile: RecordingProfile)
+    private data class Lease(val id: String, val serial: String, val connection: String, val generation: Long, val profile: RecordingProfile)
     @Volatile private var lease: Lease? = null
     private val records = store.all().also { items -> check(items.size <= 1000 && items.distinctBy { it.id }.size == items.size) { "Invalid/oversized recording journal" } }
         .map { r -> if (r.phase in listOf("preparing", "recording", "stopping")) r.copy(phase = "uncertain", error = "Recovered journal; no continuous capture ownership").also(store::save) else r }
@@ -38,7 +43,7 @@ class MasterRecordingController(private val store: RecordingStore, private val e
         mutable.value = State(health, lease?.id, summaries(), error)
     }
     private fun identity(h: CameraHealth) {
-        check(expectedSerial != null && h.serial == expectedSerial) { "Configure/verify the camera serial before SD operations" }
+        check(h.serial.isNotBlank()) { "Camera identity unavailable; SD operations refused" }
     }
     private fun idle(h: CameraHealth) { identity(h); check(h.capture == CaptureState.IDLE) { "Camera must be explicitly idle" } }
     /**
@@ -46,7 +51,7 @@ class MasterRecordingController(private val store: RecordingStore, private val e
      * unknown, not a contradiction: revoking on it marked healthy masters uncertain mid-session.
      */
     private fun changed(h: CameraHealth, l: Lease): String? = when {
-        h.serial != expectedSerial -> "camera identity changed"
+        h.serial != l.serial -> "a different camera is connected"
         h.connectionId != l.connection -> "connection changed"
         h.captureGeneration != l.generation -> "capture restarted on the camera"
         h.capture !in listOf(CaptureState.RECORDING, CaptureState.UNKNOWN) -> "camera reports ${h.capture.name.lowercase()}"
@@ -136,13 +141,13 @@ class MasterRecordingController(private val store: RecordingStore, private val e
         // A durable intent is not stop authority. An ambiguous native start remains read-only.
         try {
             val ready = camera.health(); idle(ready)
-            check(ready.connectionId == h.connectionId && ready.captureGeneration == h.captureGeneration) { "Capture changed during start preparation" }
+            check(ready.serial == h.serial && ready.connectionId == h.connectionId && ready.captureGeneration == h.captureGeneration) { "Capture changed during start preparation" }
             currentCoroutineContext().ensureActive()
             val started = camera.startRecording(); identity(started)
-            check(started.connectionId == h.connectionId && started.capture == CaptureState.RECORDING && started.profile == profile) { "SD start not confirmed on the expected camera/profile" }
+            check(started.serial == h.serial && started.connectionId == h.connectionId && started.capture == CaptureState.RECORDING && started.profile == profile) { "SD start not confirmed on the expected camera/profile" }
             currentCoroutineContext().ensureActive()
             save(record.copy(phase = "recording"))
-            lease = Lease(record.id, started.connectionId, started.captureGeneration, profile)
+            lease = Lease(record.id, h.serial, started.connectionId, started.captureGeneration, profile)
             publish(started)
         } catch (e: Exception) {
             lease = null
@@ -171,6 +176,7 @@ class MasterRecordingController(private val store: RecordingStore, private val e
             camera.stopRecording(owned.generation)
             lease = null
             val idleState = camera.health(); idle(idleState)
+            check(idleState.serial == owned.serial) { "A different camera answered after stop; manual reconciliation required" }
             val stopped = camera.clock()
             // Finish callbacks can contain blank paths. Use a complete before/after delta, and
             // demand a stable idle inventory rather than guessing a filename or taking the latest file.
@@ -206,6 +212,7 @@ class MasterRecordingController(private val store: RecordingStore, private val e
         val targets = ids.distinct().map(::finalized)
         val before = camera.health()
         idle(before); publish(before)
+        check(targets.all { it.serial == before.serial }) { "Recording was made by a different camera; nothing deleted" }
         val inventory = camera.files()
         val paths = targets.flatMap { it.files }.toSet()
         check(paths.isNotEmpty()) { "Recording has no confirmed files; refusing deletion" }
@@ -226,7 +233,8 @@ class MasterRecordingController(private val store: RecordingStore, private val e
         idle(before); publish(before)
         check(before.captureGeneration == camera.captureGeneration) { "Capture changed during format preparation" }
         camera.formatStorage()
-        val dropped = records.keys.toList()
+        // Only this camera's card was erased: other cameras' recordings are still on their own cards.
+        val dropped = records.values.filter { it.serial == before.serial }.map { it.id }
         for (id in dropped) { store.delete(id); records.remove(id) }
         publish(camera.health())
         return dropped.size
@@ -234,7 +242,7 @@ class MasterRecordingController(private val store: RecordingStore, private val e
 
     fun finalized(id: String): MasterRecording = checkNotNull(records[id]) { "Recording not found" }.also {
         check(it.phase == "finalized" && it.files.isNotEmpty()) { "Only confirmed finalized, app-owned masters can be ingested" }
-        check(it.serial == expectedSerial) { "Recording belongs to a different camera" }
+        // Callers read or delete files only while the connected camera reports this record's serial.
     }
     companion object {
         fun isMasterFile(path: String) = !path.substringAfterLast('/').startsWith("LRV", true) &&

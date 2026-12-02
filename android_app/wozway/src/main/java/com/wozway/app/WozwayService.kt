@@ -198,14 +198,16 @@ class WozwayService : Service() {
                 delay(30_000)
             }
         }
-        val serial = Prefs.expectedCameraSerial(this)
-        owner = CameraConnectionOwner(scope, { operations.connectionLost(); InstaUsbSession.createWithWake(application, serial) }, serial,
+        // Any X5: no identity is required to connect. Recordings carry their own camera serial, and
+        // Bluetooth wake targets the last camera that connected (the factory reads it on each attempt).
+        owner = CameraConnectionOwner(scope, { operations.connectionLost(); InstaUsbSession.createWithWake(application, Prefs.wakeCameraSerial(this)) }, null,
             startupTimeoutMs = 75_000) // 30 s wake/enumeration within a bounded total wake + USB startup.
         streaming = Streaming(scope, owner::connectedSession, PublishCredentialsClient(this)::fetch,
             { LiveKitPublisher(applicationContext, scope, Prefs.audioRoute(this)) }, ::enterMicrophoneForeground,
             recordingFailure = { operations.recordingFailure() }, monotonicNanos = android.os.SystemClock::elapsedRealtimeNanos)
         scope.launch { owner.state.collect {
             if (it.phase == CameraConnectionOwner.Phase.SHUTDOWN) releasedIdle = true
+            if (it.phase == CameraConnectionOwner.Phase.CONNECTED) it.camera?.serial?.let { s -> Prefs.setLastCameraSerial(this@WozwayService, s) }
             mutableCamera.value = it; updateNotification(it); reportState()
         } }
         scope.launch { streaming.state.collect {
@@ -255,7 +257,7 @@ class WozwayService : Service() {
                 streaming.recoverReleasedPreview()
             synchronized(this@WozwayService) {
                 val decision = reconnect.tick(android.os.SystemClock.elapsedRealtime(), CameraReconnect.Input(
-                    enabled = !Prefs.usbAttachSuppressed(this@WozwayService) && Prefs.expectedCameraSerial(this@WozwayService) != null,
+                    enabled = !Prefs.usbAttachSuppressed(this@WozwayService),
                     blocked = shuttingDown || disconnecting || management.isHeld(),
                     usbPresent = InstaUsbSession.usbPresence(application) == "present",
                     phase = owner.state.value.phase,

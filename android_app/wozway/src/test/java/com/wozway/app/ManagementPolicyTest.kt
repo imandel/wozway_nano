@@ -17,8 +17,9 @@ class ManagementPolicyTest {
             refused { config.copy(serverUrl = url).validate(false) }
         config.copy(serverUrl = "ws://localhost:3002").validate(true)
         for (key in listOf("", "short", "x".repeat(513), "x".repeat(20)+"\n")) refused { config.copy(rigKey = key).validate(true) }
-        for (serial in listOf("", "SHORT", "HAS_UNDERSCORE", "HAS-DASH", "x".repeat(65))) refused { config.copy(serial = serial).validate(true) }
+        for (serial in listOf("SHORT", "HAS_UNDERSCORE", "HAS-DASH", "x".repeat(65))) refused { config.copy(serial = serial).validate(true) }
         config.copy(serial = "A".repeat(7)).validate(true)
+        config.copy(serial = "").validate(true) // any X5: the serial is optional
         for (path in listOf("../secret", "live/../x", "live/x?secret", "live/a/b", "")) refused { config.copy(streamPath = path).validate(true) }
     }
     @Test fun managementRequiresAllIndependentIdleProofs() {

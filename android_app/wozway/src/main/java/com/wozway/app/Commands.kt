@@ -18,6 +18,10 @@ sealed class Command(val action: String) {
     object RefreshCamera : Command("refresh_camera")
     object ReadCameraClock : Command("read_camera_clock")
     object ReadCameraCalibration : Command("read_camera_calibration")
+    /** Exposure, colour and stabilisation settings as the camera reports them (idle only). */
+    object ReadCameraSettings : Command("read_camera_settings")
+    /** Puts exposure and colour on auto now (idle only); session start also does this. */
+    object ApplyCameraAuto : Command("apply_camera_auto")
     data class ListCameraFiles(val offset: Int = 0) : Command("list_camera_files")
     data class ListRecordings(val offset: Int = 0) : Command("list_recordings")
     data class SetRecordingProfile(val profile: RecordingProfile) : Command("set_recording_profile")
@@ -49,6 +53,8 @@ sealed class Command(val action: String) {
             "refresh_camera" -> RefreshCamera
             "read_camera_clock" -> ReadCameraClock
             "read_camera_calibration" -> ReadCameraCalibration
+            "read_camera_settings" -> ReadCameraSettings
+            "apply_camera_auto" -> ApplyCameraAuto
             "list_camera_files" -> offset.takeIf { it in 0..9999 }?.let { ListCameraFiles(it) }
             "list_recordings" -> offset.takeIf { it in 0..999 }?.let { ListRecordings(it) }
             "set_recording_profile" -> RecordingProfile.parse(profile)?.let { SetRecordingProfile(it) }

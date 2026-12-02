@@ -10,6 +10,10 @@ import com.arashivision.sdk.camera.core.model.notify.TempState
 import com.arashivision.sdk.camera.core.model.option.SensorMode
 import com.arashivision.sdk.camera.core.model.option.StorageData
 import com.arashivision.sdk.camera.core.model.photography.RecordResolution
+import com.arashivision.sdk.camera.core.model.photography.Exposure
+import com.arashivision.sdk.camera.core.model.photography.VideoGammaMode
+import com.arashivision.sdk.camera.core.model.photography.PanoExposureMode
+import com.arashivision.sdk.camera.api.param.CameraParam
 import insta360.messages.CameraCaptureState
 import insta360.messages.CaptureStateSubmode
 import kotlinx.coroutines.*
@@ -169,19 +173,112 @@ internal class InstaCameraControls(private val device: CameraDevice, private val
         check(!previewOpen()) { "Stop preview before changing the recording profile" }
         ShutdownCaptureGuard.requireIdle(raw())
         device.capture.loadJson().getOrThrow()
-        if (device.capture.lensType.fetchValue().getOrThrow() != SensorMode.ALL) {
-            ShutdownCaptureGuard.requireIdle(raw())
-            device.capture.lensType.setValue(SensorMode.ALL).getOrThrow()
-        }
-        if (device.capture.functionMode.fetchValue().getOrThrow() != FunctionMode.VIDEO_NORMAL) {
-            ShutdownCaptureGuard.requireIdle(raw())
-            device.capture.functionMode.setValue(FunctionMode.VIDEO_NORMAL).getOrThrow()
-        }
+        // Lens type, then mode, always set: the SDK addresses per-mode settings only after both are selected.
+        ShutdownCaptureGuard.requireIdle(raw())
+        device.capture.lensType.setValue(SensorMode.ALL).getOrThrow()
+        // Always set, even when already in video mode: the SDK only reads or writes per-mode settings
+        // (exposure, white balance, ...) for a mode the app has selected by setting it.
+        ShutdownCaptureGuard.requireIdle(raw())
+        device.capture.functionMode.setValue(FunctionMode.VIDEO_NORMAL).getOrThrow()
         val selected = device.capture.videoResolution.getSupported().getOrThrow().firstOrNull { matches(profile, it) }
             ?: error("Recording profile ${profile.id} is unsupported by this camera")
         ShutdownCaptureGuard.requireIdle(raw())
         device.capture.videoResolution.setValue(selected).getOrThrow()
         check(health().profile == profile) { "Camera did not apply the requested profile" }
+        // Whatever X5 is connected records on auto exposure/colour. A refusal is reported, never fatal:
+        // a session with the camera's own settings beats no session.
+        runCatching { setAuto() }.onFailure { autoWarning = "Could not set the camera to auto: ${it.message?.take(200)}" }
+    }
+
+    @Volatile private var autoWarning: String? = null
+    override val imagingWarning: String? get() = autoWarning
+
+    override suspend fun imaging(): Map<String, String> = withTimeout(20_000) {
+        check(!previewOpen()) { "Stop preview before reading camera settings" }
+        ShutdownCaptureGuard.requireIdle(raw())
+        device.capture.loadJson().getOrThrow()
+        // Settings are per capture mode, and the SDK reads none until the app selects one by setting it.
+        // Re-select the camera's current lens type and mode: nothing on the camera changes.
+        val lens = device.capture.lensType.fetchValue().getOrThrow()
+        val mode = device.capture.functionMode.fetchValue().getOrThrow()
+        ShutdownCaptureGuard.requireIdle(raw())
+        device.capture.lensType.setValue(lens).getOrThrow()
+        device.capture.functionMode.setValue(mode).getOrThrow()
+        readImaging()
+    }
+    override suspend fun applyAutoImaging(): Map<String, String> = withTimeout(30_000) {
+        check(!previewOpen()) { "Stop preview before changing camera settings" }
+        ShutdownCaptureGuard.requireIdle(raw())
+        device.capture.loadJson().getOrThrow()
+        // The rig records only normal video with both lenses: set the settings for that mode.
+        ShutdownCaptureGuard.requireIdle(raw())
+        device.capture.lensType.setValue(SensorMode.ALL).getOrThrow()
+        device.capture.functionMode.setValue(FunctionMode.VIDEO_NORMAL).getOrThrow()
+        setAuto()
+    }
+    // The SDK's declared value types are not always what it returns (EV is declared Double and arrives as
+    // Integer), so settings are read and written untyped and converted here.
+    @Suppress("UNCHECKED_CAST")
+    private suspend fun read(p: CameraParam<*>): Any? = runCatching { (p as CameraParam<Any?>).fetchValue().getOrThrow() }.getOrNull()
+    @Suppress("UNCHECKED_CAST")
+    private suspend fun supported(p: CameraParam<*>): List<Any?> = runCatching { (p as CameraParam<Any?>).getSupported().getOrThrow() }.getOrDefault(emptyList())
+    @Suppress("UNCHECKED_CAST")
+    private suspend fun write(p: CameraParam<*>, value: Any): Boolean = runCatching { (p as CameraParam<Any>).setValue(value).getOrThrow() }.isSuccess
+    private fun show(v: Any?): String? = when (v) { null -> null; is Enum<*> -> v.name; is Pair<*, *> -> "${v.first}/${v.second}"; else -> v.toString() }
+    private suspend fun readImaging(): Map<String, String> {
+        val c = device.capture; val out = linkedMapOf<String, String>()
+        for ((name, param) in listOf("exposureProgram" to c.exposureProgram, "iso" to c.exposureISO, "shutter" to c.exposureShutterSpeed,
+            "isoTopLimit" to c.videoISOTopLimit, "exposureBias" to c.exposureBias, "whiteBalance" to c.whiteBalance, "colorMode" to c.colorMode,
+            "iLog" to c.iLogSwitch, "mode3A" to c.iq3AMode, "perLensExposure" to c.exposureIndividual, "flowState" to c.flowStateLevel,
+            "hdr" to c.hdrSwitch, "fov" to c.fovType)) show(read(param))?.let { out[name] = it }
+        return out
+    }
+    /** Applies [AutoImaging.plan], re-proving idle before each change, then reads everything back. */
+    private suspend fun setAuto(): Map<String, String> {
+        val c = device.capture
+        val bias = read(c.exposureBias)
+        val current = AutoImaging.Current(
+            program = show(read(c.exposureProgram)), supportedPrograms = supported(c.exposureProgram).mapNotNull(::show),
+            iso = (read(c.exposureISO) as? Number)?.toInt(),
+            shutterAuto = (read(c.exposureShutterSpeed) as? Pair<*, *>)?.let { (it.first as? Number)?.toDouble() == 0.0 },
+            whiteBalance = (read(c.whiteBalance) as? Number)?.toInt(), exposureBias = (bias as? Number)?.toDouble(),
+            isoTopLimit = (read(c.videoISOTopLimit) as? Number)?.toInt(), supportedIsoTopLimits = supported(c.videoISOTopLimit).mapNotNull { (it as? Number)?.toInt() },
+            colorMode = show(read(c.colorMode)), supportedColorModes = supported(c.colorMode).mapNotNull(::show),
+            iLog = read(c.iLogSwitch) as? Boolean,
+            perLensExposure = show(read(c.exposureIndividual)), supportedPerLensExposure = supported(c.exposureIndividual).mapNotNull(::show),
+            hdr = read(c.hdrSwitch) as? Boolean)
+        val refused = mutableListOf<String>()
+        for (change in AutoImaging.plan(current)) {
+            ShutdownCaptureGuard.requireIdle(raw())
+            val ok = when (change) {
+                is AutoImaging.Change.Program -> write(c.exposureProgram, Exposure.ExposureProgram.valueOf(change.name))
+                AutoImaging.Change.IsoAuto -> write(c.exposureISO, 0)
+                AutoImaging.Change.ShutterAuto -> write(c.exposureShutterSpeed, Exposure.AUTO_SHUTTER_SPEED)
+                AutoImaging.Change.WhiteBalanceAuto -> write(c.whiteBalance, 0)
+                AutoImaging.Change.NoExposureBias -> write(c.exposureBias, if (bias is Int) 0 else 0.0)
+                is AutoImaging.Change.IsoTopLimit -> write(c.videoISOTopLimit, change.limit)
+                is AutoImaging.Change.ColorMode -> write(c.colorMode, VideoGammaMode.valueOf(change.name))
+                AutoImaging.Change.ILogOff -> write(c.iLogSwitch, false)
+                is AutoImaging.Change.PerLensExposure -> write(c.exposureIndividual, PanoExposureMode.valueOf(change.name))
+                AutoImaging.Change.HdrOff -> write(c.hdrSwitch, false)
+            }
+            if (!ok) refused += change.setting
+        }
+        val after = readImaging()
+        val manual = after["exposureProgram"]?.let { it !in AutoImaging.AUTOMATIC_PROGRAMS } == true || (after["whiteBalance"] ?: "0") != "0"
+        // Written without error but not taken: report it rather than claim the rig settings are in place.
+        val untaken = buildList {
+            if (after["hdr"] == "true") add("HDR still on")
+            if (AutoImaging.PER_LENS in current.supportedPerLensExposure && after["perLensExposure"] != AutoImaging.PER_LENS) add("per-lens exposure not set")
+        }
+        autoWarning = when {
+            after["exposureProgram"] == null && after["whiteBalance"] == null -> "Camera exposure settings unreadable; auto not confirmed"
+            refused.isNotEmpty() -> "Camera refused: ${refused.joinToString()}"
+            manual -> "Camera still reports manual exposure or white balance"
+            untaken.isNotEmpty() -> "Camera: ${untaken.joinToString()}"
+            else -> null
+        }
+        return after
     }
     override suspend fun startRecording(): CameraHealth {
         check(!released())

@@ -409,3 +409,60 @@ changed source, bad receipt, safety checks, the gateway's import-id formula), `P
 (no logging outside a recording, sent/unsent samples, restart parts, stray closing â which caught a real
 bug â low storage, upload/prune), and `AutoSyncTest`; media/app lint 0 errors. Server side: 306 tests.
 **Not yet exercised on the phone, camera or real Wi-Fi/cellular transitions.**
+
+## Any X5 camera — v72 (2026-12-02, installed)
+
+The phone no longer requires a configured camera serial: **any Insta360 X5 connects over USB.** Identity
+moved from the phone to each recording:
+
+- Every journal record keeps the serial of the camera that made it. The capture lease is bound to that
+  serial: if a different camera answers during an owned recording (even on the same connection), authority
+  is revoked and the record becomes uncertain — the other camera is never stopped or finalized.
+- SD sync, "Delete archived recordings" and automatic sync only touch recordings made by the camera that
+  is connected (its card holds their files); others count as "not on this camera's card".
+- Formatting is confirmed with the **connected** camera's serial and drops only that camera's journal
+  records.
+- Bluetooth wake targets the last camera that connected over USB (`pref_last_camera_serial`, learned
+  automatically); the Rig setup serial is optional and only seeds wake before any camera has connected.
+- The guarded updater (`android_app/tools/update-phone.mjs`) compares the camera before and after an
+  update instead of a configured serial; `--server-url=wss://host` repoints a phone whose configured
+  server is gone (ADB-only preflight, server preference changed while stopped and released).
+
+Installed on the rig Pixel over Wi-Fi ADB with the guarded updater (journal byte-identical, configuration
+unchanged). Camera `IAHEA2511WE4TS` then connected, fresh IDLE health, nothing owned. All 41 earlier
+recordings are from `IAHEA2501KSJW4`, whose card's whereabouts are unknown. Tests: 270 JVM (new
+`AnyCameraTest`, per-camera formatting), lint 0 errors. APK
+`~/.local/share/wozway-tests/any-camera-20261202/wozway-v72-any-camera.apk`
+(SHA-256 `1141b3d6880cdb19b5e2fbdf43c8ab37b4b6cfe2bb169253af656b5065998aca`).
+
+## Camera on auto — v73–v78 (2026-12-02, installed: v78)
+
+Every session start now puts the connected X5 on **auto exposure and colour** before recording
+(`AutoImaging`, applied in `InstaCameraControls.applyProfile`): exposure program AUTO with ISO 0 and
+shutter 0/0 (the SDK's auto values), auto white balance (0), EV 0, a low explicit ISO ceiling raised to
+the camera's maximum (0 = no ceiling is left alone), Log/Flat colour back to Standard, i-Log off. Only
+changes are written, each after re-proving idle. Stabilisation (FlowState), per-lens exposure, HDR and
+field of view are reported but not changed. A refusal is reported (`imagingWarning`) and **never blocks
+the session**. Commands `read_camera_settings` / `apply_camera_auto` (idle only; console Setup and phone
+screen buttons) read or apply the same without a session; results reach the console as `imaging`,
+`imagingSummary`, `imagingWarning` in `camera_status`.
+
+SDK facts learned on the real camera (each cost a build): per-mode settings are unreadable until the app
+**sets** the lens type and capture mode (fetching is not enough: "Lens type/Capture mode not selected"), so
+both are now always set before use; EV is declared Double but returned as Integer; setting only the
+program keeps a fixed shutter and reads back as SHUTTER_PRIORITY.
+
+Camera `IAHEA2511WE4TS` was found locked at **manual, ISO 3200, shutter 1/400, white balance 4000K**;
+after `apply_camera_auto` it reads AUTO, ISO 0, shutter 0/0, WB 0, Standard colour, no warning. Left as
+found: HDR on, FlowState off, per-lens exposure off, FOV MEGA_VIEW. Not yet exercised: the automatic
+application at a real session start (the camera had no SD card). Server: commands allowed, imaging fields
+validated, and v71's `checksumming`/`uploading` ingest phases accepted (they were being rejected, which
+would have hidden camera status from the console during uploads). 275 JVM tests, 324 server tests.
+APK `~/.local/share/wozway-tests/camera-auto-20261202/wozway-v78-camera-auto.apk` (SHA-256 `a56a87ea5f1aa96594506a25ed113756598f71531e071c2d14857713a1f05960`).
+
+**v79 (installed):** the rig settings also turn **per-lens exposure on** (`INDIVIDUAL`: road and cabin differ by
+several stops; the cost is a brightness seam where the lenses meet in the stitched Sphere view only) and
+**HDR video off** (HDR blends exposures and ghosts on motion at 15–35 mph). Both are read back; a setting
+written but not taken is reported. Camera `IAHEA2511WE4TS` now reads AUTO, ISO 0, shutter 0/0, WB auto,
+Standard colour, per-lens exposure INDIVIDUAL, HDR off. 276 JVM tests. APK
+`~/.local/share/wozway-tests/camera-auto-20261202/wozway-v79-rig-camera.apk` (SHA-256 `a38820e2903c2aa6f6b2afa245ed8c502da82e791d227f22cb3d68f312f3aeba`).

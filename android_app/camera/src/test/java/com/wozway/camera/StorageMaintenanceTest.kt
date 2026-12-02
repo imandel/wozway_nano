@@ -11,7 +11,7 @@ class StorageMaintenanceTest {
     private suspend fun refuses(action: suspend () -> Unit) { assertTrue(runCatching { action() }.isFailure) }
     private suspend fun finalizedRig(): Triple<MemoryRecords, FakeControls, MasterRecordingController> {
         val store = MemoryRecords(); val camera = FakeControls()
-        val book = MasterRecordingController(store, "test-camera")
+        val book = MasterRecordingController(store)
         book.start(camera, "live/rig", 1234); book.stop(camera)
         return Triple(store, camera, book)
     }
@@ -74,9 +74,15 @@ class StorageMaintenanceTest {
         book.disconnected()
         val busy = FakeControls(); busy.h = busy.h.copy(capture = CaptureState.RECORDING)
         refuses { book.formatStorage(busy) }
-        val foreign = FakeControls(); foreign.h = foreign.h.copy(serial = "other-camera")
-        refuses { book.formatStorage(foreign) }
-        assertEquals(0, busy.formats); assertEquals(0, foreign.formats)
+        assertEquals(0, busy.formats)
+    }
+
+    @Test fun formattingOneCameraKeepsOtherCamerasRecordings() = runTest {
+        val store = MemoryRecords(); val book = MasterRecordingController(store)
+        val a = FakeControls().apply { h = h.copy(serial = "CAMERA-A") }; book.start(a, "live/rig", null); book.stop(a)
+        val b = FakeControls().apply { h = h.copy(serial = "CAMERA-B") }; book.start(b, "live/rig", null); book.stop(b)
+        assertEquals(1, book.formatStorage(b))
+        assertEquals(1, b.formats); assertEquals(listOf("CAMERA-A"), store.all().map { it.serial })
     }
 
     @Test fun aFailedCameraDeletionKeepsTheJournalEntry() = runTest {

@@ -8,7 +8,7 @@ import org.junit.Test
 class CaptureRefusalRegressionTest {
     @Test fun interruptedStartCannotAdoptALaterForeignCapture() = runTest {
         val store = MemoryRecords(); val camera = FakeControls()
-        val book = MasterRecordingController(store, "test-camera")
+        val book = MasterRecordingController(store)
         camera.startAction = { error("ack lost") }
         assertTrue(runCatching { book.start(camera, "live/test", null) }.isFailure)
         camera.h = camera.h.copy(captureGeneration = 99, capture = CaptureState.RECORDING)
@@ -19,7 +19,7 @@ class CaptureRefusalRegressionTest {
     }
     @Test fun foreignCaptureBeforeNativeStartRemainsUnowned() = runTest {
         val store = MemoryRecords(); val camera = FakeControls()
-        val book = MasterRecordingController(store, "test-camera")
+        val book = MasterRecordingController(store)
         var polls = 0
         camera.healthAction = {
             polls++

@@ -2,12 +2,14 @@
 // Explicit operator-run, paired-ADB debug update. Never invoked automatically by the app.
 import { mkdir, chmod, readFile, readdir, realpath } from 'node:fs/promises';
 import { dirname, resolve, join } from 'node:path';
-import { connectionEnabled, requireIdleState, requireCameraReady, hasLiveUsbDescriptors, updateSequence } from './update-phone-policy.mjs';
+import { connectionEnabled, requireIdleState, requireCameraReady, hasLiveUsbDescriptors, updateSequence, validServerOrigin, withServerUrl, configuration } from './update-phone-policy.mjs';
 
 async function main() {
     const [device, apkPath, ...flags] = process.argv.slice(2);
-    if (!device || !apkPath || flags.some(x => x !== '--allow-historical-uncertain'))
-        throw Error('Usage: bun android_app/tools/update-phone.mjs <adb-device> <apk> [--allow-historical-uncertain]');
+    const serverFlag = flags.find(x => x.startsWith('--server-url='));
+    const newServer = serverFlag?.slice('--server-url='.length);
+    if (!device || !apkPath || flags.some(x => x !== '--allow-historical-uncertain' && x !== serverFlag) || (serverFlag && !validServerOrigin(newServer)))
+        throw Error('Usage: bun android_app/tools/update-phone.mjs <adb-device> <apk> [--allow-historical-uncertain] [--server-url=wss://host]');
     const apk = await realpath(apkPath), pkg = 'com.wozway.app';
     const evidence = join(process.env.HOME, '.local/share/wozway-tests', `phone-update-${new Date().toISOString().replace(/[:.]/g,'-')}`);
     await mkdir(evidence, { recursive: true, mode: 0o700 }); await chmod(evidence, 0o700);
@@ -40,6 +42,10 @@ async function main() {
     let socket, state, status, statusAt = 0, diagnostics, seq = 0, statusSeq = 0, stateSeq = 0, diagnosticsSeq = 0;
     let releaseInstance = null;
     let expectedSerial, enabled, beforePreferences, beforeJournal, stoppedPreferences, newVersion, startEpoch = 0;
+    // Repointing: the configured server is gone, so the phone cannot be asked about the camera through it.
+    // Preflight then relies on what ADB can prove (journal, release receipt, USB descriptors), the server
+    // preference is replaced while stopped, and all readiness checks run through the new server.
+    let repointing = false;
     async function wait(predicate, ms = 20_000) {
         const end = Date.now()+ms;
         while (Date.now()<end) { if (predicate()) return; await Bun.sleep(100); }
@@ -67,8 +73,11 @@ async function main() {
         const restored = await updateSequence({
             async preflight() {
                 const xml = (await prefs()).toString(); beforePreferences=xml; enabled=connectionEnabled(xml);
-                expectedSerial=xmlValue(xml,'pref_camera_serial');
+                expectedSerial=null; // any X5: the camera seen before the update (if connected) is the one expected after it
+                repointing = !!newServer && xmlValue(xml,'pref_wizard_server_url') !== newServer;
                 await Bun.write(join(evidence,'preferences-before.xml'),xml);
+                if (repointing && (await adb('exec-out','run-as',pkg,'ls','shared_prefs')).toString().includes('.bak'))
+                    throw Error('A SharedPreferences backup file exists; inspect before editing preferences');
                 beforeJournal=await journal(); await Bun.write(join(evidence,'journal-before.sha256'),beforeJournal);
                 const badging=(await run([join(tools,'aapt2'),'dump','badging',apk])).toString();
                 newVersion=Number(badging.match(/versionCode='(\d+)'/)?.[1]);
@@ -79,17 +88,26 @@ async function main() {
                 const oldPins=pins((await run([join(tools,'apksigner'),'verify','--print-certs',oldApk])).toString());
                 const newPins=pins((await run([join(tools,'apksigner'),'verify','--print-certs',apk])).toString());
                 if (!oldPins || oldPins!==newPins) throw Error('APK signer mismatch');
-                await connectControl(xml); command('collect_diagnostics'); command('refresh_camera');
-                await wait(()=>diagnostics && state && (!enabled || statusAt>0 && ready()));
-                if (newVersion<=diagnostics.versionCode) throw Error('Update must increase version');
-                if (diagnostics.versionCode>=64) {
+                const installedVersion = repointing
+                    ? Number((await adb('shell','dumpsys','package',pkg)).toString().match(/versionCode=(\d+)/)?.[1])
+                    : undefined;
+                if (!repointing) {
+                    await connectControl(xml); command('collect_diagnostics'); command('refresh_camera');
+                    await wait(()=>diagnostics && state && (!enabled || statusAt>0 && ready()));
+                }
+                const currentVersion = repointing ? installedVersion : diagnostics.versionCode;
+                if (!Number.isSafeInteger(currentVersion)) throw Error('Installed version unavailable');
+                if (newVersion<=currentVersion) throw Error('Update must increase version');
+                if (currentVersion>=64) {
                     const receipt=JSON.parse((await adb('exec-out','run-as',pkg,'cat','files/connection-lifecycle.json')).toString());
                     if (receipt.phase!=='running' || !/^[a-f0-9-]{36}$/.test(receipt.instance)) throw Error('Current service lifecycle unavailable');
                     releaseInstance=receipt.instance;
                 }
-                requireIdleState(state);
-                if (!['IDLE','FAILED','SHUTDOWN','CONNECTED'].includes(diagnostics.cameraPhase)) throw Error('Camera cleanup/connection in progress');
-                if (enabled) requireCameraReady(state,status,expectedSerial,statusAt);
+                if (!repointing) {
+                    requireIdleState(state);
+                    if (!['IDLE','FAILED','SHUTDOWN','CONNECTED'].includes(diagnostics.cameraPhase)) throw Error('Camera cleanup/connection in progress');
+                    if (enabled) { requireCameraReady(state,status,null,statusAt); expectedSerial=status.health.serial; }
+                } else if (currentVersion < 64) throw Error('Repointing needs the v64+ release receipt');
                 const records = (await adb('exec-out','run-as',pkg,'sh','-c','cat files/master-journal/*.json')).toString();
                 if (/"phase"\s*:\s*"(preparing|recording|stopping)"/.test(records)) throw Error('Unfinalized journal; update refused');
                 if (/"phase"\s*:\s*"uncertain"/.test(records) && !flags.includes('--allow-historical-uncertain'))
@@ -140,6 +158,20 @@ async function main() {
                 await Bun.write(join(evidence,'preferences-stopped.xml'),stoppedPreferences);
                 await Bun.write(join(evidence,'app-stopped.tar'),await adb('exec-out','run-as',pkg,'tar','-cf','-','shared_prefs','files/master-journal'));
             },
+            ...(newServer ? { async repoint() {
+                if (!repointing) return;
+                const next = withServerUrl(Buffer.from(stoppedPreferences).toString(), newServer);
+                const file = 'shared_prefs/'+pkg+'_preferences.xml';
+                const p = Bun.spawn(['adb','-s',device,'shell',`run-as ${pkg} sh -c 'cat > ${file}.wozway-new'`], { stdin: Buffer.from(next), stdout: 'pipe', stderr: 'pipe' });
+                if (await p.exited !== 0) throw Error('Writing the new preferences failed; original untouched');
+                const sum = h => new Bun.CryptoHasher('sha256').update(h).digest('hex');
+                const written = (await adb('exec-out','run-as',pkg,'sha256sum',file+'.wozway-new')).toString().split(' ')[0];
+                if (written !== sum(next)) throw Error('New preferences did not arrive intact; original untouched');
+                await adb('exec-out','run-as',pkg,'mv',file+'.wozway-new',file);
+                stoppedPreferences = Buffer.from(next);
+                if (!Buffer.from(await prefs()).equals(stoppedPreferences)) throw Error('Preference replacement unconfirmed');
+                await Bun.write(join(evidence,'preferences-repointed.xml'),next);
+            } } : {}),
             async install() { await Bun.write(join(evidence,'install.txt'),await adb('install','-r',apk)); },
             async verifyInstalled() {
                 if (!Buffer.from(await prefs()).equals(stoppedPreferences) || await journal()!==beforeJournal)
@@ -148,6 +180,7 @@ async function main() {
                 if (!dump.includes(`versionCode=${newVersion} `)) throw Error('Installed version unconfirmed');
             },
             async startControl() {
+                if (repointing) await connectControl(Buffer.from(stoppedPreferences).toString());
                 state=null; status=null; diagnostics=null; startEpoch=seq;
                 await broadcast('collect_diagnostics');
                 // A command can precede WSS reconnect; ask again after the phone has reported state.
@@ -164,10 +197,13 @@ async function main() {
                     requireCameraReady(state,status,expectedSerial,statusAt);
                 } else requireIdleState(state);
                 const restoredPreferences=(await prefs()).toString();
-                if (connectionEnabled(restoredPreferences)!==enabled || restoredPreferences!==beforePreferences) throw Error('Pre-update preferences/connection intent were not restored');
+                const expected = repointing ? withServerUrl(beforePreferences, newServer) : beforePreferences;
+                // Runtime cursors (diagnostic acks, archive receipts, learned archive origin) may change; configuration may not.
+                if (connectionEnabled(restoredPreferences)!==enabled || configuration(restoredPreferences)!==configuration(expected)) throw Error('Pre-update preferences/connection intent were not restored');
                 if (await journal()!==beforeJournal) throw Error('Journal changed; inspect before testing');
                 await Bun.write(join(evidence,'result.json'),JSON.stringify({version:newVersion,cameraReady:restore,
-                    connectionIntentRestored:true,journalUnchanged:true,recordingStarted:false},null,2));
+                    connectionIntentRestored:true,journalUnchanged:true,recordingStarted:false,
+                    ...(repointing?{server:newServer,preflight:'adb-only (previous server unreachable)'}:{})},null,2));
             },
         });
         console.log(`Installed v${newVersion}. ${restored ? 'Camera identity and fresh IDLE health verified.' : 'Explicitly disconnected state preserved; camera readiness not requested.'} No recording started.\nEvidence: ${evidence}`);
