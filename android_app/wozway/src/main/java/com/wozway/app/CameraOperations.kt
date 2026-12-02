@@ -114,6 +114,17 @@ class CameraOperations(private val context: Context, private val scope: Coroutin
         val profile = Prefs.recordingProfile(context)
         owner.perform("start_session", 70_000) { b.prepareSession(it.controls, profile, Prefs.streamPath(context)) }
     }
+    /** Null while the journal loads; then whether a recording interrupted by an app restart awaits its proof. */
+    fun interruptedPending(): Boolean? = book?.state?.value?.recordings?.any {
+        it.phase == "uncertain" && it.error == MasterRecordingController.INTERRUPTED }
+    /** Takes back the recording the previous app process was making, on the camera's proof. True when owned again. */
+    suspend fun resumeInterrupted(): Boolean {
+        val b = book ?: return false
+        var id: String? = null
+        owner.perform("resume_recording", 20_000) { id = b.resumeInterrupted(it.controls) }
+        if (id != null) android.util.Log.i("CameraOperations", "Took back recording ${id?.take(8)} after an app restart")
+        return id != null
+    }
     suspend fun endSession() {
         val b = checkNotNull(book) { "Recording journal not ready" }
         owner.perform("end_session", 90_000) { b.endSession(it.controls) }
@@ -299,8 +310,9 @@ class CameraOperations(private val context: Context, private val scope: Coroutin
             .put("recordOffset", recordOffset).put("recordTotal", b?.recordings?.size ?: 0)
             .put("configuredProfile", Prefs.recordingProfile(context).id)
             .put("calibration", calibration ?: JSONObject.NULL)
-            .put("imaging", imaging?.let { JSONObject(it) } ?: JSONObject.NULL)
-            .put("imagingSummary", imaging?.let { AutoImaging.summary(it) } ?: JSONObject.NULL)
+            // The latest read-back, including the one at session start; the command's result before any.
+            .put("imaging", (owner.connectedSession()?.controls?.lastImaging ?: imaging)?.let { JSONObject(it) } ?: JSONObject.NULL)
+            .put("imagingSummary", (owner.connectedSession()?.controls?.lastImaging ?: imaging)?.let { AutoImaging.summary(it) } ?: JSONObject.NULL)
             .put("imagingWarning", owner.connectedSession()?.controls?.imagingWarning ?: JSONObject.NULL)
             .put("pendingSync", pending().size).put("notOnCard", notOnCard.size)
             .put("archivedCount", b?.recordings.orEmpty().count { it.phase == "finalized" &&

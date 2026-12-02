@@ -100,4 +100,4 @@ sealed class Command(val action: String) {
 }
 
 /** Source of a command, for logging and for rules that depend on who asked (none yet). */
-enum class CommandSource { DASHBOARD, LOCAL_UI, USB_ATTACH, DEBUG, UPDATE }
+enum class CommandSource { DASHBOARD, LOCAL_UI, USB_ATTACH, DEBUG, UPDATE, RESTART }

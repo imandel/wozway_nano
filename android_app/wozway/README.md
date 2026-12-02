@@ -466,3 +466,24 @@ several stops; the cost is a brightness seam where the lenses meet in the stitch
 written but not taken is reported. Camera `IAHEA2511WE4TS` now reads AUTO, ISO 0, shutter 0/0, WB auto,
 Standard colour, per-lens exposure INDIVIDUAL, HDR off. 276 JVM tests. APK
 `~/.local/share/wozway-tests/camera-auto-20261202/wozway-v79-rig-camera.apk` (SHA-256 `a38820e2903c2aa6f6b2afa245ed8c502da82e791d227f22cb3d68f312f3aeba`).
+
+## Recovery after an app crash — v80–v82
+
+On 2 Dec 2026 the app died once (SIGSEGV in LiveKit 2.28.2's WebRTC audio path, `WebRtcAudioRecord.nativeDataIsRecorded`,
+on the first microphone buffer of a session) in 1 of about 20 session starts. The camera kept recording to SD, but
+nothing restarted the app, and a restarted app refused to touch a recording it could not prove it owned.
+
+- **v80:** the console's camera-settings line shows the read-back from session start, not only from the buttons.
+- **v81–v82:** the service is sticky, so Android restarts it after a process death (measured: 2 s). Explicit stops
+  stay stopped. A journal record that was `recording` when the process died is marked
+  `Interrupted: the phone app restarted while recording`. Once the camera reconnects, the app takes it back only
+  when the camera proves it is the same recording: the same serial, still recording, a readable quality that matches
+  (unreadable counts as unknown), and the camera's own elapsed recording time (`captureTime`, seconds) within
+  −20/+2 s of the time since the phone started it. Anything else rules it out (unowned, as before); an unknown
+  capture state or a callback during the check is retried. The session then resumes through the normal Start path,
+  which reuses the owned recording. Automatic resumes are limited to 3 per 30 min; past that the recording is still
+  taken back, so End works.
+- **Measured on the rig:** a SIGSEGV mid-session meant the app restarted in 2 s, the camera reconnected in 6 s, the
+  recording was taken back in 7 s and the live view was back in 11 s. End finalized the same recording (1 file, no
+  gap). Then 15 consecutive sessions ran clean. 280 JVM tests. APK
+  `~/.local/share/wozway-tests/crash-resume-20261202/wozway-v82-crash-resume.apk` (SHA-256 `78ce9ea3262bd62bec3bbb747bae8f7ad87726a038979f6dd9c3279a89331a20`).

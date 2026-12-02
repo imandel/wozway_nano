@@ -111,6 +111,63 @@ class MasterRecordingTest {
         assertNull(recovered.state.value.ownedId); assertEquals("uncertain", store.all().single().phase)
         refuses { recovered.stop(c) }; assertEquals(0, c.stops)
     }
+    /** The app process dies 60 s into a recording; a new process and connection see the camera still recording. */
+    private suspend fun crashedMidRecording(store: MemoryRecords, c: FakeControls): String {
+        val b = MasterRecordingController(store); b.start(c, "live/rig", null)
+        val id = checkNotNull(b.state.value.ownedId)
+        c.h = c.h.copy(connectionId = "connection-2", captureGeneration = 0, sampledAt = 61_000, captureTime = 58)
+        return id
+    }
+    @Test fun afterACrashTheSameRecordingIsTakenBackAndFinalizedOnTheCamerasProof() = runTest {
+        val store = MemoryRecords(); val c = FakeControls(); val id = crashedMidRecording(store, c)
+        // A fresh connection cannot read the quality of a recording in progress: unknown, not different.
+        c.h = c.h.copy(profile = null)
+        val restarted = MasterRecordingController(store)
+        assertEquals(MasterRecordingController.INTERRUPTED, store.records.getValue(id).error)
+        restarted.refresh(c); assertNull(restarted.state.value.ownedId) // Never by mere reconnection.
+        assertEquals(id, restarted.interrupted()?.id)
+        assertEquals(id, restarted.resumeInterrupted(c))
+        assertEquals(id, restarted.state.value.ownedId); assertEquals("recording", store.records.getValue(id).phase)
+        assertNull(restarted.interrupted()); assertTrue(restarted.recordingConfirmed(c, 61_000))
+        restarted.stop(c)
+        assertEquals("finalized", store.records.getValue(id).phase); assertEquals(1, c.stops)
+        assertEquals(listOf("/DCIM/new_00.insv", "/DCIM/new_10.insv"), store.records.getValue(id).files)
+    }
+    @Test fun aRecordingThatCannotBeProvenTheSameStaysUnownedAndIsNotRetried() = runTest {
+        val cases = mapOf<String, (CameraHealth) -> CameraHealth>(
+            "different camera" to { it.copy(serial = "other-camera") },
+            "stopped by hand" to { it.copy(capture = CaptureState.IDLE, captureTime = 0) },
+            "being saved" to { it.copy(capture = CaptureState.SAVING) },
+            "restarted by hand" to { it.copy(captureTime = 12) },
+            "camera clock ahead" to { it.copy(captureTime = 75) },
+            "other quality" to { it.copy(profile = RecordingProfile.MASTER_57K30) },
+        )
+        for ((name, change) in cases) {
+            val store = MemoryRecords(); val c = FakeControls(); val id = crashedMidRecording(store, c)
+            c.h = change(c.h)
+            val restarted = MasterRecordingController(store)
+            assertNull(name, restarted.resumeInterrupted(c)); assertNull(name, restarted.state.value.ownedId)
+            assertEquals(name, "uncertain", store.records.getValue(id).phase)
+            assertNull(name, restarted.interrupted()) // Ruled out: no retry on the next connection.
+            refuses { restarted.stop(c) }; assertEquals(name, 0, c.stops)
+        }
+    }
+    @Test fun anUnknownCaptureStateIsRetriedNotRuledOut() = runTest {
+        val store = MemoryRecords(); val c = FakeControls(); val id = crashedMidRecording(store, c)
+        val restarted = MasterRecordingController(store)
+        c.h = c.h.copy(capture = CaptureState.UNKNOWN)
+        assertNull(restarted.resumeInterrupted(c)); assertEquals(id, restarted.interrupted()?.id)
+        c.h = c.h.copy(capture = CaptureState.RECORDING)
+        assertEquals(id, restarted.resumeInterrupted(c))
+    }
+    @Test fun onlyARecordingThatWasRunningIsResumableNeverAStartOrStopInFlight() = runTest {
+        for (phase in listOf("preparing", "stopping")) {
+            val store = MemoryRecords(); val c = FakeControls(); val id = crashedMidRecording(store, c)
+            store.records[id] = store.records.getValue(id).copy(phase = phase)
+            val restarted = MasterRecordingController(store)
+            assertNull(phase, restarted.interrupted()); assertNull(phase, restarted.resumeInterrupted(c)); assertEquals(0, c.stops)
+        }
+    }
     @Test fun aNewCaptureOrConnectionRevokesStopAuthority() = runTest {
         for (change in 0..2) {
             val c = FakeControls(); val b = MasterRecordingController(MemoryRecords()); b.start(c, "live/rig", null)

@@ -33,7 +33,12 @@ class MasterRecordingController(private val store: RecordingStore) {
     private data class Lease(val id: String, val serial: String, val connection: String, val generation: Long, val profile: RecordingProfile)
     @Volatile private var lease: Lease? = null
     private val records = store.all().also { items -> check(items.size <= 1000 && items.distinctBy { it.id }.size == items.size) { "Invalid/oversized recording journal" } }
-        .map { r -> if (r.phase in listOf("preparing", "recording", "stopping")) r.copy(phase = "uncertain", error = "Recovered journal; no continuous capture ownership").also(store::save) else r }
+        .map { r -> when (r.phase) {
+            // The app process died while this recording ran (a crash, a kill). See [resumeInterrupted].
+            "recording" -> r.copy(phase = "uncertain", error = INTERRUPTED).also(store::save)
+            "preparing", "stopping" -> r.copy(phase = "uncertain", error = "Recovered journal; no continuous capture ownership").also(store::save)
+            else -> r
+        } }
         .associateBy { it.id }.toMutableMap()
     private val mutable = MutableStateFlow(State(recordings = summaries()))
     val state = mutable.asStateFlow()
@@ -59,6 +64,48 @@ class MasterRecordingController(private val store: RecordingStore) {
         else -> null
     }
     private fun continuous(h: CameraHealth, l: Lease) = h.capture == CaptureState.RECORDING && changed(h, l) == null
+
+    /** A recording the previous app process was making when it died, not yet resumed or ruled out. */
+    fun interrupted(): MasterRecording? =
+        records.values.filter { it.phase == "uncertain" && it.error == INTERRUPTED }.maxByOrNull { it.start.phoneBeforeMs }
+
+    /** Why the camera's current capture cannot be [r], or null when it provably is. */
+    private fun resumeRefusal(r: MasterRecording, h: CameraHealth): String? {
+        val elapsed = (h.sampledAt - r.start.phoneBeforeMs) / 1000
+        return when {
+            h.serial != r.serial -> "a different camera is connected"
+            h.capture != CaptureState.RECORDING -> "camera reports ${h.capture.name.lowercase()}"
+            // Unreadable on a fresh connection while recording (the SDK needs a selected mode): unknown, not different.
+            h.profile != null && h.profile.id != r.profile -> "recording quality differs"
+            RecordingProfile.parse(r.profile) == null -> "recording quality unknown to this app"
+            h.captureTime <= 0 || h.captureTime !in (elapsed - START_LAG_S)..(elapsed + START_LEAD_S) ->
+                "camera has recorded ${h.captureTime}s, but this phone started its recording ${elapsed}s ago"
+            else -> null
+        }
+    }
+
+    /**
+     * After the app process died mid-recording (a native crash in the media stack, a kill), take back
+     * the recording it was making, on proof that the camera's current capture is that recording: same
+     * camera, still recording at the recorded quality, and the camera's own elapsed recording time
+     * matches the time since this phone started it. A capture stopped and restarted by hand, a swapped
+     * camera or a stale record fails the proof and stays unowned, as before; an unknown capture state
+     * is retried later. Returns the resumed recording's id, or null.
+     */
+    suspend fun resumeInterrupted(camera: CameraControls): String? {
+        if (lease != null) return null
+        val r = interrupted() ?: return null
+        val h = camera.health(); identity(h)
+        // Not provable yet (unknown state, or a capture callback moved during the check): retried, not ruled out.
+        if (h.capture == CaptureState.UNKNOWN || camera.captureGeneration != h.captureGeneration) { publish(h); return null }
+        resumeRefusal(r, h)?.let { reason ->
+            save(r.copy(error = "Phone app restarted while recording; not resumed: $reason")); publish(h); return null
+        }
+        save(r.copy(phase = "recording", error = null))
+        lease = Lease(r.id, h.serial, h.connectionId, h.captureGeneration, h.profile ?: checkNotNull(RecordingProfile.parse(r.profile)))
+        publish(h)
+        return r.id
+    }
 
     /** Called on connection loss; never stop SD capture or adopt a recording after reconnect. */
     fun disconnected() { lease = null; mutable.value = mutable.value.copy(health = null, ownedId = null) }
@@ -245,6 +292,9 @@ class MasterRecordingController(private val store: RecordingStore) {
         // Callers read or delete files only while the connected camera reports this record's serial.
     }
     companion object {
+        const val INTERRUPTED = "Interrupted: the phone app restarted while recording"
+        /** Seconds the camera may lag the phone's start anchor (start handshake), and lead it (clock granularity). */
+        const val START_LAG_S = 20L; const val START_LEAD_S = 2L
         fun isMasterFile(path: String) = !path.substringAfterLast('/').startsWith("LRV", true) &&
             (path.endsWith(".insv", true) || path.endsWith(".mp4", true))
 

@@ -40,7 +40,7 @@ android {
         applicationId = "com.wozway.app"
         minSdk = 29
         targetSdk = 35
-        versionCode = providers.environmentVariable("WOZWAY_VERSION_CODE").orNull?.toInt()?.also { require(it >= 60) } ?: 79
+        versionCode = providers.environmentVariable("WOZWAY_VERSION_CODE").orNull?.toInt()?.also { require(it >= 60) } ?: 82
         versionName = libs.versions.wozway.get()
         ndk { abiFilters += listOf("arm64-v8a") }
     }

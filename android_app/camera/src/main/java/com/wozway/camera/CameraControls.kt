@@ -40,6 +40,8 @@ interface CameraControls {
     suspend fun applyAutoImaging(): Map<String, String> = emptyMap()
     /** Why the last automatic switch to auto did not fully apply, or null. Never blocks recording. */
     val imagingWarning: String? get() = null
+    /** The settings last read back from the camera (by a read, an apply, or a session start); null before any. */
+    val lastImaging: Map<String, String>? get() = null
     /** Return only after SDK working acknowledgement and fresh native state agree. */
     suspend fun startRecording(): CameraHealth
     suspend fun stopRecording(generation: Long)

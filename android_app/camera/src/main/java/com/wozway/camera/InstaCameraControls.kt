@@ -192,6 +192,8 @@ internal class InstaCameraControls(private val device: CameraDevice, private val
 
     @Volatile private var autoWarning: String? = null
     override val imagingWarning: String? get() = autoWarning
+    @Volatile private var lastRead: Map<String, String>? = null
+    override val lastImaging: Map<String, String>? get() = lastRead
 
     override suspend fun imaging(): Map<String, String> = withTimeout(20_000) {
         check(!previewOpen()) { "Stop preview before reading camera settings" }
@@ -231,6 +233,7 @@ internal class InstaCameraControls(private val device: CameraDevice, private val
             "isoTopLimit" to c.videoISOTopLimit, "exposureBias" to c.exposureBias, "whiteBalance" to c.whiteBalance, "colorMode" to c.colorMode,
             "iLog" to c.iLogSwitch, "mode3A" to c.iq3AMode, "perLensExposure" to c.exposureIndividual, "flowState" to c.flowStateLevel,
             "hdr" to c.hdrSwitch, "fov" to c.fovType)) show(read(param))?.let { out[name] = it }
+        lastRead = out
         return out
     }
     /** Applies [AutoImaging.plan], re-proving idle before each change, then reads everything back. */
@@ -248,7 +251,8 @@ internal class InstaCameraControls(private val device: CameraDevice, private val
             perLensExposure = show(read(c.exposureIndividual)), supportedPerLensExposure = supported(c.exposureIndividual).mapNotNull(::show),
             hdr = read(c.hdrSwitch) as? Boolean)
         val refused = mutableListOf<String>()
-        for (change in AutoImaging.plan(current)) {
+        val plan = AutoImaging.plan(current)
+        for (change in plan) {
             ShutdownCaptureGuard.requireIdle(raw())
             val ok = when (change) {
                 is AutoImaging.Change.Program -> write(c.exposureProgram, Exposure.ExposureProgram.valueOf(change.name))
@@ -278,6 +282,8 @@ internal class InstaCameraControls(private val device: CameraDevice, private val
             untaken.isNotEmpty() -> "Camera: ${untaken.joinToString()}"
             else -> null
         }
+        android.util.Log.i("WozwayCamera", "Rig camera settings: changed ${plan.map { it.setting }.ifEmpty { listOf("nothing") }.joinToString()}; " +
+            "now ${AutoImaging.summary(after)}${autoWarning?.let { "; warning: $it" } ?: ""}")
         return after
     }
     override suspend fun startRecording(): CameraHealth {

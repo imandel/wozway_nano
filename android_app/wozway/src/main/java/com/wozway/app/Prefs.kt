@@ -121,5 +121,19 @@ object Prefs {
         if (serial.isBlank() || serial == lastCameraSerial(context)) return
         prefs(context).edit().putString("pref_last_camera_serial", serial).apply()
     }
+
+    /**
+     * Whether a session may resume on its own after an app restart: at most [AUTO_RESUME_LIMIT] times in
+     * [AUTO_RESUME_WINDOW_MS], so a crash that recurs on every start cannot loop. Records the resume when allowed.
+     */
+    fun allowAutoResume(context: Context, nowMs: Long): Boolean {
+        val recent = prefs(context).getString("pref_auto_resumes", "").orEmpty().split(',')
+            .mapNotNull { it.toLongOrNull() }.filter { nowMs - it in 0 until AUTO_RESUME_WINDOW_MS }
+        if (recent.size >= AUTO_RESUME_LIMIT) return false
+        prefs(context).edit().putString("pref_auto_resumes", (recent + nowMs).joinToString(",")).commit()
+        return true
+    }
+    const val AUTO_RESUME_LIMIT = 3
+    const val AUTO_RESUME_WINDOW_MS = 30 * 60_000L
     fun wakeCameraSerial(context: Context): String? = lastCameraSerial(context) ?: expectedCameraSerial(context)
 }

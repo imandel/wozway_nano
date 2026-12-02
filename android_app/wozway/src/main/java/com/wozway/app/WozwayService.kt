@@ -240,6 +240,37 @@ class WozwayService : Service() {
         }, androidx.core.content.ContextCompat.RECEIVER_NOT_EXPORTED)
         observingUsb = true
         startCameraRecovery()
+        startResumeAfterRestart()
+    }
+
+    /**
+     * The previous app process died mid-session, leaving the camera recording with nobody owning it.
+     * Once the camera reconnects, take that recording back on the camera's own proof (same camera, still
+     * recording, elapsed time matching; see MasterRecordingController.resumeInterrupted) and resume the
+     * session the same way the console's Start does: it reuses the owned recording, never starts another.
+     * Automatic resumes are rate-limited; past the limit the recording is still taken back, so End works.
+     */
+    private fun startResumeAfterRestart() = scope.launch {
+        while (isActive) {
+            delay(1_000)
+            val pending = operations.interruptedPending() ?: continue // Journal still loading.
+            if (!pending) return@launch
+            val camera = owner.state.value
+            if (shuttingDown || disconnecting || management.isHeld() || camera.phase != CameraConnectionOwner.Phase.CONNECTED ||
+                camera.operation != null || workflow.state.value.phase != "idle") continue
+            val resumed = runCatching { operations.resumeInterrupted() }
+                .onFailure { Log.w(TAG, "Resume after restart not possible yet: ${it.message}") }.getOrDefault(false)
+            if (!resumed) continue // Ruled out (the loop then ends) or not yet provable (retried).
+            diagnostics.add("recording_resumed_after_restart")
+            if (Prefs.allowAutoResume(this@WozwayService, System.currentTimeMillis())) {
+                Log.i(TAG, "Recording taken back after an app restart; resuming the session")
+                handle(Command.StartStream, CommandSource.RESTART)
+            } else {
+                Log.w(TAG, "Recording taken back after an app restart; session not resumed: too many restarts recently")
+                diagnostics.add("auto_resume_limited")
+            }
+            return@launch
+        }
     }
 
     /** One serialized control-only retry loop; USB_ATTACH does not bypass its stability/budget. */
@@ -446,8 +477,11 @@ class WozwayService : Service() {
             ACTION_UPDATE_COMPLETE -> resumeAfterUpdate(intent.getStringExtra("updateNonce"))
             else -> {}
         }
-        // Not sticky: after a process death the user or a USB attach decides, not a stale intent.
-        return START_NOT_STICKY
+        // Sticky: after a process death (a native crash in the media stack, a kill) Android restarts the
+        // service with no intent, so no stale command replays. The camera reconnects as usual and
+        // [startResumeAfterRestart] takes back a recording that was running, on the camera's proof.
+        // An explicit stop (stop_service, End) is never undone: Android restarts only after a death.
+        return START_STICKY
     }
 
     @Synchronized private fun resumeAfterUpdate(nonce: String?) {
