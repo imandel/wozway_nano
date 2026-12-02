@@ -111,6 +111,12 @@ export function createCameraPanel(root, device, controlHint = () => null, send =
             quality.disabled = !idle;
             quality.title = idle ? 'Applies to the next session' : 'Change quality only while the camera is idle';
         }
+        if (el('camera-imaging')) {
+            const idle = d?.connected === true && f.idle && f.mediaIdle && d.session === 'idle' && !status?.ownedId;
+            const summary = status?.imagingSummary ? `Camera: ${status.imagingSummary}` : 'Every session start applies the rig camera settings: auto exposure and colour, per-lens exposure, HDR off.';
+            announce('camera-imaging', status?.imagingWarning ? `${summary} · ${status.imagingWarning}` : summary);
+            for (const id of ['btn-read-imaging', 'btn-camera-auto']) if (el(id)) el(id).disabled = !idle || !!status?.operation;
+        }
         const report = (label, value) => label + '\n' + (value
             ? Object.entries(value).map(([k, v]) => `${k}: ${v ?? '—'}`).join('\n') : 'Not reported.');
         if (el('lens-report')) el('lens-report').textContent = [
@@ -160,6 +166,10 @@ export function createCameraPanel(root, device, controlHint = () => null, send =
             const profile = event.target.value;
             if (profile) send('set_recording_profile', { profile });
         };
+    }
+    if (send && el('btn-camera-auto')) {
+        el('btn-camera-auto').onclick = () => send('apply_camera_auto');
+        el('btn-read-imaging').onclick = () => send('read_camera_settings');
     }
     if (send && el('btn-sync-recordings')) {
         el('btn-sync-recordings').onclick = () => send('sync_recordings');

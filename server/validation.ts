@@ -8,7 +8,7 @@ const text = (v: any, max = 1024): v is string => typeof v === 'string' && v.len
 export const validStreamId = (v: any): v is string => text(v, 200) && v.split('/').every(p => p !== '.' && p !== '..' && /^[\w.-]+$/.test(p));
 const battery = (v: any) => v == null || (finite(v) && v >= 0 && v <= 100);
 export const commandActions: readonly string[] = ['connect_camera','disconnect_camera','start_stream','stop_stream','stop_service','shutdown_camera','speak',
-        'refresh_camera','read_camera_clock','read_camera_calibration','list_camera_files','list_recordings','set_recording_profile','sync_recordings','cancel_ingest',
+        'refresh_camera','read_camera_clock','read_camera_calibration','read_camera_settings','apply_camera_auto','list_camera_files','list_recordings','set_recording_profile','sync_recordings','cancel_ingest',
         'delete_archived_recordings','format_storage',
         'reboot_phone','collect_diagnostics','update_app','set_volume'];
 export const validCommandAction = (value: unknown): value is string => typeof value === 'string' && commandActions.includes(value);

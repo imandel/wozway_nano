@@ -24,7 +24,12 @@ export function validCameraStatus(v: any): boolean {
         object(r) && uuid(r.id) && ['preparing','recording','stopping','finalized','uncertain'].includes(r.phase) && text(r.profile, 16) && number(r.startedAt) && number(r.fileCount))) return false;
     if (v.inventory != null && (!object(v.inventory) || !number(v.inventory.total) || !number(v.inventory.offset) || !Array.isArray(v.inventory.paths) ||
         v.inventory.paths.length > 50 || !v.inventory.paths.every((p: any) => text(p, 256)))) return false;
+    // Exposure/colour settings as the camera reports them (v73+): a small, flat map of short values.
+    const IMAGING = ['exposureProgram','iso','shutter','isoTopLimit','exposureBias','whiteBalance','colorMode','iLog','mode3A','perLensExposure','flowState','hdr','fov'];
+    if (v.imaging != null && (!object(v.imaging) || !Object.entries(v.imaging).every(([k, x]) => IMAGING.includes(k) && text(x, 64)))) return false;
+    if (!optional(v.imagingSummary, (x: unknown) => text(x, 200)) || !optional(v.imagingWarning, (x: unknown) => text(x, 300))) return false;
     const i = v.ingest;
-    return i == null || object(i) && ['idle','running','complete','paused','error'].includes(i.phase) && optional(i.recordingId, uuid) &&
+    // v71 uploads straight to R2: checksumming then uploading, besides the earlier phases.
+    return i == null || object(i) && ['idle','running','checksumming','uploading','complete','paused','error'].includes(i.phase) && optional(i.recordingId, uuid) &&
         number(i.bytes) && number(i.total) && i.bytes <= i.total && optional(i.error, x => text(x, 2000));
 }
