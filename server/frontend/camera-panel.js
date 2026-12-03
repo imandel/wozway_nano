@@ -1,3 +1,4 @@
+import { startLabel } from './session-mode.js';
 // USB presence, SDK connection and recording health are deliberately separate.
 export function cameraConnectionLabel(device) {
     if (!device.connected) return 'Phone offline';
@@ -133,7 +134,7 @@ export function createCameraPanel(root, device, controlHint = () => null, send =
         if (el('btn-disconnect-camera')) el('btn-disconnect-camera').disabled = !connection.disconnect;
         const starting = ['starting','ending'].includes(d.session);
         el('btn-start-stream').disabled = !d.connected || d.session === 'unknown' || d.camera !== 'connected' || !f.mediaIdle || starting || status?.operation === 'sync_recordings';
-        el('btn-start-stream').textContent = status?.ownedId ? 'Resume live' : 'Start session';
+        el('btn-start-stream').textContent = status?.ownedId ? 'Resume live' : startLabel();
         el('btn-stop-stream').textContent = d.session === 'ending' ? 'Ending…' : 'End session';
         el('btn-stop-stream').disabled = !d.connected || d.session === 'ending' ||
             !(status?.ownedId || ['starting','active','error'].includes(d.session) || ['live','starting','stopping'].includes(d.stream));

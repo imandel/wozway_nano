@@ -7,7 +7,7 @@ const finite = (v: any): v is number => typeof v === 'number' && Number.isFinite
 const text = (v: any, max = 1024): v is string => typeof v === 'string' && v.length > 0 && v.length <= max && !/[\u0000-\u001f]/.test(v);
 export const validStreamId = (v: any): v is string => text(v, 200) && v.split('/').every(p => p !== '.' && p !== '..' && /^[\w.-]+$/.test(p));
 const battery = (v: any) => v == null || (finite(v) && v >= 0 && v <= 100);
-export const commandActions: readonly string[] = ['connect_camera','disconnect_camera','start_stream','stop_stream','stop_service','shutdown_camera','speak',
+export const commandActions: readonly string[] = ['connect_camera','disconnect_camera','start_stream','start_live_only','stop_stream','stop_service','shutdown_camera','speak',
         'refresh_camera','read_camera_clock','read_camera_calibration','read_camera_settings','apply_camera_auto','list_camera_files','list_recordings','set_recording_profile','sync_recordings','cancel_ingest',
         'delete_archived_recordings','format_storage',
         'reboot_phone','collect_diagnostics','update_app','set_volume'];
@@ -43,6 +43,7 @@ export function validateDeviceState(v: any): v is DeviceState {
         validCalibration(v.calibration) && (v.videoTrackId === undefined || validTrackId(v.videoTrackId)) &&
         (v.session === undefined || ['idle','starting','active','ending','error'].includes(v.session)) &&
         (v.masterRecordingId === undefined || typeof v.masterRecordingId === 'string' && /^[a-f0-9-]{36}$/.test(v.masterRecordingId)) &&
+        (v.liveOnly === undefined || typeof v.liveOnly === 'boolean') &&
         battery(v.cameraBattery) && battery(v.phoneBattery) && (v.error === undefined || typeof v.error === 'string');
 }
 export function validateSensorData(v: any): v is SensorData {

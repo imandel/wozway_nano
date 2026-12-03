@@ -49,7 +49,8 @@ export type LogEntryType =
   | 'preview_capture'
   | 'preview_calibration'
   | 'camera_up'
-  | 'device_management';
+  | 'device_management'
+  | 'session_mode';
 
 /** Base fields present on every log entry */
 interface LogEntryBase {
@@ -107,7 +108,7 @@ export interface SessionEndEntry extends LogEntryBase {
 }
 
 export type LogEntry =
-  | { type: 'preview_capture' | 'device_management' | 'camera_status' | 'preview_calibration' | 'camera_up'; server_timestamp: number; [key: string]: any }
+  | { type: 'preview_capture' | 'device_management' | 'camera_status' | 'preview_calibration' | 'camera_up' | 'session_mode'; server_timestamp: number; [key: string]: any }
   | SessionEndEntry
   | SessionHeaderEntry
   | SensorLogEntry
@@ -166,6 +167,8 @@ export interface DeviceState {
   };
   session?: 'idle' | 'starting' | 'active' | 'ending' | 'error';
   masterRecordingId?: string;
+  /** Demo session started with start_live_only: live view only, no SD recording. */
+  liveOnly?: boolean;
   cameraBattery?: number | null;    // 0-100, null if unknown
   phoneBattery?: number | null;            // 0-100
   error?: string;                   // Error message if stream state is 'error'

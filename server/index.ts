@@ -54,6 +54,8 @@ const config: ServerConfig = {
 const connections = new Map<any, ConnectionInfo>();
 const sessions = new Sessions(config.recordingsPath);
 const streamSessions = sessions.active;
+/** Session ids whose log already says they are live-only (demo, no SD). */
+const liveOnlyLogged = new Set<string>();
 const deviceStates = new Map<string, { state: DeviceState; receivedAt: number }>();
 const latestSensors = new Map<string, SensorUpdateMessage>();
 const latestLocations = new Map<string, SensorUpdateMessage>();
@@ -390,6 +392,12 @@ async function handleDeviceMessage(ws: any, connInfo: ConnectionInfo, data: any)
                 });
             }
             await sessionPurpose.attach(streamId, session.sessionId).catch(() => {});
+            // A demo session with no SD recording: say so in its log, once, so it is never taken for one with masters.
+            if (data.liveOnly === true && !liveOnlyLogged.has(session.sessionId)) {
+                liveOnlyLogged.add(session.sessionId);
+                await appendSessionLog(session, { type: 'session_mode', server_timestamp: Date.now(), mode: 'live_only', sd_recording: false })
+                    .catch(error => { liveOnlyLogged.delete(session!.sessionId); console.error('Session mode log write failed:', error); });
+            }
             if (capture) await capture.bind(streamId, { sessionId: session.sessionId, previewProjection: reportedProjection(data),
                 ...(data.masterRecordingId ? { masterRecordingId: data.masterRecordingId } : {}),
                 ...(data.streamStartTime ? { streamStartTime: data.streamStartTime } : {}) }).catch(previewFailure);
@@ -505,7 +513,7 @@ function handleWizardMessage(ws: any, connInfo: ConnectionInfo, data: any): void
     if (validateCommand(data)) {
         console.log(`Command: ${data.action}${data.text ? ` "${data.text}"` : ''} (wizard #${connInfo.connectionId}, connected ${Math.round((Date.now() - connInfo.connectedAt.getTime()) / 1000)}s ago)`);
         lifecycle.touch();
-        if (data.action === 'start_stream' && lifecycle.stopping()) {
+        if (['start_stream', 'start_live_only'].includes(data.action) && lifecycle.stopping()) {
             sendMessage(ws, { type: 'error', message: 'This server is being stopped. Start it again from wozway.farlab.me, then start the session.', timestamp: Date.now() });
             return;
         }

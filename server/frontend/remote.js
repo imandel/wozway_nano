@@ -3,6 +3,7 @@ import { readRigKey, saveRigKey } from './rig-key.js';
 import { emptyDeviceState, reduceDeviceState } from './device-state.js';
 import { createCameraPanel } from './camera-panel.js';
 import { createSpeechPanel } from './speech-panel.js';
+import { startAction } from './session-mode.js';
 import { createRemotePreview } from './remote-preview.js';
 
 // The quick remote intentionally does not load maps, plots, the archive or live media at startup.
@@ -83,7 +84,7 @@ on(el('rig-key-form'), 'submit', event => {
     setup.open = !key;
     if (key) setupButton.focus();
 });
-for (const [id, action] of [['btn-connect-camera', 'connect_camera'], ['btn-start-stream', 'start_stream'], ['btn-stop-stream', 'stop_stream']]) {
+for (const [id, action] of [['btn-connect-camera', 'connect_camera'], ['btn-start-stream', startAction()], ['btn-stop-stream', 'stop_stream']]) {
     on(el(id), 'click', () => {
         if (!send(action)) el('camera-ops-error').textContent = 'Command not sent. Reconnect in Setup and try again.';
     });

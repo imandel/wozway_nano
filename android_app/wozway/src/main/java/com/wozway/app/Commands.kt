@@ -11,6 +11,8 @@ sealed class Command(val action: String) {
     object ConnectCamera : Command("connect_camera")
     object DisconnectCamera : Command("disconnect_camera")
     object StartStream : Command("start_stream")
+    /** Demo only: live view with no SD recording (no card needed). Rare; started from the console link. */
+    object StartLiveOnly : Command("start_live_only")
     object StopStream : Command("stop_stream")
     object ShutdownCamera : Command("shutdown_camera")
     object StopService : Command("stop_service")
@@ -47,6 +49,7 @@ sealed class Command(val action: String) {
             "connect_camera" -> ConnectCamera
             "disconnect_camera" -> DisconnectCamera
             "start_stream" -> StartStream
+            "start_live_only" -> StartLiveOnly
             "stop_stream" -> StopStream
             "shutdown_camera" -> ShutdownCamera
             "stop_service" -> StopService

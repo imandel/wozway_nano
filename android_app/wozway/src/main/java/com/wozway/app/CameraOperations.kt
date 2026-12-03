@@ -125,6 +125,20 @@ class CameraOperations(private val context: Context, private val scope: Coroutin
         if (id != null) android.util.Log.i("CameraOperations", "Took back recording ${id?.take(8)} after an app restart")
         return id != null
     }
+    /**
+     * Live-only (demo) start: no SD recording, so no card is needed. Puts the camera on the rig settings
+     * when it is idle; a refusal never blocks the demo. Never starts, stops or adopts a recording.
+     */
+    suspend fun prepareLiveOnly() {
+        owner.perform("start_live_only", 40_000) { s ->
+            checkNotNull(book) { "Recording journal not ready" }.refresh(s.controls)
+            runCatching { s.controls.applyAutoImaging() }.onSuccess { imaging = it }
+                .onFailure { android.util.Log.w("CameraOperations", "Live-only: camera settings not applied: ${it.message}") }
+        }
+    }
+    /** Live-only sessions need only the camera link. */
+    fun cameraLinkFailure(): String? = if (owner.state.value.phase != CameraConnectionOwner.Phase.CONNECTED)
+        "Camera connection interrupted; reconnecting." else null
     suspend fun endSession() {
         val b = checkNotNull(book) { "Recording journal not ready" }
         owner.perform("end_session", 90_000) { b.endSession(it.controls) }

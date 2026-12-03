@@ -8,6 +8,7 @@ import ReconnectingWebSocket from 'reconnecting-websocket';
 import { emptyDeviceState, reduceDeviceState } from './device-state.js';
 import { createCameraPanel, cameraConnectionLabel } from './camera-panel.js';
 import { createSpeechPanel } from './speech-panel.js';
+import { startAction } from './session-mode.js';
 import { distance } from "@turf/distance";
 import { point } from "@turf/helpers";
 import { GpsGate } from './gps.js';
@@ -153,7 +154,7 @@ document.getElementById('rig-key-form').onsubmit = event => {
 window.wizardCommands = {
     connectCamera: () => sendCommand('connect_camera'),
     disconnectCamera: () => sendCommand('disconnect_camera'),
-    startStream: () => sendCommand('start_stream'),
+    startStream: () => sendCommand(startAction()),
     stopStream: () => sendCommand('stop_stream'),
     speak: (text) => sendCommand('speak', { text }),
     shutdownCamera: () => sendCommand('shutdown_camera'),

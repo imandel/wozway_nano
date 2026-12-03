@@ -30,6 +30,20 @@ class SessionWorkflowTest {
         assertEquals(listOf("stop-media", "media-released", "finalize-sd"), r.events.takeLast(3))
         assertFalse(r.sd); assertEquals("idle", s.state.value.phase)
     }
+    @Test fun aLiveOnlySessionNeverTouchesSdAndTheNextNormalStartDoes() = runTest {
+        val events = mutableListOf<String>(); var media = false
+        val s = SessionWorkflow(backgroundScope, { events += "preflight" }, { events += "sd-start" },
+            { events += "publish"; media = true; true }, { events += "stop-media" }, { media = false; events += "media-released" },
+            { events += "finalize-sd" }, { media }, continuityFailure = { null }, prepareLive = { events += "live-prepare" })
+        assertTrue(s.start(liveOnly = true)); runCurrent()
+        assertTrue(s.liveOnly); assertEquals("active", s.state.value.phase)
+        assertEquals(listOf("preflight", "live-prepare", "publish"), events)
+        assertTrue(s.end()); runCurrent()
+        assertEquals(listOf("stop-media", "media-released"), events.takeLast(2)); assertFalse("finalize-sd" in events)
+        assertFalse(s.liveOnly); assertEquals("idle", s.state.value.phase)
+        events.clear(); assertTrue(s.start()); runCurrent()
+        assertFalse(s.liveOnly); assertEquals(listOf("preflight", "sd-start"), events.take(2))
+    }
     @Test fun sdFailurePreventsPublishingAndDoesNotAttemptStop() = runTest {
         val r = Rig().apply { prepare = { error("SD full") } }; val s = r.workflow(backgroundScope)
         s.start(); runCurrent()

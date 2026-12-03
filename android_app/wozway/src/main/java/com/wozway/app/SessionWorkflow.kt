@@ -19,20 +19,29 @@ class SessionWorkflow(
     private val delayFor: suspend (Long) -> Unit = { delay(it) },
     /** A lost connection/capture lease cannot be repaired by publication retries. No SD mutation. */
     private val continuityFailure: () -> String? = { null },
+    /** Live-only start: no SD recording is started, owned or finalized. */
+    private val prepareLive: suspend () -> Unit = {},
 ) {
+    /**
+     * A live-only session (demo, no card): publication runs without an SD master. Fixed for the
+     * session when a start is accepted, cleared once its media is stopped.
+     */
+    @Volatile var liveOnly = false
+        private set
     data class State(val phase: String = "idle", val error: String? = null)
     private val mutable = MutableStateFlow(State())
     val state = mutable.asStateFlow()
     private var job: Job? = null
     private var ending = false
 
-    @Synchronized fun start(): Boolean {
+    @Synchronized fun start(liveOnly: Boolean = false): Boolean {
         if (!scope.isActive || job?.isActive == true || ending || mediaBusy()) return false
+        this.liveOnly = liveOnly
         mutable.value = State("starting")
         job = scope.launch(start = CoroutineStart.LAZY) {
             try {
                 preflight() // Microphone/FGS and media-cleanup checks before SD mutation.
-                withTimeout(90_000) { prepareMaster() }
+                withTimeout(90_000) { if (liveOnly) prepareLive() else prepareMaster() }
                 currentCoroutineContext().ensureActive()
                 // An End that arrived during the start window must not be followed by a brief
                 // publication: the master is started, and End finalizes it.
@@ -65,7 +74,8 @@ class SessionWorkflow(
                 if (startInFlight) withTimeoutOrNull(START_RESOLVE_TIMEOUT_MS) { starting?.join() } ?: starting?.cancelAndJoin()
                 else starting?.join()
                 stopMedia() // Failed media cleanup must not create a live-without-SD interval.
-                withTimeout(110_000) { finishMaster() }
+                if (!liveOnly) withTimeout(110_000) { finishMaster() }
+                liveOnly = false
                 mutable.value = State()
             } catch (e: Exception) {
                 mutable.value = State("error", "Session end unconfirmed: ${e.message}")

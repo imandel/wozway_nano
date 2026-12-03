@@ -204,7 +204,8 @@ class WozwayService : Service() {
             startupTimeoutMs = 75_000) // 30 s wake/enumeration within a bounded total wake + USB startup.
         streaming = Streaming(scope, owner::connectedSession, PublishCredentialsClient(this)::fetch,
             { LiveKitPublisher(applicationContext, scope, Prefs.audioRoute(this)) }, ::enterMicrophoneForeground,
-            recordingFailure = { operations.recordingFailure() }, monotonicNanos = android.os.SystemClock::elapsedRealtimeNanos)
+            // A live-only (demo) session has no SD master to confirm; every other session does.
+            recordingFailure = { if (::workflow.isInitialized && workflow.liveOnly) null else operations.recordingFailure() }, monotonicNanos = android.os.SystemClock::elapsedRealtimeNanos)
         scope.launch { owner.state.collect {
             if (it.phase == CameraConnectionOwner.Phase.SHUTDOWN) releasedIdle = true
             if (it.phase == CameraConnectionOwner.Phase.CONNECTED) it.camera?.serial?.let { s -> Prefs.setLastCameraSerial(this@WozwayService, s) }
@@ -224,7 +225,8 @@ class WozwayService : Service() {
             { streaming.stop() }, streaming::stopAndRequireReleased, operations::endSession,
             { streaming.state.value.stream in listOf("starting", "live", "stopping") },
             { streaming.state.value.stream == "error" && runCatching { streaming.requireReleased(); true }.getOrDefault(false) },
-            continuityFailure = operations::continuityFailure)
+            continuityFailure = { if (workflow.liveOnly) operations.cameraLinkFailure() else operations.continuityFailure() },
+            prepareLive = operations::prepareLiveOnly)
         scope.launch { workflow.state.collect { mutableSession.value = it; reportState() } }
         operations.start()
         scope.launch { operations.state.collect { mutableOperations.value = it } }
@@ -546,10 +548,11 @@ class WozwayService : Service() {
                     disconnecting = false
                 }
             }
-            Command.StartStream -> if (!disconnecting) {
+            Command.StartStream, Command.StartLiveOnly -> if (!disconnecting) {
+                val liveOnly = command == Command.StartLiveOnly
                 when (AutoSync.startDecision(owner.state.value.operation, operations.autoSyncRunning)) {
                     AutoSync.StartDecision.REFUSE_MANUAL_SYNC -> operations.reject("Pause sync before starting a session")
-                    AutoSync.StartDecision.START -> if (!workflow.start()) operations.reject("Session already starting, ending or publishing")
+                    AutoSync.StartDecision.START -> if (!workflow.start(liveOnly)) operations.reject("Session already starting, ending or publishing")
                     AutoSync.StartDecision.PAUSE_AUTO_SYNC_FIRST -> {
                         // A background upload never blocks a session: pause it (progress is kept in R2), then start.
                         operations.cancelSync(); diagnostics.add("auto_sync_yielded")
@@ -557,7 +560,7 @@ class WozwayService : Service() {
                         scope.launch {
                             val cleared = withTimeoutOrNull(20_000) { owner.state.first { it.operation != "sync_recordings" } } != null
                             if (!cleared) operations.reject("Automatic sync did not pause in time; try Start again")
-                            else if (!workflow.start()) operations.reject("Session already starting, ending or publishing")
+                            else if (!workflow.start(liveOnly)) operations.reject("Session already starting, ending or publishing")
                         }
                     }
                 }
@@ -853,6 +856,7 @@ class WozwayService : Service() {
             .put("cameraUsb", InstaUsbSession.usbPresence(application))
             .put("cameraPhase", camera.phase.name)
             .put("cameraAutoConnect", !Prefs.usbAttachSuppressed(this))
+        if (::workflow.isInitialized && workflow.liveOnly) message.put("liveOnly", true) // Demo session: no SD recording.
         if (::operations.isInitialized) JSONObject(operations.state.value).optString("ownedId").takeIf { it.isNotBlank() && it != "null" }?.let { message.put("masterRecordingId", it) }
         if (battery in 0..100) message.put("phoneBattery", battery)
         stream.startedAt?.let { message.put("streamStartTime", it) }
