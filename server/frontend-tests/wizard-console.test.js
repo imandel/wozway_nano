@@ -61,7 +61,7 @@ test('live and saved projection expose fixed presets, free Sphere and shared mou
     const { projectionControls } = await import('../frontend/packed-viewer.js');
     const controls=projectionControls();
     for (const mode of ['raw','front','rear','sphere','both']) expect(controls).toContain(`<option value="${mode}"`);
-    expect(controls).toContain('data-fov');expect(controls).toContain('Sphere horizontal field of view');
+    expect(controls).toContain('data-fov');expect(controls).toContain('Zoom: horizontal field of view of the selected view');
     for(const key of ['yaw','pitch','roll'])expect(controls).toContain(`data-mount="${key}"`);
     expect(controls).toContain('data-reset-mount');expect(controls).not.toContain('data-calibration');
 });

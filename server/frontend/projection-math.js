@@ -117,3 +117,27 @@ export function lensGeometryForPreview(offset) {
         rollDegrees: l.rz,
     }));
 }
+// Shortest-path blend between two rotations (column-major), t in [0, 1]: exact at both ends.
+const quatFrom = m => {
+    const e = (r, c) => m[c * 3 + r], tr = e(0, 0) + e(1, 1) + e(2, 2);
+    let q;
+    if (tr > 0) { const s = Math.sqrt(tr + 1) * 2; q = [s / 4, (e(2, 1) - e(1, 2)) / s, (e(0, 2) - e(2, 0)) / s, (e(1, 0) - e(0, 1)) / s]; }
+    else if (e(0, 0) > e(1, 1) && e(0, 0) > e(2, 2)) { const s = Math.sqrt(1 + e(0, 0) - e(1, 1) - e(2, 2)) * 2; q = [(e(2, 1) - e(1, 2)) / s, s / 4, (e(0, 1) + e(1, 0)) / s, (e(0, 2) + e(2, 0)) / s]; }
+    else if (e(1, 1) > e(2, 2)) { const s = Math.sqrt(1 + e(1, 1) - e(0, 0) - e(2, 2)) * 2; q = [(e(0, 2) - e(2, 0)) / s, (e(0, 1) + e(1, 0)) / s, s / 4, (e(1, 2) + e(2, 1)) / s]; }
+    else { const s = Math.sqrt(1 + e(2, 2) - e(0, 0) - e(1, 1)) * 2; q = [(e(1, 0) - e(0, 1)) / s, (e(0, 2) + e(2, 0)) / s, (e(1, 2) + e(2, 1)) / s, s / 4]; }
+    const n = Math.hypot(...q); return q.map(v => v / n);
+};
+const matrixFrom = ([w, x, y, z]) => [
+    1 - 2 * (y * y + z * z), 2 * (x * y + w * z), 2 * (x * z - w * y),
+    2 * (x * y - w * z), 1 - 2 * (x * x + z * z), 2 * (y * z + w * x),
+    2 * (x * z + w * y), 2 * (y * z - w * x), 1 - 2 * (x * x + y * y)];
+export function slerpRotation(a, b, t) {
+    if (t <= 0) return a.slice(); if (t >= 1) return b.slice();
+    const qa = quatFrom(a); let qb = quatFrom(b);
+    let dot = qa.reduce((s, v, i) => s + v * qb[i], 0);
+    if (dot < 0) { qb = qb.map(v => -v); dot = -dot; } // The shorter of the two arcs.
+    if (dot > 0.9995) { const q = qa.map((v, i) => v + (qb[i] - v) * t), n = Math.hypot(...q); return matrixFrom(q.map(v => v / n)); }
+    const angle = Math.acos(Math.min(1, dot)), sin = Math.sin(angle);
+    const wa = Math.sin((1 - t) * angle) / sin, wb = Math.sin(t * angle) / sin;
+    return matrixFrom(qa.map((v, i) => wa * v + wb * qb[i]));
+}

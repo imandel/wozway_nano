@@ -14,7 +14,7 @@ function fixture(options = {}) {
     const gl=new Proxy(base,{get:(obj,key)=>key in obj ? obj[key] : (...args)=>{calls.push([key,...args]);return {};}});
     const canvas=Object.assign(new EventTarget(),{width:0,height:0,getContext:()=>gl,getBoundingClientRect:()=>({left:0,top:0,bottom:1600,width:3000,height:1600}),focus(){},setPointerCapture(){}});
     let next=0,callbacks=new Map();
-    const video=Object.assign(new EventTarget(),{readyState:2,videoWidth:1280,videoHeight:640,requestVideoFrameCallback(fn){callbacks.set(++next,fn);return next;},cancelVideoFrameCallback(id){callbacks.delete(id);}});
+    const video=Object.assign(new EventTarget(),{paused:options.playing?false:true,readyState:2,videoWidth:1280,videoHeight:640,requestVideoFrameCallback(fn){callbacks.set(++next,fn);return next;},cancelVideoFrameCallback(id){callbacks.delete(id);}});
     const frames=[];const viewer=createPackedViewer(video,canvas,{onFrame:f=>frames.push(f),...options});
     cleanup=()=>{viewer.dispose();Object.assign(globalThis,original);};
     const frame=()=>{const [id,fn]=callbacks.entries().next().value;callbacks.delete(id);fn(100,{mediaTime:1,presentedFrames:1});};
@@ -95,23 +95,23 @@ test('invalid geometry clears stale optical offsets; NaN cannot reach uniforms',
     expect(f.viewer.setCameraLevel).toBeUndefined();
 });
 
-test('Front/Back keep fixed FoVs while independent drag/arrows adjust their views; Sphere is separate',()=>{
+test('Front/Back zoom independently of their drag/arrows look; Sphere is separate',()=>{
     const f=fixture();f.viewer.setMode('sphere');f.viewer.setFov(85);
     f.canvas.dispatchEvent(Object.assign(new Event('keydown'),{key:'ArrowRight'}));
     f.viewer.setMode('front');f.canvas.dispatchEvent(Object.assign(new Event('keydown'),{key:'ArrowDown'}));
     expect(f.viewer.view().views.front).toEqual({yaw:0,pitch:-5,fov:100});
-    f.viewer.zoom(-100);expect(f.viewer.view().fov).toBe(100);
-    f.viewer.setMode('rear');expect(f.viewer.view().views.rear).toEqual({yaw:180,pitch:0,fov:120});
+    f.viewer.zoom(-100);expect(f.viewer.view().fov).toBe(30);expect(f.viewer.view().views.front).toEqual({yaw:0,pitch:-5,fov:30});
+    f.viewer.setMode('rear');expect(f.viewer.view().views.rear).toEqual({yaw:180,pitch:0,fov:120});expect(f.viewer.view().fov).toBe(120);
     f.viewer.setMode('sphere');expect(f.viewer.view()).toMatchObject({yaw:5,pitch:0,fov:85});
     f.viewer.resetView();expect(f.viewer.view()).toMatchObject({yaw:0,pitch:0,fov:90});
 });
-test('Both gestures target the selected pane; wheel cannot change preset FoVs',()=>{
+test('Both gestures, wheel zoom included, target the pane under the pointer',()=>{
     const f=fixture();f.viewer.setMode('both');
     const point=(type,x,y,extra={})=>f.canvas.dispatchEvent(Object.assign(new Event(type),{clientX:x,clientY:y,pointerId:1,button:0,...extra}));
-    point('wheel',2400,800,{deltaY:-250});
+    point('wheel',2400,800,{deltaY:-250});expect(f.viewer.view().views.rear.fov).toBe(110);
     point('pointerdown',2400,800);point('pointermove',2420,810);point('pointerup',2420,810);
     expect(f.viewer.view().views.front).toEqual({yaw:0,pitch:0,fov:100});
-    expect(f.viewer.view().views.rear).toEqual({yaw:176,pitch:2,fov:120});
+    expect(f.viewer.view().views.rear).toEqual({yaw:176,pitch:2,fov:110});
     expect(f.viewer.view().manual).toBe(false);
     f.viewer.setMode('rear');expect(f.uniforms.look).toEqual(rotationMatrix(176,2));
     f.viewer.resetAutoAlignment();expect(f.viewer.view().views.rear).toEqual({yaw:180,pitch:0,fov:120});
@@ -218,4 +218,40 @@ test('controls distinguish waiting from manual alignment and Reset does not inve
     reset.dispatchEvent(new Event('click'));expect(level.textContent).toBe('Camera level: waiting for a quiet hold');
     f.viewer.applyCameraUp(readyUp());expect(level.textContent).toBe('Camera level: auto');expectUp(f,[-1,0,0]);
     unbind();
+});
+test('a camera re-level glides into place while video plays; the view model and manual edits are immediate',()=>{
+    let clock=0;const f=fixture({playing:true,now:()=>clock});f.viewer.setMode('both');
+    f.viewer.applyCameraUp(readyUp([0,1,0],1000));f.frame();expectUp(f,[0,1,0]);
+    f.viewer.applyCameraUp(readyUp([-1,0,0],2000));
+    const target=f.viewer.heading();expect(target).not.toEqual({yaw:0,pitch:0,roll:0}); // The model knows the target at once.
+    expectUp(f,[0,1,0]); // The picture has not jumped.
+    clock=250;f.frame();const mid=f.uniforms.mount.slice(3,6);
+    const dot=(a,b)=>a.reduce((s,v,i)=>s+v*b[i],0);
+    expect(dot(mid,[0,1,0])).toBeGreaterThan(0.3);expect(dot(mid,[0,1,0])).toBeLessThan(0.95);
+    expect(dot(mid,[-1,0,0])).toBeGreaterThan(0.3);expect(dot(mid,[-1,0,0])).toBeLessThan(0.95);
+    clock=500;f.frame();expectUp(f,[-1,0,0]);expect(f.viewer.heading()).toEqual(target);
+    // A new re-level mid-glide starts from what is on screen, not from the old target.
+    f.viewer.applyCameraUp(readyUp([0,0,1],3000));clock=600;f.frame();
+    const between=f.uniforms.mount.slice(3,6);expect(dot(between,[-1,0,0])).toBeGreaterThan(0.3);
+    clock=1100;f.frame();expectUp(f,[0,0,1]);
+    // Manual mount edits never glide.
+    f.viewer.applyCameraUp(readyUp([-1,0,0],4000));f.viewer.rollBy(10);
+    const manual=rotationMatrix(f.viewer.heading().yaw,f.viewer.heading().pitch,f.viewer.heading().roll);
+    f.uniforms.mount.forEach((v,i)=>expect(v).toBeCloseTo(manual[i],9));
+});
+test('every projected view zooms by keys, wheel, trackpad pinch and two-finger pinch; Reset views restores the defaults',()=>{
+    const f=fixture();f.viewer.setMode('front');
+    key(f,'+');expect(f.viewer.view().views.front.fov).toBe(95);key(f,'-');key(f,'-');expect(f.viewer.view().views.front.fov).toBe(105);
+    f.canvas.dispatchEvent(Object.assign(new Event('wheel'),{deltaY:-10,ctrlKey:true,clientX:1500,clientY:800}));expect(f.viewer.view().views.front.fov).toBe(100);
+    expect(f.uniforms.fov).toBeCloseTo(100*Math.PI/180);
+    // Two fingers on the rear view of Both: spreading them to twice the distance halves its FoV.
+    f.viewer.setMode('both');const touch=(type,id,x,y)=>f.canvas.dispatchEvent(Object.assign(new Event(type),{clientX:x,clientY:y,pointerId:id,button:0}));
+    touch('pointerdown',1,2300,800);touch('pointerdown',2,2500,800);touch('pointermove',2,2700,800);
+    expect(f.viewer.view().views.rear.fov).toBe(60);expect(f.viewer.view().views.rear.yaw).toBe(180); // Pinch never pans.
+    touch('pointerup',2,2700,800);touch('pointermove',1,2310,800);expect(f.viewer.view().views.rear.yaw).not.toBe(180); // One finger drags again.
+    touch('pointerup',1,2310,800);
+    expect(f.viewer.view().views.front.fov).toBe(100);expect(f.viewer.view().manual).toBe(false); // Zoom is not mount alignment.
+    f.viewer.setFov(10);expect(f.viewer.view().views.rear.fov).toBe(30);f.viewer.setFov(400);expect(f.viewer.view().views.rear.fov).toBe(140);
+    f.viewer.resetAutoAlignment();expect(f.viewer.view().views.rear).toEqual({yaw:180,pitch:0,fov:120});expect(f.viewer.view().views.front.fov).toBe(100);
+    f.viewer.setMode('raw');f.viewer.zoom(-20);expect(f.viewer.view().views.front.fov).toBe(100);
 });

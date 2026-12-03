@@ -1,10 +1,14 @@
-import { DEFAULT_CALIBRATION, radians, rotationMatrix, composeRotations, rotationAngles, wrapDegrees, VIEW_PRESETS, projectionPanes, transformRay } from './projection-math.js';
+import { DEFAULT_CALIBRATION, radians, rotationMatrix, composeRotations, rotationAngles, wrapDegrees, VIEW_PRESETS, projectionPanes, transformRay, slerpRotation } from './projection-math.js';
 
 import { normalizeCameraUp, cameraLevelBasis } from './camera-up.js';
 import { previewOptics } from './preview-calibration.js';
 
 // Source-bound, memory-only. Old tab-wide mount storage must not override camera IMU.
 const NO_HEADING = () => ({ yaw: 0, pitch: 0, roll: 0 });
+/** How long a camera re-level takes to glide into place. */
+export const EASE_MS = 500;
+/** Horizontal FoV bounds per view, in degrees: narrow enough to read a sign, wide enough for the whole cabin. */
+const FOV_LIMITS = { sphere: [35, 120], front: [30, 140], rear: [30, 140] };
 
 export const VERTEX_SHADER = `attribute vec2 position; varying vec2 uv; void main(){uv=position*.5+.5;gl_Position=vec4(position,0.,1.);}`;
 export const FRAGMENT_SHADER = `precision highp float;
@@ -42,7 +46,7 @@ void main(){
 }`;
 
 // One decoded source; no second video element, canvas copy, CPU projection or animation timer.
-export function createPackedViewer(video, canvas, { onFrame = () => {}, onError = () => {} } = {}) {
+export function createPackedViewer(video, canvas, { onFrame = () => {}, onError = () => {}, now = () => performance.now() } = {}) {
     const gl = canvas.getContext('webgl', { alpha: false, antialias: false, preserveDrawingBuffer: false });
     if (!gl) throw new Error('WebGL unavailable');
     const shaders = [];
@@ -69,28 +73,53 @@ export function createPackedViewer(video, canvas, { onFrame = () => {}, onError 
     let autoBasis = null, upReport = null, upSignature = '', activePane = 'front';
     const state = { mode: 'raw', yaw: 0, pitch: 0, fov: 90, manual: false, optics: previewOptics(null).label, ...DEFAULT_CALIBRATION };
     const subscribers = new Set();
-    const snapshot = () => ({ mode: state.mode, fov: VIEW_PRESETS[state.mode === 'both' ? 'front' : state.mode]?.fov ?? state.fov, frontFov: VIEW_PRESETS.front.fov, rearFov: VIEW_PRESETS.rear.fov, yaw: state.yaw, pitch: state.pitch, mount: { ...heading }, manual: state.manual, cameraLevel: upReport?.status ?? 'unavailable', alternate: autoBasis?.alternate ?? false, views: structuredClone(views), optics: state.optics });
+    const snapshot = () => ({ mode: state.mode, fov: fovOf(paneKind()) ?? state.fov, frontFov: views.front.fov, rearFov: views.rear.fov, yaw: state.yaw, pitch: state.pitch, mount: { ...heading }, manual: state.manual, cameraLevel: upReport?.status ?? 'unavailable', alternate: autoBasis?.alternate ?? false, views: structuredClone(views), optics: state.optics });
     const changed = () => { draw(); for (const fn of subscribers) fn(snapshot()); };
+    // A camera re-level (after the camera is moved and set down) glides to the new orientation instead of
+    // snapping. Drawn per video frame, so no timer: it advances while video plays. Manual edits stay instant.
+    let shownMount = null, ease = null;
+    function mountNow() {
+        const target = rotationMatrix(heading.yaw, heading.pitch, heading.roll);
+        if (ease) {
+            const t = (now() - ease.start) / ease.ms;
+            if (t < 1) return shownMount = slerpRotation(ease.from, target, t * t * (3 - 2 * t));
+            ease = null;
+        }
+        return shownMount = target;
+    }
     // Only explicit mount edits pause auto-level; per-view navigation must not.
-    const manualAlignmentChanged = () => { state.manual = true; changed(); };
+    const manualAlignmentChanged = () => { state.manual = true; ease = null; changed(); };
     function applyCameraUp(value) {
         const report = normalizeCameraUp(value), signature = JSON.stringify(report);
         if (signature === upSignature) return;
         upSignature = signature; upReport = report;
         autoBasis = report?.up ? cameraLevelBasis(report.up,autoBasis) : null;
-        if (!state.manual) Object.assign(heading,autoBasis ? rotationAngles(autoBasis.matrix) : NO_HEADING());
+        if (!state.manual) {
+            const from = shownMount;
+            Object.assign(heading,autoBasis ? rotationAngles(autoBasis.matrix) : NO_HEADING());
+            // Ease only while frames are arriving; a paused or hidden view applies it at once.
+            ease = from && !video.paused && video.readyState >= 2 && !document.hidden ? { from, start: now(), ms: EASE_MS } : null;
+        }
         changed();
     }
     function resetAutoAlignment() {
-        state.manual = false;
+        state.manual = false; ease = null;
         Object.assign(views.front,VIEW_PRESETS.front); Object.assign(views.rear,VIEW_PRESETS.rear);
         Object.assign(heading,autoBasis ? rotationAngles(autoBasis.matrix) : NO_HEADING()); changed();
     }
-    function setFov(value) {
-        if (state.mode !== 'sphere' || !Number.isFinite(value)) return;
-        state.fov = Math.max(35, Math.min(120, value)); changed();
+    // Every projected view zooms: wheel, pinch, +/- and the slider act on the view under the pointer or, in
+    // Both, the last one touched. Reset views restores the default FoVs.
+    function paneKind() { return state.mode === 'both' ? activePane : state.mode; }
+    function fovOf(kind) { return kind === 'sphere' ? state.fov : views[kind]?.fov; }
+    function setPaneFov(kind, value) {
+        const limits = FOV_LIMITS[kind], look = kind === 'sphere' ? state : views[kind];
+        if (!limits || !look || !Number.isFinite(value)) return;
+        const next = Math.max(limits[0], Math.min(limits[1], value));
+        if (next === look.fov) return;
+        look.fov = next; changed();
     }
-    function zoom(delta) { if (Number.isFinite(delta)) setFov(state.fov + delta); }
+    function setFov(value) { setPaneFov(paneKind(), value); }
+    function zoom(delta, kind = paneKind()) { if (Number.isFinite(delta)) setPaneFov(kind, fovOf(kind) + delta); }
     function resetView() { state.yaw = 0; state.pitch = 0; state.fov = 90; changed(); }
     function setMount(value) {
         for (const key of ['yaw','pitch','roll']) if (Number.isFinite(value[key])) heading[key] = key === 'pitch' ? Math.max(-90, Math.min(90, value[key])) : wrapDegrees(value[key]);
@@ -115,7 +144,7 @@ export function createPackedViewer(video, canvas, { onFrame = () => {}, onError 
         const right = state.lensRight ?? { cx: 0.75, cy: 0.5, radius: 0.25 };
         gl.uniform3f(locations.lensLeft, left.cx, left.cy, left.radius);
         gl.uniform3f(locations.lensRight, right.cx, right.cy, right.radius);
-        const mount = rotationMatrix(heading.yaw, heading.pitch, heading.roll);
+        const mount = mountNow();
         gl.uniformMatrix3fv(locations.mount, false, mount);
         for (const [key, value] of Object.entries({ lensFov: radians(state.lensFov), swapLens: +state.swap, mirrorLens: +state.mirror, rotation: radians(state.rotation) })) gl.uniform1f(locations[key], value);
         // Both uses two viewports of ONE texture, not two video decoders or another upload.
@@ -169,23 +198,44 @@ export function createPackedViewer(video, canvas, { onFrame = () => {}, onError 
         const x = (e.clientX - box.left) * canvas.width / box.width, y = (box.bottom - e.clientY) * canvas.height / box.height;
         return projectionPanes(state.mode, canvas.width, canvas.height).find(p => x >= p.x && x < p.x+p.width && y >= p.y && y < p.y+p.height)?.kind;
     }
+    // One pointer drags a view; two (touch) pinch-zoom the view the gesture started on.
+    const pointers = new Map(); let pinch = null;
+    const spread = () => { const [a, b] = [...pointers.values()]; return Math.hypot(a.x - b.x, a.y - b.y); };
     listen(canvas, 'pointerdown', e => {
         const kind = paneAt(e);
         if (e.button !== 0 || !['front','rear','sphere'].includes(kind)) return;
         if (kind !== 'sphere') activePane = kind;
-        canvas.focus(); canvas.setPointerCapture(e.pointerId); drag = { id: e.pointerId, x: e.clientX, y: e.clientY, kind };
+        canvas.focus(); canvas.setPointerCapture(e.pointerId);
+        pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+        if (pointers.size === 2) { const target = drag?.kind ?? kind; drag = null; pinch = { kind: target, spread: spread(), fov: fovOf(target) }; }
+        else if (pointers.size === 1) drag = { id: e.pointerId, x: e.clientX, y: e.clientY, kind };
     });
-    listen(canvas, 'pointermove', e => { if (!drag || drag.id !== e.pointerId) return; pan((drag.x-e.clientX)*.2, (e.clientY-drag.y)*.2, drag.kind); drag.x=e.clientX; drag.y=e.clientY; });
-    for (const name of ['pointerup','pointercancel','lostpointercapture']) listen(canvas, name, () => { drag = null; });
+    listen(canvas, 'pointermove', e => {
+        const p = pointers.get(e.pointerId); if (p) { p.x = e.clientX; p.y = e.clientY; }
+        if (pinch && pointers.size === 2) { const now = spread(); if (now > 0 && pinch.spread > 0) setPaneFov(pinch.kind, pinch.fov * pinch.spread / now); return; }
+        if (!drag || drag.id !== e.pointerId) return; pan((drag.x-e.clientX)*.2, (e.clientY-drag.y)*.2, drag.kind); drag.x=e.clientX; drag.y=e.clientY;
+    });
+    for (const name of ['pointerup','pointercancel','lostpointercapture']) listen(canvas, name, e => {
+        pointers.delete(e.pointerId);
+        if (drag?.id === e.pointerId || pointers.size === 0) drag = null;
+        // Lifting one finger of a pinch hands the drag to the one still down.
+        if (pinch && pointers.size === 1) { const [[id, p]] = [...pointers]; drag = { id, x: p.x, y: p.y, kind: pinch.kind }; }
+        if (pointers.size < 2) pinch = null;
+    });
     listen(canvas, 'wheel', e => {
-        if (state.mode !== 'sphere' || paneAt(e) !== 'sphere') return;
-        e.preventDefault(); zoom(e.deltaY*.04);
+        const kind = paneAt(e);
+        if (!['front','rear','sphere'].includes(kind)) return;
+        e.preventDefault(); if (kind !== 'sphere') activePane = kind;
+        // A trackpad pinch arrives as ctrl+wheel with small deltas.
+        zoom(e.deltaY * (e.ctrlKey ? .5 : .04), kind);
     }, { passive: false });
     listen(canvas, 'keydown', e => {
         const keys = ['ArrowLeft','ArrowRight','ArrowUp','ArrowDown','+','=','-','Home','[',']']; if (state.mode === 'raw' || !keys.includes(e.key)) return; e.preventDefault();
         if (e.key === '[' || e.key === ']') { rollBy(e.key === ']' ? 1 : -1); return; }
         if (state.mode !== 'sphere') {
             if (e.key === 'Home') resetAutoAlignment();
+            else if (e.key === '+' || e.key === '=') zoom(-5);
+            else if (e.key === '-') zoom(5);
             else if (e.key.startsWith('Arrow')) pan(e.key === 'ArrowRight' ? 5 : e.key === 'ArrowLeft' ? -5 : 0, e.key === 'ArrowUp' ? 5 : e.key === 'ArrowDown' ? -5 : 0);
             return;
         }
@@ -260,8 +310,9 @@ export function bindProjectionControls(root, viewer) {
     bind('[data-reset-mount]', 'click', () => viewer.clearForward());
     const unsubscribe = viewer.subscribe?.(state => {
         root.querySelectorAll('[data-view-select]').forEach(el => { el.value = state.mode; });
-        root.querySelectorAll('[data-sphere-tools]').forEach(el => { el.hidden = state.mode !== 'sphere'; });
-        root.querySelectorAll('[data-fov]').forEach(el => { el.value = String(state.fov); el.disabled = state.mode !== 'sphere'; });
+        root.querySelectorAll('[data-sphere-tools]').forEach(el => { el.hidden = state.mode === 'raw'; });
+        root.querySelectorAll('[data-reset-view]').forEach(el => { el.hidden = state.mode !== 'sphere'; });
+        root.querySelectorAll('[data-fov]').forEach(el => { el.value = String(state.fov); el.disabled = state.mode === 'raw'; });
         root.querySelectorAll('[data-fov-value]').forEach(el => { el.textContent = Math.round(state.fov) + '°'; });
         root.querySelectorAll('[data-mount]').forEach(el => { el.value = String(Math.round(state.mount[el.dataset.mount] * 10) / 10); });
         root.querySelectorAll('[data-roll]').forEach(el => { el.disabled = state.mode === 'raw'; });
@@ -276,7 +327,7 @@ export function bindProjectionControls(root, viewer) {
 export function projectionControls() {
     return `<div class="projection-toolbar"><label class="projection-choice">View <select data-view-select aria-label="Video projection"><option value="raw">Raw</option><option value="front">Front</option><option value="rear">Back</option><option value="both">Both</option><option value="sphere">Sphere</option></select></label>
     <details class="projection-adjustments"><summary>Adjust view</summary><div class="projection-adjustment-content"><p data-mount-note></p><div class="mount-actions"><button data-reset-auto title="Restore camera-derived level and opposite default views">Reset views</button><button data-swap-sides>Swap front / back</button></div>
-    <div class="projection-sphere-tools" data-sphere-tools hidden><label class="projection-fov">Zoom <input data-fov type="range" min="35" max="120" step="1" value="90" aria-label="Sphere horizontal field of view"><output data-fov-value>90°</output></label><button data-reset-view>Reset Sphere</button></div>
+    <div class="projection-sphere-tools" data-sphere-tools hidden><label class="projection-fov">Zoom <input data-fov type="range" min="30" max="140" step="1" value="90" aria-label="Zoom: horizontal field of view of the selected view"><output data-fov-value>90°</output></label><button data-reset-view>Reset Sphere</button></div>
     <details class="projection-alignment"><summary>Manual alignment</summary><div class="mount-actions"><button data-roll="-90" disabled>Rotate −90°</button><button data-roll="90" disabled>Rotate +90°</button><button data-roll="-1" disabled>Level −1°</button><button data-roll="1" disabled>Level +1°</button></div>
     <div class="mount-fields">${['yaw','pitch','roll'].map(k => `<label>${k[0].toUpperCase()+k.slice(1)} <input data-mount="${k}" type="number" min="${k==='pitch'?-90:-180}" max="${k==='pitch'?90:180}" step="any" value="0">°</label>`).join('')}</div><div class="mount-actions"><button data-forward disabled title="Use this Sphere direction as the shared reference for both views">Use view as front</button><button data-reset-mount>Zero manual alignment</button></div><p>Manual alignment pauses auto level until Reset views. Only affects this viewer and source, not the recording.</p></details><p class="projection-optics" data-optics></p></div></details></div><p class="projection-level" data-level role="status">Camera level: unavailable</p>`;
 }
