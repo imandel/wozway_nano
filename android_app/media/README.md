@@ -137,3 +137,32 @@ mute, ordinary occupant speech, and a short PTT reply for echo/feedback. Then te
 route separately and verify restart/reconnect/cleanup. A speech-event callback or nonzero audio
 energy alone is not acceptance that the observer heard the words. Do not bypass the existing
 update/recording-ownership guards for future installs.
+
+## Live-video latency, measured 2026-12-03 (v84–v88)
+
+Optical benchmark (`wizbots/latency_bench.py`): a QR clock on screen, filmed by the camera, decoded by a LiveKit
+subscriber; results and logs in `~/.local/share/wozway-tests/latency-bench/`. Camera → analyzer, live-only, Mac
+subscriber: **~480 ms median before, ~424 ms after the SPS fix** (about 380 ms while recording to SD, few samples).
+Analyzer location barely matters (rig server vs Mac: ~30 ms).
+
+| Stage | Time | Source |
+|---|---|---|
+| Camera (exposure, its H.264 encode, USB) | ~200 ms | remainder; hardware |
+| Phone decode (`c2.exynos.h264.decoder`) | 89 → **16–23 ms** with the SPS rewrite | `CameraVideoCapturer` `timing` log |
+| Phone re-encode (Exynos H.264) | ~30 ms at 1920×960, ~19 ms at 1664×832 | `LiveKitPublisher` `sender 10s` log |
+| Network phone → server → subscriber | ~25 ms | RTTs |
+| Subscriber jitter buffer + decode | ~95 ms | inbound-rtp stats |
+
+- **Why the decoder held frames:** the X5's SPS declares `max_num_reorder_frames = 2` (both the 2656×1328 live-only
+  stream and the 1664×832 recording stream), so a conformant decoder holds two frames. The stream is IPPP.
+  `SpsLowLatency` rewrites the SPS (csd-0 and every in-band SPS) to reorder 0 / `max_dec_frame_buffering` 1,
+  bit-exact otherwise. `OutputOrderCheck` verifies every picture and falls back to the camera's own SPS if a picture
+  would need reordering. Verified on X5 `IAHEA2501KSJW4` (firmware v1.11.10): b=0, outOfOrder=0 over ~11,000
+  pictures in both modes, no codec errors. Background: `~/.local/share/wozway-tests/latency-bench/hw-decoder-findings.md`.
+- **Rejected:** Android's software decoder (`c2.android.avc.decoder`): it holds 5 frames (178 ms p50) and costs
+  +1.5 CPU cores. Releasing decoder output immediately instead of at the anchored PTS changed nothing.
+- **Debug switches** (debug builds; read at each stream start): `files/debug-decoder-latency` with `off`
+  (camera's SPS), `keep-dpb`, or vendor-key words; `files/debug-decoder` with a decoder name.
+- **Still open:** the subscriber's ~90 ms jitter buffer (LiveKit playout delay), WebRTC's slow bitrate ramp at session
+  start (~30 s to full resolution, ~90 s to full bitrate), and the camera's 2656×1328 → 1920×960 downscale for the
+  encoder's size cap.

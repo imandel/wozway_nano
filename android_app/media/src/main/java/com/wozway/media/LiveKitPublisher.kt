@@ -24,6 +24,10 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -55,6 +59,7 @@ class LiveKitPublisher(private val context: Context, private val scope: Coroutin
     private var videoTrack: LocalVideoTrack? = null
     private var audioHandler: AudioSwitchHandler? = null
     private var events: Job? = null
+    private var statsJob: Job? = null
 
     override suspend fun start(credentials: PublishCredentials, config: PublishConfig, requestKeyframe: () -> Unit) {
         check(room == null) { "Publisher already started" }
@@ -133,7 +138,11 @@ class LiveKitPublisher(private val context: Context, private val scope: Coroutin
             r.connect(credentials.url, credentials.token)
 
             val cap = CameraVideoCapturer(requestKeyframe, { cameraMs, wallMs -> update { copy(firstFrameCameraMs = cameraMs, firstFrameWallMs = wallMs) } }, config.maxWidth, config.maxHeight,
-                onFailure = { fail("Camera decoder failed: ${it.javaClass.simpleName}") })
+                onFailure = { fail("Camera decoder failed: ${it.javaClass.simpleName}") },
+                // Debug-only experiment: a decoder named in a file that only adb (run-as, debug builds) can create.
+                decoderOverride = { runCatching { java.io.File(context.filesDir, "debug-decoder").takeIf { it.isFile }?.readText()?.trim()?.takeIf { it.isNotEmpty() } }.getOrNull() },
+                // Debug-only A/B switches for the low-latency SPS and Exynos vendor keys (DecoderLatencyOptions).
+                latencyOptions = { runCatching { java.io.File(context.filesDir, "debug-decoder-latency").takeIf { it.isFile }?.readText() }.getOrNull() })
             capturer = cap
             val video = r.localParticipant.createVideoTrack(
                 "camera", cap,
@@ -158,6 +167,7 @@ class LiveKitPublisher(private val context: Context, private val scope: Coroutin
             withTimeout(10_000) { state.first { (it.audioCapturing && it.micRoute != null) || it.phase == PublishPhase.FAILED } }
             check(state.value.phase != PublishPhase.FAILED) { state.value.error ?: "Media failed" }
             update { if (phase == PublishPhase.FAILED) this else copy(phase = PublishPhase.PUBLISHING, videoTrackId = video.sid) }
+            statsJob = scope.launch { logSenderStats(r) }
         } catch (error: Exception) {
             if (error !is CancellationException) fail("Publish startup failed: ${error.javaClass.simpleName}")
             // The caller's finally block always invokes stop(), including startup cancellation.
@@ -166,6 +176,38 @@ class LiveKitPublisher(private val context: Context, private val scope: Coroutin
     }
 
     override fun onVideoFrame(frame: PreviewFrame) { capturer?.offer(frame) }
+
+    /** Latency instrumentation: the sending side every 10 s (encode time, send delay, throttling, RTT), as deltas. */
+    private suspend fun logSenderStats(r: Room) {
+        var last: Map<String, Double>? = null
+        while (currentCoroutineContext().isActive) {
+            delay(10_000)
+            val now = kotlinx.coroutines.suspendCancellableCoroutine<Map<String, Any?>> { done ->
+                r.getPublisherRTCStats { report ->
+                    val out = mutableMapOf<String, Any?>()
+                    for (s in report.statsMap.values) {
+                        val m = s.members
+                        if (s.type == "outbound-rtp" && m["kind"] == "video") listOf("framesEncoded", "totalEncodeTime", "totalPacketSendDelay", "packetsSent", "bytesSent",
+                            "qualityLimitationReason", "frameWidth", "frameHeight", "framesPerSecond", "targetBitrate", "encoderImplementation").forEach { out[it] = m[it] }
+                        if (s.type == "remote-inbound-rtp" && m["kind"] == "video") out["rtt"] = m["roundTripTime"]
+                        if (s.type == "candidate-pair" && m["nominated"] == true) out["pairRtt"] = m["currentRoundTripTime"]
+                    }
+                    if (done.isActive) done.resumeWith(Result.success(out))
+                }
+            }
+            fun num(k: String) = (now[k] as? Number)?.toDouble()
+            val cur = listOf("framesEncoded", "totalEncodeTime", "totalPacketSendDelay", "packetsSent", "bytesSent").mapNotNull { k -> num(k)?.let { k to it } }.toMap()
+            last?.let { p ->
+                fun d(k: String) = (cur[k] ?: 0.0) - (p[k] ?: 0.0)
+                val frames = d("framesEncoded"); val packets = d("packetsSent")
+                Log.i("LiveKitPublisher", "sender 10s: encode %.1f ms/frame, packet send delay %.1f ms, %.1f Mbps, %.0f fps %sx%s, limit=%s, rtt=%s ms, enc=%s".format(
+                    if (frames > 0) 1000 * d("totalEncodeTime") / frames else Double.NaN, if (packets > 0) 1000 * d("totalPacketSendDelay") / packets else Double.NaN,
+                    d("bytesSent") * 8 / 10e6, num("framesPerSecond") ?: Double.NaN, now["frameWidth"], now["frameHeight"], now["qualityLimitationReason"],
+                    ((now["rtt"] ?: now["pairRtt"]) as? Number)?.let { "%.0f".format(it.toDouble() * 1000) }, now["encoderImplementation"]))
+            }
+            last = cur
+        }
+    }
 
     override suspend fun stop() {
         if (room == null && egl == null) return
@@ -183,6 +225,7 @@ class LiveKitPublisher(private val context: Context, private val scope: Coroutin
 
     private suspend fun teardown() {
         events?.cancelAndJoin(); events = null
+        statsJob?.cancelAndJoin(); statsJob = null
         var failure: Throwable? = null
         fun release(action: () -> Unit) {
             try { action() } catch (e: Exception) { if (failure == null) failure = e else failure!!.addSuppressed(e) }
