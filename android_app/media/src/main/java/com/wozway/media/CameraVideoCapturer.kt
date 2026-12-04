@@ -42,6 +42,8 @@ class CameraVideoCapturer(
     private val decoderOverride: () -> String? = { null },
     /** Debug-only: [DecoderLatencyOptions] words (default null = low-latency SPS, no vendor keys). */
     private val latencyOptions: () -> String? = { null },
+    /** Paint the in-picture frame stamp (docs/frame-stamp.md). Read at each capture start; debug builds can turn it off. */
+    private val stampFrames: () -> Boolean = { true },
 ) : VideoCapturer {
     /** [spsGeneration]: which decoder configuration the data was prepared for (changes on SPS fallback). */
     private class Packet(val data: ByteArray, val cameraMs: Long, val ptsUs: Long, val arrivalNs: Long, val spsGeneration: Int)
@@ -49,6 +51,9 @@ class CameraVideoCapturer(
     private val queue = ArrayBlockingQueue<Packet>(12)
     @Volatile private var running = false
     @Volatile private var lastDeliveredNanos = 0L
+    // GL-thread state for the frame stamp; created lazily on that thread, released on it at stop.
+    private var stamper: FrameStamper? = null
+    @Volatile private var stamping = true
     private var thread: Thread? = null
     private var helper: SurfaceTextureHelper? = null
     private var observer: CapturerObserver? = null
@@ -63,6 +68,8 @@ class CameraVideoCapturer(
     private var primeCameraMs: Long? = null
     private var baseCameraMs: Long? = null
     private var baseClockUs = 0L
+    // Phone wall-clock ms at the anchor: frame stamps follow the camera clock from here (docs/frame-stamp.md).
+    private var baseWallMs = 0L
     private var lastCameraMs = Long.MIN_VALUE
     private var lastVclHash = 0
     private var announcedFirst = false
@@ -93,28 +100,42 @@ class CameraVideoCapturer(
             options = DecoderLatencyOptions.parse(words); spsSource = null; spsDecoder = null
             Log.i(TAG, "decoder latency $options" + if (words.isNullOrBlank()) "" else " (debug: '${words.trim()}')")
         }
+        stamping = runCatching { stampFrames() }.getOrDefault(true)
+        Log.i(TAG, "frame stamp ${if (stamping) "on" else "off (debug)"}")
         running = true
         lastDeliveredNanos = System.nanoTime()
         h.startListening { frame ->
             if (!running) return@startListening
+            var arrivalNs: Long? = null
+            var stampMs: Long? = null
             val cameraMs = synchronized(this) {
                 val pts = frame.timestampNs / 1000
+                arrivalNs = arrivals[pts]
                 val time = cameraTimes[pts]
+                // Camera clock, anchored to the phone's wall clock at stream start: unique, increasing, ~33 ms apart.
+                stampMs = time?.let { t -> baseCameraMs?.let { baseWallMs + (t - it) } }
                 cameraTimes.headMap(pts, true).clear()
                 arrivals[pts]?.let { timing.hold((System.nanoTime() - it) / 1e6) }
                 arrivals.headMap(pts, true).clear()
                 timing.report(TAG, dropped.get()) {
                     "; order pictures=${order.pictures} b=${order.bPictures} outOfOrder=${order.outOfOrder} unchecked=${order.unchecked} " +
-                        "outputRegressions=${outputRegressions.get()} sps=${if (options.rewriteSps) "low-latency" else "camera"}"
+                        "outputRegressions=${outputRegressions.get()} sps=${if (options.rewriteSps) "low-latency" else "camera"}" +
+                        "; stamped=${stamper?.stamped ?: 0} unstamped=${stamper?.unstamped ?: 0}"
                 }
                 if (!announcedFirst && time != null) { announcedFirst = true; time } else null
             }
             // Fit within the cap, keep aspect and both fisheyes; texture crop/scale is a transform, not a copy.
             val scale = minOf(1.0, maxWidth.toDouble() / frame.buffer.width, maxHeight.toDouble() / frame.buffer.height)
             try {
-                if (scale >= 1.0) o.onFrameCaptured(frame) else {
-                    val w = ((frame.buffer.width * scale).toInt() / 2) * 2
-                    val hh = ((frame.buffer.height * scale).toInt() / 2) * 2
+                val w = if (scale >= 1.0) frame.buffer.width else ((frame.buffer.width * scale).toInt() / 2) * 2
+                val hh = if (scale >= 1.0) frame.buffer.height else ((frame.buffer.height * scale).toInt() / 2) * 2
+                // The frame ID (docs/frame-stamp.md): the camera timestamp on the phone wall clock; arrival time as a fallback.
+                val stamped = if (!stamping) null else {
+                    val wallMs = stampMs ?: (System.currentTimeMillis() - (arrivalNs?.let { (System.nanoTime() - it) / 1_000_000 } ?: 0L))
+                    (stamper ?: FrameStamper(h.handler).also { stamper = it }).stamp(frame, w, hh, FrameStamp.valueOf(wallMs))
+                }
+                if (stamped != null) { try { o.onFrameCaptured(stamped) } finally { stamped.release() } }
+                else if (scale >= 1.0) o.onFrameCaptured(frame) else {
                     val scaled = frame.buffer.cropAndScale(0, 0, frame.buffer.width, frame.buffer.height, w, hh)
                     try { o.onFrameCaptured(livekit.org.webrtc.VideoFrame(scaled, frame.rotation, frame.timestampNs)) }
                     finally { scaled.release() }
@@ -137,6 +158,7 @@ class CameraVideoCapturer(
         check(thread?.isAlive != true) { "Decoder did not stop" }
         thread = null
         helper?.stopListening()
+        stamper?.let { s -> stamper = null; helper?.handler?.post { runCatching { s.release() } } }
         observer?.onCapturerStopped()
         queue.clear()
     }
@@ -208,7 +230,7 @@ class CameraVideoCapturer(
             // Every picture the decoder will see, in decoding order (an IDR resets the check).
             val inOrder = vcl.map { order.onVcl(it) }.all { it }
             if (!inOrder && options.rewriteSps) { fallBackToCameraSps(); return }
-            if (baseCameraMs == null) { baseCameraMs = cameraMs; baseClockUs = System.nanoTime() / 1000 }
+            if (baseCameraMs == null) { baseCameraMs = cameraMs; baseClockUs = System.nanoTime() / 1000; baseWallMs = System.currentTimeMillis() }
             lastCameraMs = cameraMs; lastVclHash = hash
             // In-band SPS must match csd-0, or the decoder sees a new sequence at every IDR. P-frames: no copy.
             val data = if (options.rewriteSps) SpsLowLatency.replaceSps(frame.data, ::decoderSps) else frame.data

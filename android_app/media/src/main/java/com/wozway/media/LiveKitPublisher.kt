@@ -149,7 +149,9 @@ class LiveKitPublisher(private val context: Context, private val scope: Coroutin
                 // Debug-only experiment: a decoder named in a file that only adb (run-as, debug builds) can create.
                 decoderOverride = { runCatching { java.io.File(context.filesDir, "debug-decoder").takeIf { it.isFile }?.readText()?.trim()?.takeIf { it.isNotEmpty() } }.getOrNull() },
                 // Debug-only A/B switches for the low-latency SPS and Exynos vendor keys (DecoderLatencyOptions).
-                latencyOptions = { runCatching { java.io.File(context.filesDir, "debug-decoder-latency").takeIf { it.isFile }?.readText() }.getOrNull() })
+                latencyOptions = { runCatching { java.io.File(context.filesDir, "debug-decoder-latency").takeIf { it.isFile }?.readText() }.getOrNull() },
+                // Debug-only: a file containing "off" turns the in-picture frame stamp off.
+                stampFrames = { runCatching { java.io.File(context.filesDir, "debug-stamp").takeIf { it.isFile }?.readText()?.trim() != "off" }.getOrDefault(true) })
             capturer = cap
             val video = r.localParticipant.createVideoTrack(
                 "camera", cap,
