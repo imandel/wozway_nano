@@ -8,7 +8,8 @@ import org.junit.Test
 
 class PublishConfigTest {
     @Test fun defaultFitsTheEncoderLevelWeDeclare() { assertEquals(1920, PublishConfig().maxWidth) }
-    @Test(expected = IllegalArgumentException::class) fun rejectsFullCameraResolution() { PublishConfig(maxWidth = 2656, maxHeight = 1328) }
+    @Test fun acceptsTheCameraFullPreviewWithinLevel51() { assertEquals(2656, PublishConfig(maxWidth = 2656, maxHeight = 1328).maxWidth) }
+    @Test(expected = IllegalArgumentException::class) fun rejectsBeyondLevel51() { PublishConfig(maxWidth = 7680, maxHeight = 3840) }
     @Test(expected = IllegalArgumentException::class) fun rejectsOddDimensions() { PublishConfig(maxWidth = 1279) }
     @Test(expected = IllegalArgumentException::class) fun rejectsExcessiveFps() { PublishConfig(maxFps = 60) }
 }
@@ -40,10 +41,10 @@ class FrameSizeTest {
         assertEquals(960, PublishConfig().maxHeight)
         // 1920x960 fits level 4.2 at 7200 macroblocks; the old 3600 ceiling rejected it outright.
         assertEquals(1472, PublishConfig(maxWidth = 1472, maxHeight = 736).maxWidth)
-        // What remains is a declared encoder level, not a guess: larger packed frames need a higher
-        // level than we claim, and are refused rather than quietly failing on the device.
-        assertThrows(IllegalArgumentException::class.java) { PublishConfig(maxWidth = 2560, maxHeight = 1280) }
-        assertThrows(IllegalArgumentException::class.java) { PublishConfig(maxWidth = 3840, maxHeight = 1920) }
+        // The bound is now H.264 level 5.1 (the stream negotiates High 5.2; the Exynos encoder takes 8K): the camera's
+        // full 2656x1328 preview fits, as an opt-in; frames beyond level 5.1 are still refused, not left to fail on the device.
+        assertEquals(2656, PublishConfig(maxWidth = 2656, maxHeight = 1328).maxWidth)
+        assertThrows(IllegalArgumentException::class.java) { PublishConfig(maxWidth = 7680, maxHeight = 3840) }
         // Odd or tiny sizes stay rejected, because an encoder cannot take them.
         assertThrows(IllegalArgumentException::class.java) { PublishConfig(maxWidth = 1921, maxHeight = 960) }
     }

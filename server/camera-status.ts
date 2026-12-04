@@ -14,7 +14,7 @@ export function validCameraCalibration(c: any): boolean {
 }
 export function validCameraStatus(v: any): boolean {
     if (!object(v) || v.type !== 'camera_status' || !number(v.timestamp) || !optional(v.operation, text) || !optional(v.error, x => text(x, 2000)) ||
-        !validCameraCalibration(v.calibration) || !optional(v.configuredProfile, (x: unknown) => ['8k30','5.7k30','5.7k60'].includes(x as string))) return false;
+        !validCameraCalibration(v.calibration) || !optional(v.configuredProfile, (x: unknown) => ['8k30','5.7k30','5.7k60'].includes(x as string)) || !optional(v.liveResolution, (x: unknown) => ['standard','full'].includes(x as string))) return false;
     const h = v.health;
     if (h != null && (!object(h) || !text(h.serial, 64) || !optional(h.firmware, text) || !number(h.sampledAt) ||
         !['IDLE','RECORDING','SAVING','BUSY','UNKNOWN'].includes(h.capture) || !optional(h.batteryPercent, x => number(x) && x <= 100) ||

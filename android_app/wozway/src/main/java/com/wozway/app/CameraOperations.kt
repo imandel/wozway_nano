@@ -323,6 +323,7 @@ class CameraOperations(private val context: Context, private val scope: Coroutin
             .put("operation", owner.state.value.operation ?: JSONObject.NULL).put("recordings", summaries)
             .put("recordOffset", recordOffset).put("recordTotal", b?.recordings?.size ?: 0)
             .put("configuredProfile", Prefs.recordingProfile(context).id)
+            .put("liveResolution", if (Prefs.liveResolutionFull(context)) "full" else "standard")
             .put("calibration", calibration ?: JSONObject.NULL)
             // The latest read-back, including the one at session start; the command's result before any.
             .put("imaging", (owner.connectedSession()?.controls?.lastImaging ?: imaging)?.let { JSONObject(it) } ?: JSONObject.NULL)

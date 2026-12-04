@@ -163,6 +163,11 @@ Analyzer location barely matters (rig server vs Mac: ~30 ms).
   +1.5 CPU cores. Releasing decoder output immediately instead of at the anchored PTS changed nothing.
 - **Debug switches** (debug builds; read at each stream start): `files/debug-decoder-latency` with `off`
   (camera's SPS), `keep-dpb`, or vendor-key words; `files/debug-decoder` with a decoder name.
-- **Still open:** the subscriber's ~90 ms jitter buffer (LiveKit playout delay), WebRTC's slow bitrate ramp at session
-  start (~30 s to full resolution, ~90 s to full bitrate), and the camera's 2656×1328 → 1920×960 downscale for the
-  encoder's size cap.
+- **Subscriber jitter buffer (v89+, rig):** LiveKit `room.playout_delay` 0/0 (`deploy/rig-boot.sh`): analyzers' buffer
+  74–177 → 7–12 ms per frame, camera → analyzer p50 452 → 367 ms. The console declines the extension
+  (`server/frontend/playout-delay.js`) and keeps smooth playback. Cause and data: `latency-bench/jitter-findings.md`.
+- **Start bitrate (v89–v90):** WebRTC's estimate starts at 5 Mbps (`PublishConfig.startBitrateBps`, set before media
+  flows): full resolution from the first 10 s instead of ~30 s. Above that the bitrate follows the scene.
+- **Live view resolution setting (v91):** Standard (1920×960, default) or Full (camera maximum: 2656×1328 without SD
+  recording, 1664×832 while recording either way), cap 18 Mbps. Full costs ~+9 ms encode and ~+1.7 ms decode per frame
+  and more upload bandwidth in busy scenes; set in the console (Setup) or on the phone.

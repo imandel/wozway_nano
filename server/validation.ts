@@ -8,7 +8,7 @@ const text = (v: any, max = 1024): v is string => typeof v === 'string' && v.len
 export const validStreamId = (v: any): v is string => text(v, 200) && v.split('/').every(p => p !== '.' && p !== '..' && /^[\w.-]+$/.test(p));
 const battery = (v: any) => v == null || (finite(v) && v >= 0 && v <= 100);
 export const commandActions: readonly string[] = ['connect_camera','disconnect_camera','start_stream','start_live_only','stop_stream','stop_service','shutdown_camera','speak',
-        'refresh_camera','read_camera_clock','read_camera_calibration','read_camera_settings','apply_camera_auto','list_camera_files','list_recordings','set_recording_profile','sync_recordings','cancel_ingest',
+        'refresh_camera','read_camera_clock','read_camera_calibration','read_camera_settings','apply_camera_auto','list_camera_files','list_recordings','set_recording_profile','set_live_resolution','sync_recordings','cancel_ingest',
         'delete_archived_recordings','format_storage',
         'reboot_phone','collect_diagnostics','update_app','set_volume'];
 export const validCommandAction = (value: unknown): value is string => typeof value === 'string' && commandActions.includes(value);
@@ -20,6 +20,7 @@ export function validateCommand(v: any): v is Command {
     if (v.action === 'update_app' ? typeof v.releaseId !== 'string' || !/^[A-Za-z0-9_-]{1,80}$/.test(v.releaseId) : v.releaseId !== undefined) return false;
     if (v.action === 'speak' ? !(typeof v.text === 'string' && v.text.trim().length > 0 && v.text.length <= 2000) : v.text !== undefined) return false;
     if (v.action === 'set_recording_profile' ? !['8k30','5.7k30','5.7k60'].includes(v.profile) : v.profile !== undefined) return false;
+    if (v.action === 'set_live_resolution' ? !['standard','full'].includes(v.resolution) : v.resolution !== undefined) return false;
     if (v.recordingId !== undefined) return false;
     return ['list_camera_files','list_recordings'].includes(v.action) ? v.offset === undefined || Number.isInteger(v.offset) && v.offset >= 0 && v.offset < (v.action === 'list_recordings' ? 1000 : 10000) : v.offset === undefined;
 }

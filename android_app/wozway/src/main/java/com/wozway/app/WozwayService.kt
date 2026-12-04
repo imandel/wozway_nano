@@ -123,6 +123,7 @@ class WozwayService : Service() {
                 .putExtra(EXTRA_ACTION, command.action).putExtra(EXTRA_SOURCE, source.name)
             if (command is Command.Speak) intent.putExtra(EXTRA_TEXT, command.text)
             if (command is Command.SetRecordingProfile) intent.putExtra("profile", command.profile.id)
+            if (command is Command.SetLiveResolution) intent.putExtra("profile", if (command.full) "full" else "standard")
             if (command is Command.ListCameraFiles) intent.putExtra("offset", command.offset)
             if (command is Command.ListRecordings) intent.putExtra("offset", command.offset)
             if (command is Command.UpdateApp) intent.putExtra("releaseId", command.releaseId)
@@ -205,7 +206,8 @@ class WozwayService : Service() {
         streaming = Streaming(scope, owner::connectedSession, PublishCredentialsClient(this)::fetch,
             { LiveKitPublisher(applicationContext, scope, Prefs.audioRoute(this)) }, ::enterMicrophoneForeground,
             // A live-only (demo) session has no SD master to confirm; every other session does.
-            recordingFailure = { if (::workflow.isInitialized && workflow.liveOnly) null else operations.recordingFailure() }, monotonicNanos = android.os.SystemClock::elapsedRealtimeNanos)
+            recordingFailure = { if (::workflow.isInitialized && workflow.liveOnly) null else operations.recordingFailure() }, monotonicNanos = android.os.SystemClock::elapsedRealtimeNanos,
+            publishConfig = { com.wozway.media.PublishConfig.forLiveResolution(Prefs.liveResolutionFull(this)) })
         scope.launch { owner.state.collect {
             if (it.phase == CameraConnectionOwner.Phase.SHUTDOWN) releasedIdle = true
             if (it.phase == CameraConnectionOwner.Phase.CONNECTED) it.camera?.serial?.let { s -> Prefs.setLastCameraSerial(this@WozwayService, s) }
@@ -566,6 +568,7 @@ class WozwayService : Service() {
                 }
             }
             Command.StopStream -> if (!disconnecting) workflow.end()
+            is Command.SetLiveResolution -> { Prefs.setLiveResolutionFull(this, command.full); operations.connected(); reportState() }
             is Command.Speak -> speech?.speak(command.text)
             Command.ShutdownCamera -> {
                 Prefs.suppressUsbAttach(this, true)

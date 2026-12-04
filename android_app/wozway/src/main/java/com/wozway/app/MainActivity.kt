@@ -42,6 +42,7 @@ class MainActivity : Activity() {
     private lateinit var endSession: Button
     private lateinit var ingestButton: Button
     private lateinit var profileButton: Button
+    private lateinit var liveResolutionButton: Button
     private var ui: CoroutineScope? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -87,6 +88,11 @@ class MainActivity : Activity() {
             }
         }
         operationsText = TextView(this).apply { textSize = 14f; setPadding(0, 24, 0, 16) }
+        liveResolutionButton = Button(this).apply {
+            setOnClickListener {
+                WozwayService.send(this@MainActivity, Command.SetLiveResolution(!Prefs.liveResolutionFull(this@MainActivity)), CommandSource.LOCAL_UI)
+            }
+        }
         profileButton = Button(this).apply {
             text = "SD quality for next session"
             setOnClickListener {
@@ -101,7 +107,7 @@ class MainActivity : Activity() {
         ingestButton = command("Sync recordings", Command.SyncRecordings)
         val cameraAuto = command("Apply rig camera settings (idle only)", Command.ApplyCameraAuto)
         val cameraSettings = command("Read camera settings", Command.ReadCameraSettings)
-        listOf(status, startService, connect, startSession, endSession, profileButton, cameraAuto, cameraSettings, operationsText,
+        listOf(status, startService, connect, startSession, endSession, profileButton, liveResolutionButton, cameraAuto, cameraSettings, operationsText,
             ingestButton, command("Pause sync (resume later)", Command.CancelIngest), autoSync,
             command("Refresh camera health", Command.RefreshCamera), disconnect, shutdownCamera, shutdown,
             setup, audioRoute, autoStart, battery).forEach { root.addView(it) }
@@ -221,6 +227,7 @@ class MainActivity : Activity() {
         endSession.isEnabled = WozwayService.running.value && session.phase != "ending" &&
             (session.phase != "idle" || !mediaIdle || !s.isNull("ownedId"))
         profileButton.text = "Next session SD quality: "+Prefs.recordingProfile(this).id
+        liveResolutionButton.text = "Live view resolution: " + if (Prefs.liveResolutionFull(this)) "Full (camera max)" else "Standard (1920×960)"
         ingestButton.isEnabled = idle && mediaIdle && !transitioning && s.isNull("ownedId") && s.optInt("pendingSync") > 0
         fun value(j: JSONObject?, k: String) = if (j == null || j.isNull(k)) "unknown" else j.opt(k)?.toString() ?: "unknown"
         operationsText.text = buildString {

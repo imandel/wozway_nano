@@ -61,8 +61,12 @@ class LiveKitPublisher(private val context: Context, private val scope: Coroutin
     private var events: Job? = null
     private var statsJob: Job? = null
 
-    override suspend fun start(credentials: PublishCredentials, config: PublishConfig, requestKeyframe: () -> Unit) {
+    override suspend fun start(credentials: PublishCredentials, requested: PublishConfig, requestKeyframe: () -> Unit) {
         check(room == null) { "Publisher already started" }
+        // Debug-only A/B overrides (a file only adb can write in debug builds); absent in normal use.
+        val override = runCatching { java.io.File(context.filesDir, "debug-publish").takeIf { it.isFile }?.readText() }.getOrNull()
+        val config = PublishOverrides.apply(requested, override)
+        if (override != null) Log.i("LiveKitPublisher", "debug publish overrides '${override.trim()}': $config")
         mutableState.value = PublishState(PublishPhase.CONNECTING)
         try {
             val eglBase = EglBase.create().also { egl = it }
@@ -136,6 +140,9 @@ class LiveKitPublisher(private val context: Context, private val scope: Coroutin
                 }
             }
             r.connect(credentials.url, credentials.token)
+            // Before any media flows: WebRTC's initial capacity probes (multiples of the start estimate) fire when the first
+            // packets go out. Set after publishing, the estimate only crept up from the start value (measured 2026-12-03).
+            val startSet = config.startBitrateBps?.let { setStartBitrate(r, it) } ?: true
 
             val cap = CameraVideoCapturer(requestKeyframe, { cameraMs, wallMs -> update { copy(firstFrameCameraMs = cameraMs, firstFrameWallMs = wallMs) } }, config.maxWidth, config.maxHeight,
                 onFailure = { fail("Camera decoder failed: ${it.javaClass.simpleName}") },
@@ -166,6 +173,7 @@ class LiveKitPublisher(private val context: Context, private val scope: Coroutin
             check(r.localParticipant.setMicrophoneEnabled(true)) { "Microphone publication rejected" }
             withTimeout(10_000) { state.first { (it.audioCapturing && it.micRoute != null) || it.phase == PublishPhase.FAILED } }
             check(state.value.phase != PublishPhase.FAILED) { state.value.error ?: "Media failed" }
+            if (!startSet) config.startBitrateBps?.let { setStartBitrate(r, it) } // The publisher connection may only exist now.
             update { if (phase == PublishPhase.FAILED) this else copy(phase = PublishPhase.PUBLISHING, videoTrackId = video.sid) }
             statsJob = scope.launch { logSenderStats(r) }
         } catch (error: Exception) {
@@ -176,6 +184,17 @@ class LiveKitPublisher(private val context: Context, private val scope: Coroutin
     }
 
     override fun onVideoFrame(frame: PreviewFrame) { capturer?.offer(frame) }
+
+    /**
+     * Starts WebRTC's bandwidth estimate at [bps] (PeerConnection.setBitrate, current only: no floor, no cap change).
+     * The SDK keeps the engine internal; its accessor is a public JVM method, reached by reflection. Best effort.
+     */
+    private fun setStartBitrate(r: Room, bps: Int): Boolean =
+        runCatching {
+            val engine = r.javaClass.getMethod("getEngine\$livekit_android_sdk_release").invoke(r) as io.livekit.android.room.RTCEngine
+            check(engine.getPublisherPeerConnection().setBitrate(null, bps, null)) { "setBitrate refused" }
+        }.onSuccess { Log.i("LiveKitPublisher", "start bitrate ${bps / 1000} kbps") }
+            .onFailure { Log.w("LiveKitPublisher", "start bitrate not set: ${it.javaClass.simpleName}: ${it.message}") }.isSuccess
 
     /** Latency instrumentation: the sending side every 10 s (encode time, send delay, throttling, RTT), as deltas. */
     private suspend fun logSenderStats(r: Room) {
@@ -190,7 +209,7 @@ class LiveKitPublisher(private val context: Context, private val scope: Coroutin
                         if (s.type == "outbound-rtp" && m["kind"] == "video") listOf("framesEncoded", "totalEncodeTime", "totalPacketSendDelay", "packetsSent", "bytesSent",
                             "qualityLimitationReason", "frameWidth", "frameHeight", "framesPerSecond", "targetBitrate", "encoderImplementation").forEach { out[it] = m[it] }
                         if (s.type == "remote-inbound-rtp" && m["kind"] == "video") out["rtt"] = m["roundTripTime"]
-                        if (s.type == "candidate-pair" && m["nominated"] == true) out["pairRtt"] = m["currentRoundTripTime"]
+                        if (s.type == "candidate-pair" && m["nominated"] == true) { out["pairRtt"] = m["currentRoundTripTime"]; out["available"] = m["availableOutgoingBitrate"] }
                     }
                     if (done.isActive) done.resumeWith(Result.success(out))
                 }
@@ -200,9 +219,9 @@ class LiveKitPublisher(private val context: Context, private val scope: Coroutin
             last?.let { p ->
                 fun d(k: String) = (cur[k] ?: 0.0) - (p[k] ?: 0.0)
                 val frames = d("framesEncoded"); val packets = d("packetsSent")
-                Log.i("LiveKitPublisher", "sender 10s: encode %.1f ms/frame, packet send delay %.1f ms, %.1f Mbps, %.0f fps %sx%s, limit=%s, rtt=%s ms, enc=%s".format(
+                Log.i("LiveKitPublisher", "sender 10s: encode %.1f ms/frame, packet send delay %.1f ms, %.1f Mbps (target %s, available %s), %.0f fps %sx%s, limit=%s, rtt=%s ms, enc=%s".format(
                     if (frames > 0) 1000 * d("totalEncodeTime") / frames else Double.NaN, if (packets > 0) 1000 * d("totalPacketSendDelay") / packets else Double.NaN,
-                    d("bytesSent") * 8 / 10e6, num("framesPerSecond") ?: Double.NaN, now["frameWidth"], now["frameHeight"], now["qualityLimitationReason"],
+                    d("bytesSent") * 8 / 10e6, num("targetBitrate")?.let { "%.1f".format(it / 1e6) }, num("available")?.let { "%.1f".format(it / 1e6) }, num("framesPerSecond") ?: Double.NaN, now["frameWidth"], now["frameHeight"], now["qualityLimitationReason"],
                     ((now["rtt"] ?: now["pairRtt"]) as? Number)?.let { "%.0f".format(it.toDouble() * 1000) }, now["encoderImplementation"]))
             }
             last = cur

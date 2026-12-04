@@ -23,6 +23,9 @@ object Prefs {
     fun serverUrl(context: Context): String = prefs(context).getString(SERVER_URL, "") ?: ""
     fun streamPath(context: Context): String = prefs(context).getString(STREAM_PATH, "live/stream") ?: "live/stream"
 
+    /** "full" or "standard" (default): the live view's resolution cap, applied at the next live start. */
+    fun liveResolutionFull(context: Context) = prefs(context).getString("pref_live_resolution", "standard") == "full"
+    fun setLiveResolutionFull(context: Context, full: Boolean) = prefs(context).edit().putString("pref_live_resolution", if (full) "full" else "standard").apply()
     fun recordingProfile(context: Context) = RecordingProfile.parse(prefs(context).getString("pref_master_profile", null)) ?: RecordingProfile.MASTER_8K30
     fun setRecordingProfile(context: Context, profile: RecordingProfile) {
         check(prefs(context).edit().putString("pref_master_profile", profile.id).commit()) { "Could not save SD quality" }

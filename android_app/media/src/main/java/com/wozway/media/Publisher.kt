@@ -19,14 +19,48 @@ data class PublishConfig(
      * fall keeps the wizard's sense of motion. Set true only for a stationary, well-connected rig.
      */
     val preferResolution: Boolean = false,
+    /**
+     * Where WebRTC's bandwidth estimate starts (null: its own ~300 kbps default). From the default it took
+     * ~30 s to reach full resolution and ~90 s to full bitrate (measured 2026-12-03); a start near the target
+     * removes that, and a weak uplink still backs the estimate off within seconds.
+     */
+    val startBitrateBps: Int? = 5_000_000,
 ) {
+    companion object {
+        /** The operator's live-view resolution setting: Standard keeps 1920x960; Full passes the camera's largest preview
+         *  (2656x1328 in live-only sessions; while recording the camera sends 1664x832 either way) with more bitrate headroom. */
+        fun forLiveResolution(full: Boolean) = if (full) PublishConfig(maxWidth = 2656, maxHeight = 1328, maxBitrateBps = 18_000_000) else PublishConfig()
+    }
     init {
         require(maxWidth >= 2 && maxHeight >= 2 && maxWidth % 2 == 0 && maxHeight % 2 == 0)
         val macroblocks = ((maxWidth.toLong() + 15) / 16) * ((maxHeight.toLong() + 15) / 16)
-        // Level 4.2 rather than 3.1: the old ceiling was a conservative default, not a device limit,
-        // and it capped the packed dual-fisheye at 1280x640 no matter what the camera could send.
-        require(maxFps in 1..30 && macroblocks <= 8704 && macroblocks * maxFps <= 522_240) { "Exceeds H.264 level 4.2" }
-        require(maxBitrateBps in 1..14_000_000)
+        // Level 5.1 bounds: the live stream negotiates High 5.2 (profile-level-id 640c34) and the Exynos encoder
+        // takes up to 7680x4320, so the camera's full 2656x1328 at 30 fps fits. The default stays 1920x960.
+        require(maxFps in 1..30 && macroblocks <= 36_864 && macroblocks * maxFps <= 983_040) { "Exceeds H.264 level 5.1" }
+        require(maxBitrateBps in 1..25_000_000)
+        require(startBitrateBps == null || startBitrateBps in 100_000..maxBitrateBps)
+    }
+}
+
+/**
+ * Debug-only publish overrides for A/B tests, from words in a file only adb can write (`files/debug-publish`):
+ * `start=off` or `start=<Mbps>`, `size=<W>x<H>` (e.g. `size=2656x1328`), `max=<Mbps>`. Unknown or invalid words are ignored.
+ */
+object PublishOverrides {
+    fun apply(config: PublishConfig, text: String?): PublishConfig {
+        var c = config
+        for (word in text.orEmpty().trim().split(Regex("\\s+")).filter { it.isNotEmpty() }) {
+            val (key, value) = word.split("=", limit = 2).let { it[0] to it.getOrNull(1) }
+            c = runCatching {
+                when (key) {
+                    "start" -> if (value == "off") c.copy(startBitrateBps = null) else c.copy(startBitrateBps = (value!!.toDouble() * 1e6).toInt())
+                    "max" -> c.copy(maxBitrateBps = (value!!.toDouble() * 1e6).toInt())
+                    "size" -> value!!.split("x").map(String::toInt).let { (w, h) -> c.copy(maxWidth = w, maxHeight = h) }
+                    else -> c
+                }
+            }.getOrDefault(c)
+        }
+        return c
     }
 }
 

@@ -521,6 +521,7 @@ function handleWizardMessage(ws: any, connInfo: ConnectionInfo, data: any): void
         const command: Command = { type: 'command', action: data.action,
             ...(data.action === 'speak' ? { text: data.text } : {}),
             ...(data.action === 'set_recording_profile' ? { profile: data.profile } : {}),
+            ...(data.action === 'set_live_resolution' ? { resolution: data.resolution } : {}),
             ...(['list_camera_files','list_recordings'].includes(data.action) ? { offset: data.offset ?? 0 } : {}),
             ...(data.action === 'set_volume' ? { percent: data.percent } : {}),
             ...(data.action === 'update_app' ? { releaseId: data.releaseId } : {}),

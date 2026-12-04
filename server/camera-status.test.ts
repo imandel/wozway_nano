@@ -10,6 +10,8 @@ test('v71+ upload phases and v73 camera settings reach the console; malformed se
     const imaging = { exposureProgram: 'AUTO', iso: '100', shutter: '1.0/60.0', whiteBalance: '0', colorMode: 'STANDARD', perLensExposure: 'OFF' };
     expect(validCameraStatus({ ...base, imaging, imagingSummary: 'auto exposure, auto WB, standard colour', imagingWarning: null })).toBe(true);
     expect(validCameraStatus({ ...base, imaging: { ...imaging, script: '<b>' } })).toBe(false);
+    for (const liveResolution of ['standard', 'full']) expect(validCameraStatus({ ...base, liveResolution })).toBe(true);
+    expect(validCameraStatus({ ...base, liveResolution: '8k' })).toBe(false);
     expect(validCameraStatus({ ...base, imaging: { iso: 'x'.repeat(65) } })).toBe(false);
     expect(validCameraStatus({ ...base, imagingWarning: 'x'.repeat(301) })).toBe(false);
     for (const action of ['read_camera_settings', 'apply_camera_auto']) expect(validCommandAction(action)).toBe(true);

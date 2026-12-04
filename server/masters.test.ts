@@ -131,6 +131,10 @@ test('command vocabulary is bounded and cannot smuggle capture overrides', () =>
     for (const action of ['start_stream','stop_stream','sync_recordings','refresh_camera','read_camera_clock','cancel_ingest']) expect(validateCommand({ type: 'command', action })).toBe(true);
     expect(validateCommand({ type: 'command', action: 'set_recording_profile', profile: '8k30' })).toBe(true);
     expect(validateCommand({ type: 'command', action: 'set_recording_profile', profile: 'arbitrary' })).toBe(false);
+    for (const resolution of ['standard', 'full']) expect(validateCommand({ type: 'command', action: 'set_live_resolution', resolution })).toBe(true);
+    expect(validateCommand({ type: 'command', action: 'set_live_resolution', resolution: '8k' })).toBe(false);
+    expect(validateCommand({ type: 'command', action: 'set_live_resolution' })).toBe(false);
+    expect(validateCommand({ type: 'command', action: 'start_stream', resolution: 'full' })).toBe(false);
     expect(validateCommand({ type: 'command', action: 'ingest_masters', recordingId: id })).toBe(false);
     expect(validateCommand({ type: 'command', action: 'ingest_masters' })).toBe(false);
     expect(validateCommand({ type: 'command', action: 'stop_recording', recordingId: id })).toBe(false);

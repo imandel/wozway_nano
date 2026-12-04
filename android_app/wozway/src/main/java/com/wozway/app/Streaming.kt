@@ -48,6 +48,8 @@ class Streaming(
     /** Null when SD capture is confirmed right now, otherwise the operator-facing reason. */
     private val recordingFailure: () -> String?,
     private val monotonicNanos: () -> Long = System::nanoTime,
+    /** Read at each live start: the operator's live-view resolution setting. */
+    private val publishConfig: () -> com.wozway.media.PublishConfig = { com.wozway.media.PublishConfig() },
 ) {
     data class State(val stream: String, val error: String? = null, val startedAt: Long? = null, val firstFrameCameraMs: Long? = null, val micRoute: String? = null,
         /** The camera's own lens calibration and sensor-to-preview crop, as reported for this stream. */
@@ -251,7 +253,7 @@ class Streaming(
                     override fun onEnded(error: Throwable?) { fail(attempt, error ?: IllegalStateException("camera preview ended")) }
                 }).also { attempt.preview = it }
                 currentCoroutineContext().ensureActive()
-                pub.start(credential, PublishConfig(), preview::requestKeyframe)
+                pub.start(credential, publishConfig(), preview::requestKeyframe)
                 // A successful signalling connection is not a working picture.
                 pub.state.first { it.phase == PublishPhase.PUBLISHING && it.firstFrameCameraMs != null }
             }

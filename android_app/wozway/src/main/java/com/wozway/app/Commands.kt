@@ -27,6 +27,8 @@ sealed class Command(val action: String) {
     data class ListCameraFiles(val offset: Int = 0) : Command("list_camera_files")
     data class ListRecordings(val offset: Int = 0) : Command("list_recordings")
     data class SetRecordingProfile(val profile: RecordingProfile) : Command("set_recording_profile")
+    /** Live view resolution for the next live start: Standard (1920x960) or Full (the camera's largest preview). */
+    data class SetLiveResolution(val full: Boolean) : Command("set_live_resolution")
     object SyncRecordings : Command("sync_recordings")
     object CancelIngest : Command("cancel_ingest")
     /** Deletes only masters this rig archived and verified; never unsynced or foreign media. */
@@ -61,6 +63,7 @@ sealed class Command(val action: String) {
             "list_camera_files" -> offset.takeIf { it in 0..9999 }?.let { ListCameraFiles(it) }
             "list_recordings" -> offset.takeIf { it in 0..999 }?.let { ListRecordings(it) }
             "set_recording_profile" -> RecordingProfile.parse(profile)?.let { SetRecordingProfile(it) }
+            "set_live_resolution" -> liveResolution(profile)
             "sync_recordings" -> SyncRecordings
             "cancel_ingest" -> CancelIngest
             "delete_archived_recordings" -> DeleteArchivedRecordings
@@ -68,6 +71,8 @@ sealed class Command(val action: String) {
             "speak" -> text?.takeIf { it.isNotBlank() && it.length <= 2000 }?.let { Speak(it) }
             else -> null
         }
+
+        private fun liveResolution(value: String?) = when (value) { "full" -> SetLiveResolution(true); "standard" -> SetLiveResolution(false); else -> null }
 
         fun parse(json: JSONObject): Command? {
             if (json.opt("type") != "command" || json.opt("action") !is String) return null
@@ -78,6 +83,7 @@ sealed class Command(val action: String) {
                 "set_volume" -> "percent"
                 "speak" -> "text"
                 "set_recording_profile" -> "profile"
+                "set_live_resolution" -> "resolution"
                 "list_camera_files", "list_recordings" -> "offset"
                 else -> null
             }
@@ -91,6 +97,7 @@ sealed class Command(val action: String) {
                 "collect_diagnostics" -> CollectDiagnostics
                 "update_app" -> (json.opt("releaseId") as? String)?.takeIf(ManagementPolicy::validReleaseId)?.let(::UpdateApp)
                 "set_volume" -> integer("percent")?.takeIf { it in 0..100 }?.let(::SetVolume)
+                "set_live_resolution" -> liveResolution(json.opt("resolution") as? String)
                 else -> {
                     if (parameter in listOf("text", "profile", "confirm") && json.opt(parameter!!) !is String) return null
                     val offset = if (json.has("offset")) integer("offset") ?: return null else 0

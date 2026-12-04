@@ -202,6 +202,7 @@ export type CommandAction =
   | 'list_camera_files'
   | 'list_recordings'
   | 'set_recording_profile'
+  | 'set_live_resolution'
   | 'sync_recordings'
   | 'delete_archived_recordings'
   | 'format_storage'
@@ -217,6 +218,7 @@ export interface Command {
   action: CommandAction;
   text?: string;  // Required for 'speak' action
   profile?: '8k30' | '5.7k30' | '5.7k60';
+  resolution?: 'standard' | 'full';
   offset?: number;
   percent?: number;
   releaseId?: string;

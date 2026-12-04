@@ -104,6 +104,12 @@ export function createCameraPanel(root, device, controlHint = () => null, send =
         el('sd-state').dataset.warning = String(!!status?.ownedId && Number.isFinite(h?.remainingSeconds) && h.remainingSeconds < CARD_WARNING_SECONDS);
         if (el('sd-free')) el('sd-free').textContent = cardRemaining(h);
         if (el('sd-profile')) el('sd-profile').textContent = h?.profile?.toUpperCase() || '—';
+        // Live view resolution: any time the phone is connected; it applies at the next live start.
+        const resolution = el('live-resolution');
+        if (resolution) {
+            if (typeof document === 'undefined' || document.activeElement !== resolution) resolution.value = status?.liveResolution ?? 'standard';
+            resolution.disabled = d?.connected !== true || !status?.liveResolution;
+        }
         const quality = el('recording-profile');
         if (quality) {
             const idle = d?.connected === true && f.idle && f.mediaIdle && d.session === 'idle' && !status?.ownedId;
@@ -166,6 +172,12 @@ export function createCameraPanel(root, device, controlHint = () => null, send =
         el('recording-profile').onchange = event => {
             const profile = event.target.value;
             if (profile) send('set_recording_profile', { profile });
+        };
+    }
+    if (send && el('live-resolution')) {
+        el('live-resolution').onchange = event => {
+            const resolution = event.target.value;
+            if (['standard', 'full'].includes(resolution)) send('set_live_resolution', { resolution });
         };
     }
     if (send && el('btn-camera-auto')) {
