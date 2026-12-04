@@ -62,6 +62,15 @@ webhook:
     - http://127.0.0.1:3003/hooks/livekit
 room:
   empty_timeout: 300
+  # RTP playout-delay extension min=max=0: subscribers decode each frame as soon as it is complete instead of
+  # holding it ~70-200 ms in WebRTC's adaptive jitter buffer (inflated by PLI keyframes, 7x a P-frame). Analyzers
+  # (Python SDK) want the freshest frame. The browser console declines the extension (frontend
+  # playout-delay.js) to keep smooth playback. Any max > 0 becomes a fixed min=max delay (LiveKit raises min to
+  # 10 x RTP jitter, capped at max).
+  playout_delay:
+    enabled: true
+    min: 0
+    max: 0
   enabled_codecs:
     - mime: video/h264
       fmtp_line: level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42001f

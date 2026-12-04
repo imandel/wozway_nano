@@ -2,6 +2,7 @@ import { Room, RoomEvent, Track, ConnectionState, createLocalAudioTrack, setLogL
 import { createPackedViewer, bindProjectionControls, projectionControls } from './packed-viewer.js';
 import { previewDeviceState } from './preview-calibration.js';
 import { createHoldToTalk, bindHoldToTalk } from './hold-to-talk.js';
+import { declinePlayoutDelay } from './playout-delay.js';
 
 // Do not let SDK transport diagnostics write credential-bearing URLs to the console.
 setLogLevel('silent');
@@ -43,7 +44,9 @@ export function previewMessage({ key, connected, phonePresent, age, hidden = fal
 }
 export const monitorOnly = (search = globalThis.location?.search ?? '') => new URLSearchParams(search).get('monitor') === '1';
 
-export function createLiveViewer({ root, auxiliaryRoot = root, video, stream = 'live/stream', RoomClass = Room, acquireMicrophone = createLocalAudioTrack, renderer = createPackedViewer, monitor = monitorOnly() }) {
+export function createLiveViewer({ root, auxiliaryRoot = root, video, stream = 'live/stream', RoomClass = Room, acquireMicrophone = createLocalAudioTrack, renderer = createPackedViewer, monitor = monitorOnly(), lowLatencyPlayout = false }) {
+    // The rig asks every subscriber for zero playout delay (analyzers); a person watching wants smooth video.
+    if (!lowLatencyPlayout) declinePlayoutDelay();
     // Disposal can run after the page is gone; never throw while tearing down.
     const tabHidden = () => typeof document !== 'undefined' && document.hidden === true;
     const el = id => root.querySelector(`#${id}`) || auxiliaryRoot.querySelector(`#${id}`);
