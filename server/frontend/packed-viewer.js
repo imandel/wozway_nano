@@ -1,4 +1,5 @@
-import { DEFAULT_CALIBRATION, radians, rotationMatrix, composeRotations, rotationAngles, wrapDegrees, VIEW_PRESETS, projectionPanes, transformRay, slerpRotation } from './projection-math.js';
+import { DEFAULT_CALIBRATION, radians, rotationMatrix, composeRotations, rotationAngles, wrapDegrees, VIEW_PRESETS, projectionPanes, transformRay, slerpRotation, projectToPane } from './projection-math.js';
+import { STAMP_COLUMNS, STAMP_ROWS, stampPitches, decodeStampBlocks } from './frame-stamp.js';
 
 import { normalizeCameraUp, cameraLevelBasis } from './camera-up.js';
 import { previewOptics } from './preview-calibration.js';
@@ -45,8 +46,21 @@ void main(){
  gl_FragColor=texture2D(source,sampleUV);
 }`;
 
+// Frame stamp (docs/frame-stamp.md): one fragment per block of the 8×6 corner grid, averaging 4×4 bilinear
+// taps over the block's central half of the texture already uploaded for this frame. 192 bytes read back.
+export const STAMP_FRAGMENT_SHADER = `precision highp float;
+uniform sampler2D source; uniform vec2 block;
+void main(){
+ vec2 cell=floor(gl_FragCoord.xy);
+ vec2 centre=vec2((cell.x+.5)*block.x,1.-(cell.y+.5)*block.y);
+ vec4 sum=vec4(0.);
+ for(int i=0;i<4;i++)for(int j=0;j<4;j++)sum+=texture2D(source,centre+(vec2(float(i),float(j))-1.5)*block*.125);
+ gl_FragColor=sum/16.;
+}`;
+
 // One decoded source; no second video element, canvas copy, CPU projection or animation timer.
-export function createPackedViewer(video, canvas, { onFrame = () => {}, onError = () => {}, now = () => performance.now() } = {}) {
+// `overlay` (optional): { wantsStamp(), frame(stamp|null), draw(projector|null) } — see analysis-overlay.js.
+export function createPackedViewer(video, canvas, { onFrame = () => {}, onError = () => {}, now = () => performance.now(), overlay = null } = {}) {
     const gl = canvas.getContext('webgl', { alpha: false, antialias: false, preserveDrawingBuffer: false });
     if (!gl) throw new Error('WebGL unavailable');
     const shaders = [];
@@ -57,7 +71,7 @@ export function createPackedViewer(video, canvas, { onFrame = () => {}, onError 
     }
     const program = gl.createProgram();
     gl.attachShader(program, shader(gl.VERTEX_SHADER, VERTEX_SHADER));
-    gl.attachShader(program, shader(gl.FRAGMENT_SHADER, FRAGMENT_SHADER)); gl.linkProgram(program);
+    gl.attachShader(program, shader(gl.FRAGMENT_SHADER, FRAGMENT_SHADER)); gl.bindAttribLocation(program, 0, 'position'); gl.linkProgram(program);
     if (!gl.getProgramParameter(program, gl.LINK_STATUS)) throw new Error('Projection unavailable');
     gl.useProgram(program);
     const buffer = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, buffer);
@@ -125,7 +139,73 @@ export function createPackedViewer(video, canvas, { onFrame = () => {}, onError 
         for (const key of ['yaw','pitch','roll']) if (Number.isFinite(value[key])) heading[key] = key === 'pitch' ? Math.max(-90, Math.min(90, value[key])) : wrapDegrees(value[key]);
         manualAlignmentChanged();
     }
-    let disposed = false, callback = null, uploaded = false, dirty = true, drag = null, failed = false;
+    let disposed = false, callback = null, uploaded = false, dirty = true, drag = null, failed = false, pixelRatio = 1;
+    // Stamp pass: built on first use, disabled for good if the GPU refuses any part of it.
+    let stamp = null;
+    const stampPixels = new Uint8Array(STAMP_COLUMNS * STAMP_ROWS * 4), stampValues = new Array(STAMP_COLUMNS * STAMP_ROWS).fill(0);
+    function stampPass() {
+        if (stamp) return stamp.ok ? stamp : null;
+        stamp = { ok: false };
+        try {
+            const p = gl.createProgram(), s = gl.createShader(gl.FRAGMENT_SHADER), v = gl.createShader(gl.VERTEX_SHADER);
+            Object.assign(stamp, { program: p, shaders: [s, v] });
+            gl.shaderSource(v, VERTEX_SHADER); gl.compileShader(v); gl.shaderSource(s, STAMP_FRAGMENT_SHADER); gl.compileShader(s);
+            if (!gl.getShaderParameter(v, gl.COMPILE_STATUS) || !gl.getShaderParameter(s, gl.COMPILE_STATUS)) return null;
+            gl.attachShader(p, v); gl.attachShader(p, s); gl.bindAttribLocation(p, 0, 'position'); gl.linkProgram(p);
+            if (!gl.getProgramParameter(p, gl.LINK_STATUS)) return null;
+            stamp.target = gl.createTexture(); gl.bindTexture(gl.TEXTURE_2D, stamp.target);
+            gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, STAMP_COLUMNS, STAMP_ROWS, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+            stamp.framebuffer = gl.createFramebuffer(); gl.bindFramebuffer(gl.FRAMEBUFFER, stamp.framebuffer);
+            gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, stamp.target, 0);
+            stamp.ok = gl.checkFramebufferStatus(gl.FRAMEBUFFER) === gl.FRAMEBUFFER_COMPLETE;
+            stamp.source = gl.getUniformLocation(p, 'source'); stamp.block = gl.getUniformLocation(p, 'block');
+        } catch { stamp.ok = false; }
+        finally { gl.bindFramebuffer(gl.FRAMEBUFFER, null); gl.bindTexture(gl.TEXTURE_2D, texture); gl.useProgram(program); }
+        return stamp.ok ? stamp : null;
+    }
+    /** The stamp of the frame just uploaded, or null (none, unreadable, or no GPU support). */
+    function readStampAt(pass, pitch) {
+        try {
+            gl.useProgram(pass.program); gl.bindFramebuffer(gl.FRAMEBUFFER, pass.framebuffer);
+            gl.viewport(0, 0, STAMP_COLUMNS, STAMP_ROWS);
+            gl.uniform1i(pass.source, 0); gl.uniform2f(pass.block, pitch / video.videoWidth, pitch / video.videoHeight);
+            gl.drawArrays(gl.TRIANGLES, 0, 6);
+            gl.readPixels(0, 0, STAMP_COLUMNS, STAMP_ROWS, gl.RGBA, gl.UNSIGNED_BYTE, stampPixels);
+        } catch { return null; }
+        finally { gl.bindFramebuffer(gl.FRAMEBUFFER, null); gl.useProgram(program); }
+        // readPixels row 0 is the framebuffer's bottom, which the shader made the sync row.
+        for (let i = 0; i < stampValues.length; i++) stampValues[i] = (77 * stampPixels[4*i] + 150 * stampPixels[4*i+1] + 29 * stampPixels[4*i+2] + 128) >> 8;
+        return decodeStampBlocks(stampValues, 1);
+    }
+    let exactPitchFirst = false; // a downscaled Full stream reads at H/60; try what worked last time first
+    function readStamp() {
+        const pitches = stampPitches(video.videoHeight), pass = pitches.length ? stampPass() : null;
+        if (!pass || !video.videoWidth) return null;
+        if (exactPitchFirst && pitches.length > 1) pitches.reverse();
+        for (const pitch of pitches) {
+            const value = readStampAt(pass, pitch);
+            if (value !== null) { exactPitchFirst = pitch !== Math.round(pitch); return value; }
+        }
+        return null;
+    }
+    // What the overlay needs to put a direction where the shader shows it; rebuilt per draw.
+    function projector(mount, drawn) {
+        const geometry = state.lensLeft && state.lensRight ? [state.lensLeft, state.lensRight] : null;
+        const calibration = { lensFov: state.lensFov, swap: state.swap, mirror: state.mirror, rotation: state.rotation };
+        const sourceAspect = (video.videoWidth || 2) / (video.videoHeight || 1);
+        return { width: canvas.width, height: canvas.height, pixelRatio, mode: state.mode,
+            panes: drawn.map(({ pane, look, fov }) => {
+                const view = { mount, look, fov, calibration, geometry, sourceAspect, canvasHeight: canvas.height };
+                return { kind: pane.kind, x: pane.x, y: canvas.height - pane.y - pane.height, width: pane.width, height: pane.height,
+                    project: (direction, out) => projectToPane(direction, pane, view, out) };
+            }) };
+    }
+    function drawOverlay(value) {
+        // An analyzer's drawing must never take the camera view down with it.
+        try { overlay?.draw(value); } catch (e) { console.error('Analysis overlay failed:', e); }
+    }
     const events = new AbortController();
     const listen = (target, name, fn, options = {}) => target.addEventListener(name, fn, { ...options, signal: events.signal });
     function draw() {
@@ -133,8 +213,10 @@ export function createPackedViewer(video, canvas, { onFrame = () => {}, onError 
         if (dirty && video.readyState >= 2 && video.videoWidth) {
             try { gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, video); uploaded = true; dirty = false; }
             catch { failed = true; onError('Video texture unavailable. Check browser GPU and source permissions.'); return; }
+            // undefined: a new frame whose stamp was not read (nothing to match it against).
+            if (overlay) overlay.frame(overlay.wantsStamp() ? readStamp() : undefined);
         }
-        if (!uploaded) { gl.clearColor(.035, .045, .04, 1); gl.clear(gl.COLOR_BUFFER_BIT); return; }
+        if (!uploaded) { gl.clearColor(.035, .045, .04, 1); gl.clear(gl.COLOR_BUFFER_BIT); drawOverlay(null); return; }
         gl.viewport(0, 0, canvas.width, canvas.height);
         gl.clearColor(.035, .045, .04, 1); gl.clear(gl.COLOR_BUFFER_BIT);
         gl.uniform1i(locations.source, 0);
@@ -148,10 +230,12 @@ export function createPackedViewer(video, canvas, { onFrame = () => {}, onError 
         gl.uniformMatrix3fv(locations.mount, false, mount);
         for (const [key, value] of Object.entries({ lensFov: radians(state.lensFov), swapLens: +state.swap, mirrorLens: +state.mirror, rotation: radians(state.rotation) })) gl.uniform1f(locations[key], value);
         // Both uses two viewports of ONE texture, not two video decoders or another upload.
+        const drawn = [];
         for (const pane of projectionPanes(state.mode, canvas.width, canvas.height)) {
             if (pane.width < 1 || pane.height < 1) continue;
             const preset = views[pane.kind];
             const look = preset ? rotationMatrix(preset.yaw, preset.pitch) : rotationMatrix(state.yaw, state.pitch);
+            if (overlay) drawn.push({ pane, look, fov: preset?.fov ?? state.fov });
             const centre = transformRay(mount, transformRay(look, [0, 0, 1]));
             gl.viewport(pane.x, pane.y, pane.width, pane.height);
             gl.uniform2f(locations.viewport, pane.width, pane.height);
@@ -161,12 +245,14 @@ export function createPackedViewer(video, canvas, { onFrame = () => {}, onError 
             gl.uniform1f(locations.fov, radians(preset?.fov ?? state.fov));
             gl.drawArrays(gl.TRIANGLES, 0, 6);
         }
+        if (overlay) drawOverlay(projector(mount, drawn));
     }
     function resize() {
         const box = canvas.getBoundingClientRect(), dpr = Math.min(window.devicePixelRatio || 1, 2);
         // Also cap total dimension on very large displays.
         const scale = Math.min(dpr, 2560 / Math.max(box.width, box.height, 1));
-        canvas.width = Math.max(1, Math.round(box.width * scale)); canvas.height = Math.max(1, Math.round(box.height * scale)); draw();
+        canvas.width = Math.max(1, Math.round(box.width * scale)); canvas.height = Math.max(1, Math.round(box.height * scale));
+        pixelRatio = box.width > 0 ? canvas.width / box.width : 1; draw();
     }
     function frame(now, metadata) {
         callback = null; if (disposed) return;
@@ -292,7 +378,10 @@ export function createPackedViewer(video, canvas, { onFrame = () => {}, onError 
             if (typeof value.mirror === 'boolean') state.mirror = value.mirror;
             draw();
         },
-        dispose() { disposed = true; subscribers.clear(); cancel(); events.abort(); observer.disconnect(); gl.deleteTexture(texture); gl.deleteBuffer(buffer); gl.deleteProgram(program); shaders.forEach(s => gl.deleteShader(s)); },
+        dispose() {
+            disposed = true; subscribers.clear(); cancel(); events.abort(); observer.disconnect(); gl.deleteTexture(texture); gl.deleteBuffer(buffer); gl.deleteProgram(program); shaders.forEach(s => gl.deleteShader(s));
+            if (stamp?.program) { gl.deleteProgram(stamp.program); stamp.shaders.forEach(s => gl.deleteShader(s)); if (stamp.target) gl.deleteTexture(stamp.target); if (stamp.framebuffer) gl.deleteFramebuffer(stamp.framebuffer); }
+        },
     };
 }
 

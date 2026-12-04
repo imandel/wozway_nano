@@ -193,6 +193,7 @@ function handleServerMessage(msg) {
     switch (msg.type) {
         case 'management_result':
         case 'diagnostics':
+        case 'analysis': // drawn by the live viewer
             break;
         case 'connection_established':
             console.log('Connected to server as wizard, ID:', msg.connectionId);

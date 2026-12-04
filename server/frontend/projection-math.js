@@ -141,3 +141,77 @@ export function slerpRotation(a, b, t) {
     const wa = Math.sin((1 - t) * angle) / sin, wb = Math.sin(t * angle) / sin;
     return matrixFrom(qa.map((v, i) => wa * v + wb * qb[i]));
 }
+
+// ---------------------------------------------------------------------------------------------
+// Directions for analysis overlays (docs/frame-stamp.md §3): [yaw, pitch] in degrees in the
+// camera frame used above (x right, y up, z = front lens axis; yaw 0/pitch 0 = front, yaw 180 = back).
+// Must match wizbots/wozway.py (pixel_to_direction / direction_to_pixel).
+
+/** Unit vector for [yaw, pitch] degrees; same convention as rotationMatrix(yaw, pitch) applied to +z. */
+export function directionFromAngles(yaw, pitch, out = [0, 0, 0]) {
+    const q = radians(yaw), p = radians(pitch), cp = Math.cos(p);
+    out[0] = cp * Math.sin(q); out[1] = Math.sin(p); out[2] = cp * Math.cos(q);
+    return out;
+}
+export function anglesFromDirection([x, y, z]) {
+    const n = Math.hypot(x, y, z) || 1;
+    return [Math.atan2(x, z) * 180 / Math.PI, Math.asin(Math.max(-1, Math.min(1, y / n))) * 180 / Math.PI];
+}
+/** m^T · v: the inverse of transformRay for a rotation. */
+export function inverseTransformRay(m, [x, y, z], out = [0, 0, 0]) {
+    out[0] = m[0]*x+m[1]*y+m[2]*z; out[1] = m[3]*x+m[4]*y+m[5]*z; out[2] = m[6]*x+m[7]*y+m[8]*z;
+    return out;
+}
+/**
+ * Inverse of directionToPackedUV: packed UV (origin bottom-left) → unit camera-frame direction, or null
+ * outside both lens circles. The point belongs to the lens whose circle it is nearest the centre of.
+ */
+export function packedUVToDirection(u, v, calibration = DEFAULT_CALIBRATION, geometry = null, sourceAspect = 2) {
+    const c = { ...DEFAULT_CALIBRATION, ...calibration };
+    let best = null;
+    for (const right of [false, true]) {
+        const lens = geometry?.[right ? 1 : 0] ?? { cx: right ? .75 : .25, cy: .5, radius: .25 };
+        let lu = (u - lens.cx) / lens.radius, lv = (v - lens.cy) / (lens.radius * sourceAspect);
+        const radius = Math.hypot(lu, lv);
+        if (radius <= 1 && (!best || radius < best.radius)) best = { right, lu, lv, radius };
+    }
+    if (!best) return null;
+    const r = radians(c.rotation);
+    // Undo rotation, then mirror (forward order: mirror, then rotate).
+    let lu = best.lu * Math.cos(r) + best.lv * Math.sin(r);
+    const lv = -best.lu * Math.sin(r) + best.lv * Math.cos(r);
+    if (c.mirror) lu = -lu;
+    const rear = best.right !== c.swap, theta = best.radius * radians(c.lensFov / 2), s = Math.sin(theta);
+    if (best.radius < 1e-12) return [0, 0, rear ? -1 : 1];
+    return [(rear ? -lu : lu) / best.radius * s, lv / best.radius * s, (rear ? -1 : 1) * Math.cos(theta)];
+}
+
+/**
+ * Where camera-frame direction `d` appears on the projection canvas, in backing pixels with the origin at
+ * the TOP-left (canvas 2D convention), or null when it is behind the view / outside the lens model.
+ * `pane` is a projectionPanes() entry (GL viewport, origin bottom-left). `view` carries what the shader
+ * used for that pane: mount, look (column-major), fov (degrees), calibration, geometry, sourceAspect,
+ * canvasHeight. Same math as FRAGMENT_SHADER, inverted.
+ */
+export function projectToPane(d, pane, view, out = [0, 0]) {
+    let uvx, uvy;
+    if (pane.kind === 'raw') {
+        const p = directionToPackedUV(d, view.calibration, view.geometry, view.sourceAspect);
+        if (!p.valid) return null;
+        const scale = (pane.width / pane.height) / view.sourceAspect;
+        uvx = (p.u - .5) / Math.max(scale, 1) + .5;
+        uvy = (p.v - .5) / Math.max(1 / scale, 1) + .5;
+    } else {
+        const m = view.mount, l = view.look, x = d[0], y = d[1], z = d[2];
+        // ray = look^T · mount^T · d
+        const a = m[0]*x+m[1]*y+m[2]*z, b = m[3]*x+m[4]*y+m[5]*z, c = m[6]*x+m[7]*y+m[8]*z;
+        const rx = l[0]*a+l[1]*b+l[2]*c, ry = l[3]*a+l[4]*b+l[5]*c, rz = l[6]*a+l[7]*b+l[8]*c;
+        if (!(rz > 1e-3 * Math.hypot(rx, ry, rz))) return null;
+        const t = Math.tan(radians(view.fov) / 2);
+        uvx = (rx / rz / t + 1) / 2;
+        uvy = (ry / rz / (t * pane.height / pane.width) + 1) / 2;
+    }
+    out[0] = pane.x + uvx * pane.width;
+    out[1] = view.canvasHeight - (pane.y + uvy * pane.height);
+    return out;
+}

@@ -50,7 +50,9 @@ export type LogEntryType =
   | 'preview_calibration'
   | 'camera_up'
   | 'device_management'
-  | 'session_mode';
+  | 'session_mode'
+  | 'analysis'
+  | 'analysis_source';
 
 /** Base fields present on every log entry */
 interface LogEntryBase {
@@ -107,8 +109,14 @@ export interface SessionEndEntry extends LogEntryBase {
   reason: string;
 }
 
+/** Analyzer result as logged (docs/frame-stamp.md §3). */
+export interface AnalysisLogEntry extends LogEntryBase, Omit<AnalysisMessage, 'type'> {
+  type: 'analysis';
+}
+
 export type LogEntry =
-  | { type: 'preview_capture' | 'device_management' | 'camera_status' | 'preview_calibration' | 'camera_up' | 'session_mode'; server_timestamp: number; [key: string]: any }
+  | AnalysisLogEntry
+  | { type: 'preview_capture' | 'device_management' | 'camera_status' | 'preview_calibration' | 'camera_up' | 'session_mode' | 'analysis_source'; server_timestamp: number; [key: string]: any }
   | SessionEndEntry
   | SessionHeaderEntry
   | SensorLogEntry
@@ -184,6 +192,34 @@ export interface SpeechEvent {
   event: 'started' | 'done' | 'error';
   text: string;
   timestamp: number;              // Phone clock
+}
+
+// =============================================================================
+// ANALYSIS (from an analyzer's wizard connection to the other wizards; docs/frame-stamp.md)
+// =============================================================================
+
+/** [yaw, pitch] in degrees, camera frame of frontend/projection-math.js (yaw 0 = front lens axis). */
+export type Direction = [number, number];
+
+export type AnalysisShape =
+  | { points: Direction[]; color?: string; size?: number }   // 1–64 directions; size 1–20
+  | { line: Direction[]; color?: string; width?: number }    // 2–64 directions; width 1–10
+  | { label: string; at: Direction; color?: string };        // label ≤ 80 characters
+
+export interface AnalysisMessage {
+  type: 'analysis';
+  source: string;                 // ^[a-z0-9][a-z0-9._-]{0,39}$
+  kind: 'frame' | 'event';
+  name?: string;                  // events: what happened (e.g. "picked_up"); same pattern as source
+  frame: number | null;           // stamp of the analyzed frame (uint32), null when it had none
+  at: number;                     // analyzer epoch ms when the result was produced
+  shapes: AnalysisShape[];        // ≤ 64
+  data?: Record<string, unknown>; // ≤ 8 KB serialized; logged and relayed, not drawn
+}
+
+/** As relayed to the other wizard connections. */
+export interface AnalysisRelayMessage extends AnalysisMessage {
+  server_timestamp: number;
 }
 
 // =============================================================================

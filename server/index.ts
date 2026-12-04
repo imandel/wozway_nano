@@ -25,7 +25,7 @@ import type {
     SpeechEvent,
 } from './types';
 import { mkdir, exists, readdir, readFile } from 'fs/promises';
-import { Sessions, appendSessionLog } from './sessions';
+import { Sessions, appendSessionLog, appendAnalysisLog } from './sessions';
 import { archiveConfigMessage, r2FromEnv } from './r2-archive';
 import { DiagnosticsLog } from './diagnostics';
 import { SessionPurpose, validPurpose } from './session-purpose';
@@ -33,7 +33,7 @@ import { importsFromEnv } from './r2-imports';
 import { mirrorPreviews, previewKey, pruneLocalPreviews } from './r2-previews';
 import { StateBackup, backupRootsFromEnv } from './r2-backup';
 import { RigLifecycle } from './rig-lifecycle';
-import { validCommandAction, validateCommand, validateDeviceState, validateSensorData, validateSpeechEvent, validStreamId } from './validation';
+import { ANALYSIS_LIMITS, rateLimiter, validCommandAction, validateAnalysis, validateCommand, validateDeviceState, validateSensorData, validateSpeechEvent, validStreamId } from './validation';
 import { join, resolve } from 'path';
 
 // =============================================================================
@@ -491,7 +491,38 @@ async function handleDeviceMessage(ws: any, connInfo: ConnectionInfo, data: any)
     sendMessage(ws, { type: 'error', message: 'Invalid device message', timestamp: Date.now() });
 }
 
-function handleWizardMessage(ws: any, connInfo: ConnectionInfo, data: any): void {
+// Analysis (docs/frame-stamp.md §3): per-connection rate limit, at most one error reply per second.
+const analysisLimits = new WeakMap<any, { allow: () => boolean; dropped: number; lastErrorAt: number }>();
+/** A console falling behind loses analysis frames, not its control connection (backpressure closes it). */
+const ANALYSIS_RELAY_BACKLOG = 256 * 1024;
+function handleAnalysis(ws: any, connInfo: ConnectionInfo, data: any, bytes: number): void {
+    let limit = analysisLimits.get(ws);
+    if (!limit) analysisLimits.set(ws, limit = { allow: rateLimiter(ANALYSIS_LIMITS.perSecond), dropped: 0, lastErrorAt: 0 });
+    const complain = (message: string) => {
+        const now = Date.now();
+        if (now - limit!.lastErrorAt < 1000) return;
+        limit!.lastErrorAt = now;
+        sendMessage(ws, { type: 'error', message, timestamp: now });
+    };
+    if (!limit.allow()) {
+        limit.dropped++;
+        complain(`Analysis rate limit: ${ANALYSIS_LIMITS.perSecond} messages/s per connection; ${limit.dropped} dropped`);
+        return;
+    }
+    const result = validateAnalysis(data, bytes);
+    if (!result.ok) { complain(`Invalid analysis: ${result.error}`); return; }
+    const serverTimestamp = Date.now(), relay = JSON.stringify({ ...result.message, server_timestamp: serverTimestamp });
+    for (const other of wizardConnections.get(connInfo.streamId) ?? []) {
+        if (other === ws) continue;
+        try { if ((other.getBufferedAmount?.() ?? 0) <= ANALYSIS_RELAY_BACKLOG) other.send(relay); }
+        catch (error) { console.error('Failed to relay analysis:', error); }
+    }
+    const session = streamSessions.get(connInfo.streamId);
+    if (session) void appendAnalysisLog(session, { ...result.message, type: 'analysis', server_timestamp: serverTimestamp,
+        data: result.message.data ?? null } as LogEntry & { source: string }).catch(error => console.error('Analysis log write failed:', error));
+}
+
+function handleWizardMessage(ws: any, connInfo: ConnectionInfo, data: any, bytes = 0): void {
     const { streamId } = connInfo;
 
     // Ping
@@ -500,6 +531,10 @@ function handleWizardMessage(ws: any, connInfo: ConnectionInfo, data: any): void
         lastHeartbeat.set(ws, Date.now());
         return;
     }
+    // WizBots answer the server's heartbeat pings (wizbots/wozway.py); that is not an invalid command.
+    if (data.type === 'pong') { lastHeartbeat.set(ws, Date.now()); return; }
+
+    if (data.type === 'analysis' && sharedSecret) { handleAnalysis(ws, connInfo, data, bytes); return; }
 
     if (data.type === 'session_purpose' && sharedSecret && validPurpose(data.purpose)) {
         // Declare only. The label is written against a session the device reports, so a console
@@ -867,7 +902,7 @@ const server = Bun.serve<WebSocketData, {}>({
             if (connInfo.type === 'device') {
                 await handleDeviceMessage(ws, connInfo, data);
             } else {
-                handleWizardMessage(ws, connInfo, data);
+                handleWizardMessage(ws, connInfo, data, typeof message === 'string' ? Buffer.byteLength(message) : message.byteLength);
             }
         },
 

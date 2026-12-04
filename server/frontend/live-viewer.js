@@ -3,6 +3,7 @@ import { createPackedViewer, bindProjectionControls, projectionControls } from '
 import { previewDeviceState } from './preview-calibration.js';
 import { createHoldToTalk, bindHoldToTalk } from './hold-to-talk.js';
 import { declinePlayoutDelay } from './playout-delay.js';
+import { createAnalysisOverlay } from './analysis-overlay.js';
 
 // Do not let SDK transport diagnostics write credential-bearing URLs to the console.
 setLogLevel('silent');
@@ -62,6 +63,8 @@ export function createLiveViewer({ root, auxiliaryRoot = root, video, stream = '
     const canTalk = (ignoreHidden = false) => !!room && room.state === ConnectionState.Connected && mediaReady && phonePresent &&
         room.remoteParticipants?.has('phone') === true && (ignoreHidden || !tabHidden()) && !disposed;
     let projection = null, unbindProjection = () => {}, retirement = Promise.resolve(), connectionPending = null;
+    // Analyzer results (type "analysis" on the control socket) drawn over the projection; see docs/frame-stamp.md.
+    let overlay = null;
     const audios = new Map(), events = new AbortController();
     let previewState = null, previewReceivedAt = -Infinity, selectedVideoId = null, appliedOptics = '', appliedUp = '';
     function syncPreviewCalibration() {
@@ -204,7 +207,8 @@ export function createLiveViewer({ root, auxiliaryRoot = root, video, stream = '
     function setupProjection() {
         if (projection) return;
         try {
-            projection = renderer(video, el('projection'), { onFrame: () => {
+            overlay ??= createAnalysisOverlay({ canvas: el('projection') });
+            projection = renderer(video, el('projection'), { overlay, onFrame: () => {
                 if (!selectedVideo || room?.state !== ConnectionState.Connected) return;
                 lastFrame = performance.now(); if (frameCount++ === 0) status('Live video');
                 if (el('message')?.textContent) paintPresence();
@@ -250,7 +254,7 @@ export function createLiveViewer({ root, auxiliaryRoot = root, video, stream = '
         const receiveNode = el('viewer-receive');
         if (receiveNode) { receiveNode.textContent = ''; receiveNode.dataset.fault = ''; }
         if (selectedVideo) { selectedVideo.detach(video); selectedVideo = null; }
-        selectVideoIdentity(null);
+        selectVideoIdentity(null); overlay?.clear();
         video.pause(); video.srcObject = null; video.removeAttribute('src'); video.load();
         audios.forEach((audio, track) => { track.detach(audio); audio.pause(); audio.srcObject = null; audio.remove(); }); audios.clear();
         lastFrame = null; frameCount = 0; audioBytes = 0;
@@ -391,7 +395,7 @@ export function createLiveViewer({ root, auxiliaryRoot = root, video, stream = '
         syncPreviewCalibration();
         paintPresence();
         const age = lastFrame === null ? null : (performance.now() - lastFrame) / 1000;
-        el('viewer-stats').textContent = `${video.videoWidth}×${video.videoHeight} · ${frameCount} frames · ${tabHidden() ? 'rendering paused (tab hidden)' : age === null ? 'no video' : `${age >= 2 ? 'STALE ' : ''}${age.toFixed(1)}s`} · audio ${audios.size} trk / ${audioBytes} B`;
+        el('viewer-stats').textContent = `${video.videoWidth}×${video.videoHeight} · ${frameCount} frames · ${tabHidden() ? 'rendering paused (tab hidden)' : age === null ? 'no video' : `${age >= 2 ? 'STALE ' : ''}${age.toFixed(1)}s`} · audio ${audios.size} trk / ${audioBytes} B${overlay && frameCount ? ` · ${overlay.diagnostics()}` : ''}`;
         el('audio-route').textContent = `Mic selected: ${audioRoute} · output: system`;
         if (!activeRoom || statsPending) return;
         statsPending = true;
@@ -407,6 +411,7 @@ export function createLiveViewer({ root, auxiliaryRoot = root, video, stream = '
         // The quick remote closes its video check without touching the phone's SD session.
         leave: () => leave(),
         updateDevice(message) {
+            if (message.type === 'analysis') { overlay?.receive(message); return; }
             const d = message.type === 'state_snapshot' ? message.deviceState : message;
             if (d?.type === 'device_state') audioRoute = String(d.micRoute || 'not reported').slice(0, 160);
             if (!['device_state','state_snapshot','device_connected','device_disconnected','control_disconnected'].includes(message.type)) return;
@@ -417,6 +422,6 @@ export function createLiveViewer({ root, auxiliaryRoot = root, video, stream = '
             syncPreviewCalibration();
         },
         pauseTalk: () => talk.halt(),
-        dispose() { disposed = true; void leave(); clearInterval(stats); events.abort(); unbindTalk(); unbindProjection(); projection?.dispose(); },
+        dispose() { disposed = true; void leave(); clearInterval(stats); events.abort(); unbindTalk(); unbindProjection(); projection?.dispose(); overlay?.dispose(); },
     };
 }

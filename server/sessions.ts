@@ -103,3 +103,30 @@ export class Sessions {
             .catch(error => console.error('Session finalization log failed:', error));
     }
 }
+
+const analysisQueues = new WeakMap<StreamSession, { tail: Promise<void>; bytes: number; sources: Set<string> }>();
+/** `<session>_analysis.jsonl`, beside the events log (docs/frame-stamp.md §3). */
+export const analysisLogPath = (session: StreamSession) => session.logFilePath.replace(/_events\.jsonl$/, '_analysis.jsonl');
+
+/**
+ * Analysis results go to their own file: at 30 per second they would swamp the events log (~108k lines/hour, past the
+ * playback timeline's cap). The events log gets one `analysis_source` line the first time each source appears, so a
+ * reader knows the file exists. Serialized per session, bounded like the events log; failures stay observable.
+ */
+export function appendAnalysisLog(session: StreamSession, entry: LogEntry & { source: string }): Promise<void> {
+    const state = analysisQueues.get(session) ?? { tail: Promise.resolve(), bytes: 0, sources: new Set<string>() };
+    analysisQueues.set(session, state);
+    const line = JSON.stringify(entry) + '\n', bytes = Buffer.byteLength(line);
+    if (state.bytes + bytes > MAX_QUEUED_BYTES) return Promise.reject(Error('Analysis log queue full; result not persisted'));
+    state.bytes += bytes;
+    const first = !state.sources.has(entry.source);
+    if (first) state.sources.add(entry.source);
+    const operation = state.tail.then(async () => {
+        if (first) await appendSessionLog(session, { type: 'analysis_source', server_timestamp: entry.server_timestamp,
+            source: entry.source, file: analysisLogPath(session).split('/').pop() } as LogEntry);
+        await mkdir(resolve(analysisLogPath(session), '..'), { recursive: true });
+        await appendFile(analysisLogPath(session), line);
+    });
+    state.tail = operation.catch(() => {}).finally(() => { state.bytes -= bytes; });
+    return operation;
+}

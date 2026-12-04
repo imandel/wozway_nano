@@ -25,7 +25,7 @@ export interface RestoreReport { restored: string[]; unchanged: string[]; confli
 
 const UUID = '[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}';
 /** `<stream dir>/<session>_events.jsonl` and `diagnostics/<ring>.jsonl`, both under the recordings root. */
-export const LOG_FILE = new RegExp(`^(?:[A-Za-z0-9_.-]{1,200}/[A-Za-z0-9_-]{1,100}_events\\.jsonl|diagnostics/${UUID}\\.jsonl)$`);
+export const LOG_FILE = new RegExp(`^(?:[A-Za-z0-9_.-]{1,200}/[A-Za-z0-9_-]{1,100}_(?:events|analysis)\\.jsonl|diagnostics/${UUID}\\.jsonl)$`);
 export const STATE_FILE: Record<RootName, RegExp> = {
     recordings: /^(session-purpose|viewer-faults|offline-previews)\.json$/,
     previews: /^journal\.json$/,

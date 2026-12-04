@@ -49,6 +49,15 @@ Camera-level reports travel in `device_state.cameraUp`, with exact video SID/pub
 
 Canvas backing size cannot affect CSS layout. Saved stage is 16:9; live retains the dense desktop grid. Both draws two viewports of one texture, not another decoder/upload. Presets prefer their center's lens through the approximate overlap, then fall back outside its support; seams/parallax remain unstitched. No extra mode or person detector was added.
 
+### Analysis overlay
+
+Analyzers (WizBots) send `analysis` results over their wizard socket; the console draws them over every view
+(Raw, Front, Back, Both, Sphere) with the current mount, look and FoV, from [`analysis-overlay.js`](analysis-overlay.js).
+The phone stamps each frame with an ID in its top-left corner; the viewer reads it on the GPU from the texture it
+already uploads (one 8×6 pass, 192 bytes read back) and draws each source's result for the displayed frame, or
+up to 200 ms before it. A status line per source, bottom-left, says matched or not and how old. No extra render
+loop: the overlay redraws with the projection. Format and rules: [docs/frame-stamp.md](../../docs/frame-stamp.md).
+
 ### SDK calibration and provenance
 
 The source is **`device_state.calibration` from SDK preview callbacks**, not separately queried `camera_status.calibration.mediaOffset`. Android retains V1/V2/V3/V6 offsets, state/type, crop fields, stabilization offset and reported preview dimensions/FPS. These are bounded raw reports, not decoded-frame measurements. Oversized strings are omitted, never silently truncated into a different offset. It also reports the LiveKit video track SID.

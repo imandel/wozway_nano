@@ -201,3 +201,10 @@ test('with no archived journal, restore rebuilds the recording index from per-re
     expect((await replacement.backup.run()).uploaded).toBeGreaterThanOrEqual(1);
     expect(keys(b, 'wozway/state/previews/journal.json/')).toHaveLength(1);
 });
+
+test('analysis logs are backed up and restorable like event logs', async () => {
+    const { LOG_FILE } = await import('./r2-backup');
+    expect(LOG_FILE.test('live_stream/2026-12-03T22-01-30-848Z-3a3d02a2_analysis.jsonl')).toBe(true);
+    expect(LOG_FILE.test('live_stream/2026-12-03T22-01-30-848Z-3a3d02a2_events.jsonl')).toBe(true);
+    expect(LOG_FILE.test('live_stream/2026-12-03T22-01-30-848Z-3a3d02a2_other.jsonl')).toBe(false);
+});
