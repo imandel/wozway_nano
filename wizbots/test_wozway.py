@@ -5,9 +5,14 @@
 """Offline tests: uv run wizbots/test_wozway.py (no server/phone/speech)."""
 import asyncio
 import json
+import math
 import os
+import shutil
+import subprocess
+import tempfile
 import time
 import unittest
+from pathlib import Path
 from types import SimpleNamespace as NS
 from typing import ClassVar
 from unittest.mock import AsyncMock, patch
@@ -21,6 +26,14 @@ from wozway import (
     _NoRedirectConnect,
     _parse_server,
     _video_bgr,
+    crc8,
+    decode_stamp_blocks,
+    direction_to_pixel,
+    draw_frame_stamp,
+    pixel_to_direction,
+    read_frame_stamp,
+    stamp_block_size,
+    stamp_delta,
 )
 
 END = object()
@@ -173,6 +186,149 @@ class URLTests(unittest.TestCase):
         self.assertIn("loud", analyze(frame, 0.5))
 
 
+# ---------------------------------------------------------------------------------------------
+# Frame stamps and directions (docs/frame-stamp.md), consistent with server/frontend/frame-stamp.js
+# and projection-math.js.
+
+STAMPS = (0, 0x12345678, 0xFFFFFFFF, 0x80000001, 3141592653, 1796345239011 % 2**32)
+
+
+def camera_scene(width, height, seed=1):
+    """Busy, coloured, camera-like BGR background."""
+    rng = np.random.default_rng(seed)
+    y, x = np.mgrid[0:height, 0:width].astype(np.float32)
+    base = 110 + 60 * np.sin(x / 37 + seed) * np.cos(y / 23 + seed)
+    img = np.stack([base + 30 * np.sin(x / 11), base, base + 30 * np.cos(y / 13)], axis=2)
+    img += rng.normal(0, 12, img.shape)
+    return np.clip(img, 0, 255).astype(np.uint8)
+
+
+def codec(img, quality=30):
+    """JPEG round trip (8x8 DCT, 4:2:0 chroma): the closest offline stand-in for H.264 damage."""
+    import cv2
+    ok, data = cv2.imencode(".jpg", img, [cv2.IMWRITE_JPEG_QUALITY, quality])
+    assert ok
+    return cv2.imdecode(data, cv2.IMREAD_UNCHANGED)
+
+
+class FrameStampTests(unittest.TestCase):
+    def test_spec_vectors_and_block_size(self):
+        self.assertEqual(crc8(b"123456789"), 0xF4)
+        for stamp, crc in ((0, 0x00), (0x12345678, 0x1C), (0xFFFFFFFF, 0xDE)):
+            self.assertEqual(crc8(stamp.to_bytes(4, "big")), crc)
+        self.assertEqual([stamp_block_size(h) for h in (960, 1328, 832, 640, 720, 480, 270, 240, 210, 209)],
+                         [16, 22, 14, 11, 12, 8, 5, 4, 4, 0])  # 270 -> 5: half up, not banker's
+        self.assertEqual(stamp_delta(0xFFFFFF00, 0x40), 0x140)
+
+    def test_bit_layout(self):
+        img = draw_frame_stamp(np.zeros((960, 1920), np.uint8), 0x12345678)
+        rows = ["".join("1" if img[r * 16 + 8, c * 16 + 8] else "0" for c in range(8)) for r in range(6)]
+        self.assertEqual(rows, ["10101010", "00010010", "00110100", "01010110", "01111000", "00011100"])
+        self.assertEqual(int(img[96:, :].max()), 0)
+        self.assertEqual(int(img[:, 128:].max()), 0)
+
+    def test_round_trip_through_jpeg_blur_and_downscales(self):
+        import cv2
+        for (w, h) in ((1920, 960), (2656, 1328)):
+            for stamp in STAMPS:
+                img = draw_frame_stamp(camera_scene(w, h, stamp & 0xFF), stamp)
+                self.assertEqual(read_frame_stamp(img), stamp)
+                self.assertEqual(read_frame_stamp(cv2.cvtColor(img, cv2.COLOR_BGR2BGRA)), stamp)
+                damaged = codec(cv2.GaussianBlur(img, (0, 0), 1.5), 25)
+                self.assertEqual(read_frame_stamp(damaged), stamp)
+                self.assertEqual(read_frame_stamp(cv2.cvtColor(damaged, cv2.COLOR_BGR2GRAY)), stamp)
+                for scale in (3 / 4, 1 / 2, 3 / 8, 1 / 4):
+                    small = cv2.resize(damaged, (round(w * scale), round(h * scale)), interpolation=cv2.INTER_AREA)
+                    if stamp_block_size(small.shape[0]):
+                        self.assertEqual(read_frame_stamp(codec(small, 40)), stamp, (w, h, scale))
+                corner = img[:6 * stamp_block_size(h), :8 * stamp_block_size(h)]
+                self.assertEqual(read_frame_stamp(corner, frame_height=h), stamp)
+
+    def test_never_guesses(self):
+        for seed in range(300):
+            self.assertIsNone(read_frame_stamp(camera_scene(128, 96, seed + 1), frame_height=960))
+        rng = np.random.default_rng(5)
+        accepted = 0
+        for _ in range(300):  # valid sync row, random data: CRC-8 lets ~1/256 through
+            values = [255, 0] * 4 + list(rng.choice([0, 255], 40))
+            accepted += decode_stamp_blocks(values) is not None
+        self.assertLess(accepted, 6)
+        img = draw_frame_stamp(camera_scene(1920, 960), 0x12345678)
+        flipped = img.copy()
+        flipped[16:32, 0:16] = 255
+        self.assertIsNone(read_frame_stamp(flipped))
+        self.assertIsNone(read_frame_stamp((100 + img.astype(np.uint16) * 30 // 255).astype(np.uint8)))  # gap 30 < 40
+        self.assertIsNone(read_frame_stamp(255 - img))
+        self.assertIsNone(read_frame_stamp(draw_frame_stamp(camera_scene(400, 200), 7, block_size=3)))
+
+    def test_python_and_js_readers_agree(self):
+        """Same files through both readers: stamped, degraded, downscaled, damaged and unstamped."""
+        import cv2
+        bun, repo = shutil.which("bun"), Path(__file__).resolve().parent.parent
+        if not bun:
+            self.skipTest("bun not installed")
+        rng = np.random.default_rng(11)
+        cases = []
+        with tempfile.TemporaryDirectory() as tmp:
+            for i in range(24):
+                w, h = ((1920, 960), (2656, 1328), (1440, 720), (960, 480), (720, 360))[i % 5]
+                stamp = int(rng.integers(0, 2**32))
+                img = camera_scene(w, h, i)
+                expected = None
+                if i % 6 != 5:
+                    draw_frame_stamp(img, stamp)
+                    expected = stamp
+                if i % 3 == 1:
+                    img = codec(cv2.GaussianBlur(img, (0, 0), 1.2), 30)
+                if i % 6 == 4:  # damage one data block: CRC must catch it
+                    b = stamp_block_size(h)
+                    img[2 * b:3 * b, 3 * b:4 * b] = 255 - img[2 * b:3 * b, 3 * b:4 * b]
+                    expected = None
+                grey = i % 4 == 3
+                path = Path(tmp) / f"f{i}.{'pgm' if grey else 'ppm'}"
+                cv2.imwrite(str(path), cv2.cvtColor(img, cv2.COLOR_BGR2GRAY) if grey else img)
+                cases.append((str(path), expected))
+            run = subprocess.run([bun, str(repo / "server/tools/read-frame-stamps.ts"), *[p for p, _ in cases]],
+                                 capture_output=True, text=True, timeout=60, cwd=repo / "server")
+            self.assertEqual(run.returncode, 0, run.stderr)
+            js = json.loads(run.stdout)
+            for path, expected in cases:
+                python = read_frame_stamp(cv2.imread(path, cv2.IMREAD_UNCHANGED))
+                self.assertEqual((path, python), (path, expected))
+                self.assertEqual((path, js[path]), (path, python))
+
+
+class DirectionTests(unittest.TestCase):
+    def test_lens_axes_and_orientation(self):
+        w, h = 1920, 960
+        self.assertEqual(pixel_to_direction(480, 480, w, h), (0.0, 0.0))     # front lens centre
+        self.assertEqual(pixel_to_direction(1440, 480, w, h), (180.0, 0.0))  # back lens centre
+        yaw, pitch = pixel_to_direction(600, 400, w, h)  # right of and above the front centre
+        self.assertGreater(yaw, 0)
+        self.assertGreater(pitch, 0)
+        yaw, _ = pixel_to_direction(1560, 480, w, h)  # right in the back image = left of the camera's back
+        self.assertLess(yaw, 0)
+        self.assertIsNone(pixel_to_direction(20, 20, w, h))  # stamp corner: outside both lenses
+        x, _ = direction_to_pixel(90, 0, w, h)  # 90° of a 200° lens: 0.9 of the radius
+        self.assertAlmostEqual(x, 480 + 0.9 * 480)
+
+    def test_round_trip_matches_projection_math(self):
+        rng = np.random.default_rng(3)
+        for w, h in ((1920, 960), (2656, 1328)):
+            for _ in range(500):
+                yaw, pitch = rng.uniform(-180, 180), rng.uniform(-89, 89)
+                px = direction_to_pixel(yaw, pitch, w, h)
+                if px is None:
+                    continue
+                back = pixel_to_direction(*px, w, h)
+                vec = lambda q, p: np.array([math.cos(math.radians(p)) * math.sin(math.radians(q)), math.sin(math.radians(p)),  # noqa: E731
+                                             math.cos(math.radians(p)) * math.cos(math.radians(q))])
+                self.assertLess(np.linalg.norm(vec(yaw, pitch) - vec(*back)), 1e-9)
+        # Same numbers as directionToPackedUV([sin 30°, 0, cos 30°]) in projection-math.js: u = .25 + 30/100 * .25.
+        x, y = direction_to_pixel(30, 0, 1920, 960)
+        self.assertAlmostEqual(x / 1920, 0.25 + 0.3 * 0.25)
+        self.assertAlmostEqual(y, 480)
+
 class AsyncTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.ws = FakeWS()
@@ -232,6 +388,67 @@ class AsyncTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(client._control_task.done())
         with self.assertRaises(RuntimeError):
             client.video_frame()
+
+    async def test_send_analysis_one_attempt_and_server_errors(self):
+        client = await self.enter()
+        await client.send_analysis("hands-v1", [{"points": [(12.5, -3.0)], "color": "#ff4d4d"}], frame=3141592653,
+                                   data={"score": 0.9}, at=1796345239011)
+        self.assertEqual(self.ws.sent[-1], {"type": "analysis", "source": "hands-v1", "kind": "frame", "frame": 3141592653,
+                                            "at": 1796345239011, "shapes": [{"points": [[12.5, -3.0]], "color": "#ff4d4d"}],
+                                            "data": {"score": 0.9}})
+        await client.send_analysis("hands-v1", kind="event", name="picked_up")
+        self.assertEqual(self.ws.sent[-1]["kind"], "event")
+        self.assertIsNone(self.ws.sent[-1]["frame"])
+        self.assertGreater(self.ws.sent[-1]["at"], 1.7e12)  # epoch milliseconds, not seconds
+        with self.assertRaises(ValueError):
+            await client.send_analysis("big", data={"s": "x" * 17000})
+        self.ws.message({"type": "error", "message": "Invalid analysis: source must match\x07", "timestamp": 1})
+        await until(lambda: client.last_error is not None)
+        self.assertEqual(client.last_error, "Invalid analysis: source must match")
+        self.ws.fail_send = True
+        sent = len(self.ws.sent)
+        with self.assertRaises(ConnectionError):
+            await client.send_analysis("hands-v1")
+        self.assertEqual(len(self.ws.sent), sent + 1)  # one attempt, no retry
+        self.ws.fail_send = False
+        self.ws.incoming.put_nowait(END)
+        await until(lambda: not client.connected)
+        with self.assertRaises(ConnectionError):
+            await client.send_analysis("hands-v1")
+
+    async def test_latest_frame_carries_its_stamp_and_frames_skips_backlog(self):
+        room = await self.start_media()
+        room.emit("track_subscribed", "camera-track", publication(rtc.TrackSource.SOURCE_CAMERA), NS(identity="phone"))
+        await until(lambda: FakeStream.instances)
+        stream = FakeStream.instances[0]
+
+        def send(stamp):
+            rgb = draw_frame_stamp(np.full((256, 512, 3), 90, np.uint8), stamp) if stamp is not None else np.full((256, 512, 3), 90, np.uint8)
+            stream.queue.put_nowait(rtc.VideoFrame(512, 256, rtc.VideoBufferType.RGB24, rgb.tobytes()))
+
+        send(1000)
+        await until(lambda: self.client.latest_frame() is not None)
+        first = self.client.latest_frame()
+        self.assertEqual(first.stamp, 1000)
+        self.assertIs(self.client.latest_frame(), first)  # same frame: no re-read, no copy
+        self.assertFalse(first.image.flags.writeable)
+        self.assertTrue(self.client.video_frame().flags.writeable)  # video_frame() still hands out a copy
+        frames = self.client.frames(timeout=1)
+        self.assertEqual((await anext(frames)).stamp, 1000)
+        waiting = asyncio.create_task(anext(frames))
+        await asyncio.sleep(0.01)
+        self.assertFalse(waiting.done())
+        send(1033)
+        self.assertEqual((await waiting).stamp, 1033)
+        for stamp in (1066, 1100, None):  # arrive while the caller is busy: only the latest is yielded
+            send(stamp)
+        await until(lambda: self.client._video_seq == 5)
+        latest = await anext(frames)
+        self.assertEqual((latest.seq, latest.stamp), (5, None))
+        self.client._video_at = time.monotonic() - 10  # stale: nothing new within the timeout
+        with self.assertRaises(StopAsyncIteration):
+            await anext(frames)
+        stream.queue.put_nowait(END)
 
     async def test_control_reconnect_no_speech_replay(self):
         client = await self.enter()

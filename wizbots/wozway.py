@@ -7,8 +7,10 @@ See README.md for transport policy, dependencies, and delivery semantics.
 import asyncio
 import ipaddress
 import json
+import math
 import os
 import time
+from typing import NamedTuple
 from urllib.parse import urlencode, urlsplit, urlunsplit
 
 from websockets.asyncio.client import connect
@@ -78,6 +80,170 @@ def _video_bgr(frame):
     return np.frombuffer(bgra.data, dtype=np.uint8).reshape(bgra.height, bgra.width, 4)[:, :, :3].copy()
 
 
+# ---------------------------------------------------------------------------------------------
+# Frame stamps (docs/frame-stamp.md). Bit-identical to server/frontend/frame-stamp.js: integer luma
+# (77R + 150G + 29B + 128) >> 8, integer block sums, threshold compared without division.
+
+STAMP_COLUMNS, STAMP_ROWS, STAMP_MIN_GAP = 8, 6, 40
+
+
+def stamp_block_size(height):
+    """Block size in pixels for a frame of this height; 0 when no stamp is readable (height < 210)."""
+    b = math.floor(height / 60 + 0.5)  # round half up (Python's round() is banker's: never use it here)
+    return b if b >= 4 else 0
+
+
+def crc8(data):
+    """CRC-8/SMBUS: poly 0x07, init 0, no reflection, no final XOR."""
+    crc = 0
+    for byte in data:
+        crc ^= byte
+        for _ in range(8):
+            crc = ((crc << 1) ^ 0x07) & 0xFF if crc & 0x80 else (crc << 1) & 0xFF
+    return crc
+
+
+def _stamp_window(pitch):
+    size = max(2, math.floor(pitch / 2))
+    return math.floor((pitch - size) / 2), size
+
+
+def stamp_pitches(height):
+    """Grid pitches to try: the block size, then the exact height/60 when it is not whole (a downscaled
+    stream keeps the source block size scaled: 2656x1328 has b = 22, i.e. 5.5 px at 664x332)."""
+    b, exact = stamp_block_size(height), height / 60
+    return [] if not b else [b, exact] if abs(exact - b) >= 0.1 else [b]
+
+
+def decode_stamp_blocks(values, area=1):
+    """48 block sums (row-major, row 0 = sync) over `area` pixels each -> stamp or None."""
+    values = [int(v) for v in values]
+    whites, blacks = values[0:8:2], values[1:8:2]
+    if min(whites) - max(blacks) < STAMP_MIN_GAP * area:
+        return None
+    twice = sum(whites) + sum(blacks)  # block is white when 8*v > sum: v > (mean white + mean black) / 2
+    if any((8 * v > twice) != (c % 2 == 0) for c, v in enumerate(values[:8])):
+        return None
+    bits = [1 if 8 * v > twice else 0 for v in values[8:48]]
+    stamp = int("".join(map(str, bits[:32])), 2)
+    crc = int("".join(map(str, bits[32:])), 2)
+    return stamp if crc8(stamp.to_bytes(4, "big")) == crc else None
+
+
+def read_frame_stamp(image, frame_height=None, block_size=None):
+    """Stamp (int, uint32) of a packed frame, or None. Never guesses.
+
+    `image`: H×W×3 BGR (as video_frame()/latest_frame() return), H×W×4 BGRA, or H×W grey uint8.
+    It may also be just the top-left corner (≥ 8b × 6b) if `frame_height` is given.
+    """
+    import numpy as np
+    pitches = [block_size] if block_size else stamp_pitches(frame_height or image.shape[0])
+    if not pitches:
+        return None
+    extent = math.ceil(STAMP_COLUMNS * max(pitches))
+    region = np.asarray(image[:extent, :extent])
+    if region.ndim == 3 and region.shape[2] >= 3:  # BGR(A) -> integer luma
+        region = region.astype(np.int32)
+        luma = (29 * region[:, :, 0] + 150 * region[:, :, 1] + 77 * region[:, :, 2] + 128) >> 8
+    else:
+        luma = region.reshape(region.shape[0], region.shape[1]).astype(np.int32)
+    for pitch in pitches:
+        offset, size = _stamp_window(pitch)
+        rows = [math.floor(r * pitch) + offset for r in range(STAMP_ROWS)]
+        cols = [math.floor(c * pitch) + offset for c in range(STAMP_COLUMNS)]
+        if pitch < 2 or rows[-1] + size > luma.shape[0] or cols[-1] + size > luma.shape[1]:
+            continue
+        # Integer prefix sums: each block's window sum in O(1), identical to the JS reader's sums.
+        table = np.zeros((luma.shape[0] + 1, luma.shape[1] + 1), np.int64)
+        table[1:, 1:] = luma.cumsum(0).cumsum(1)
+        r0, c0 = np.array(rows)[:, None], np.array(cols)[None, :]
+        sums = table[r0 + size, c0 + size] - table[r0, c0 + size] - table[r0 + size, c0] + table[r0, c0]
+        stamp = decode_stamp_blocks(sums.reshape(-1).tolist(), size * size)
+        if stamp is not None:
+            return stamp
+    return None
+
+
+def draw_frame_stamp(image, stamp, block_size=None):
+    """Test/simulation writer: draw `stamp` into the image's top-left corner, in place; returns image."""
+    b = block_size or stamp_block_size(image.shape[0])
+    if b < 1:
+        raise ValueError("Frame too small for a stamp")
+    stamp &= 0xFFFFFFFF
+    bits = [1, 0] * 4 + [int(c) for c in f"{stamp:032b}{crc8(stamp.to_bytes(4, 'big')):08b}"]
+    for i, bit in enumerate(bits):
+        r, c = divmod(i, STAMP_COLUMNS)
+        image[r * b:(r + 1) * b, c * b:(c + 1) * b] = 255 if bit else 0
+    return image
+
+
+def stamp_delta(from_stamp, to_stamp):
+    """Forward distance on the 32-bit stamp clock, ms. Stamps are the phone's clock: compare them only
+    with each other, never with this machine's time."""
+    return (to_stamp - from_stamp) % 4294967296
+
+
+# ---------------------------------------------------------------------------------------------
+# Pixel <-> direction, the default lens model of server/frontend/projection-math.js
+# (directionToPackedUV and packedUVToDirection): two 200° equidistant lenses side by side, circles
+# centred at (W/4, H/2) and (3W/4, H/2) with radius W/4. Directions are (yaw, pitch) degrees in the
+# camera frame: yaw 0 / pitch 0 = front lens axis, +yaw = right, yaw 180 = back lens, +pitch = up.
+# Pixel coordinates are continuous: (0, 0) is the image's top-left corner; pixel (col, row) has its
+# centre at (col + 0.5, row + 0.5).
+
+DEFAULT_LENS_FOV = 200.0
+
+
+def _lenses(geometry):
+    return geometry or ({"cx": 0.25, "cy": 0.5, "radius": 0.25}, {"cx": 0.75, "cy": 0.5, "radius": 0.25})
+
+
+def pixel_to_direction(x, y, width, height, *, lens_fov=DEFAULT_LENS_FOV, geometry=None):
+    """(yaw, pitch) degrees seen at pixel (x, y) of a packed width×height frame, or None outside both lenses."""
+    u, v, aspect = x / width, 1.0 - y / height, width / height
+    best = None
+    for right, lens in enumerate(_lenses(geometry)):
+        lu, lv = (u - lens["cx"]) / lens["radius"], (v - lens["cy"]) / (lens["radius"] * aspect)
+        radius = math.hypot(lu, lv)
+        if radius <= 1 and (best is None or radius < best[3]):
+            best = (bool(right), lu, lv, radius)
+    if best is None:
+        return None
+    rear, lu, lv, radius = best
+    theta = radius * math.radians(lens_fov / 2)
+    if radius < 1e-12:
+        return (180.0, 0.0) if rear else (0.0, 0.0)
+    s, sign = math.sin(theta), -1.0 if rear else 1.0
+    dx, dy, dz = sign * lu / radius * s, lv / radius * s, sign * math.cos(theta)
+    return math.degrees(math.atan2(dx, dz)), math.degrees(math.asin(max(-1.0, min(1.0, dy))))
+
+
+def direction_to_pixel(yaw, pitch, width, height, *, lens_fov=DEFAULT_LENS_FOV, geometry=None):
+    """Pixel (x, y) where direction (yaw, pitch) appears in a packed frame, or None outside the lenses."""
+    q, p = math.radians(yaw), math.radians(pitch)
+    dx, dy, dz = math.cos(p) * math.sin(q), math.sin(p), math.cos(p) * math.cos(q)
+    rear = dz < 0
+    theta = math.acos(min(1.0, abs(dz)))
+    radius = theta / math.radians(lens_fov / 2)
+    n = math.hypot(dx, dy)
+    lu = ((-dx if rear else dx) / n * radius) if n else 0.0
+    lv = (dy / n * radius) if n else 0.0
+    lens = _lenses(geometry)[1 if rear else 0]
+    u = lens["cx"] + lu * lens["radius"]
+    v = lens["cy"] + lv * lens["radius"] * (width / height)
+    if radius > 1 or not (0 <= u <= 1 and 0 <= v <= 1):
+        return None
+    return u * width, (1.0 - v) * height
+
+
+class StampedFrame(NamedTuple):
+    """A received video frame with the stamp read from its pixels (None if it has none)."""
+    image: object       # H×W×3 BGR uint8 numpy array, READ-ONLY (shared; .copy() to modify)
+    stamp: int | None   # docs/frame-stamp.md: phone-clock ms mod 2^32, unique per frame
+    seq: int            # increments per received frame (detect repeats)
+    received_at: float  # time.monotonic() at arrival
+
+
 def _audio_level(frame):
     import numpy as np
     samples = np.frombuffer(frame.data, dtype=np.int16).astype(np.float32) / 32768.0
@@ -108,6 +274,10 @@ class WizardClient:
         self._media_reset = asyncio.Event()
         self._video = self._audio = None
         self._video_at = self._audio_at = 0.0
+        self._video_seq = 0
+        self._stamped = None  # StampedFrame cache for the current _video
+        self._frame_event = asyncio.Event()
+        self.last_error = None  # last server error message (e.g. a rejected analysis), sanitized
 
     async def __aenter__(self):
         if self._used or self._close_task is not None:
@@ -150,6 +320,7 @@ class WizardClient:
     def _clear_media(self):
         self._video = self._audio = None
         self._video_at = self._audio_at = 0.0
+        self._stamped = None
 
     def _drain_sensors(self):
         while not self._sensor_queue.empty():
@@ -161,6 +332,7 @@ class WizardClient:
         self._media_reset.set()
         self._clear_media()
         self._drain_sensors()
+        self._frame_event.set()  # wake frames() so it notices
 
     async def _control_loop(self):
         delay = 0.5
@@ -191,6 +363,8 @@ class WizardClient:
                         if self._sensor_queue.full():
                             self._sensor_queue.get_nowait()
                         self._sensor_queue.put_nowait(msg["data"])
+                    elif msg.get("type") == "error" and isinstance(msg.get("message"), str):
+                        self.last_error = "".join(c for c in msg["message"][:200] if c.isprintable())
             except asyncio.CancelledError:
                 raise
             except Exception:  # noqa: BLE001 - reconnect across network errors without logging secrets
@@ -225,6 +399,54 @@ class WizardClient:
             await asyncio.wait_for(ws.send(json.dumps({"type": "command", "action": "speak", "text": text})), 5)
         except Exception:  # noqa: BLE001 - never retry ambiguous sends or expose connection details
             raise ConnectionError("Speech delivery unknown; do not retry this mutation") from None
+
+    async def send_analysis(self, source, shapes=(), *, frame=None, kind="frame", data=None, name=None, at=None):
+        """Send one analysis result (docs/frame-stamp.md §3) to the consoles: one immediate attempt,
+        never queued or retried, like speak(). `frame` is the analyzed frame's stamp (StampedFrame.stamp)
+        or None; shapes use (yaw, pitch) directions, e.g. {"points": [(12.5, -3.0)], "color": "#ff4d4d"}.
+        The server checks the rest and answers a bad message with an error (see last_error)."""
+        message = {"type": "analysis", "source": source, "kind": kind, "frame": frame,
+                   "at": int(time.time() * 1000) if at is None else at, "shapes": list(shapes)}
+        if name is not None:
+            message["name"] = name
+        if data is not None:
+            message["data"] = data
+        text = json.dumps(message, separators=(",", ":"), allow_nan=False)
+        if len(text.encode()) > 16 * 1024:
+            raise ValueError("Analysis message exceeds 16 KB")
+        ws = self.ws
+        if not self._entered or not self.connected or ws is None:
+            raise ConnectionError("Wizard disconnected; analysis was not queued")
+        try:
+            await asyncio.wait_for(ws.send(text), 5)
+        except Exception:  # noqa: BLE001 - never retry or expose connection details
+            raise ConnectionError("Analysis delivery unknown") from None
+
+    def latest_frame(self):
+        """Latest fresh frame with its stamp (StampedFrame), or None. The image is shared and read-only
+        (no copy per call); the stamp is read once per frame. Starts media lazily."""
+        self._ensure_media()
+        if not (self.media_connected and self._video is not None and time.monotonic() - self._video_at <= self._max_age):
+            return None
+        if self._stamped is None or self._stamped.seq != self._video_seq:
+            self._stamped = StampedFrame(self._video, read_frame_stamp(self._video), self._video_seq, self._video_at)
+        return self._stamped
+
+    async def frames(self, timeout=None):
+        """Async iterator of new StampedFrames, latest only: frames that arrive while the caller is busy
+        are skipped, never queued. Ends on client close or after `timeout` s without a frame."""
+        seq = None
+        while self._entered:
+            frame = self.latest_frame()
+            if frame is not None and frame.seq != seq:
+                seq = frame.seq
+                yield frame
+                continue
+            self._frame_event.clear()
+            try:
+                await asyncio.wait_for(self._frame_event.wait(), timeout)
+            except TimeoutError:
+                return
 
     def _ensure_media(self):
         if not self._entered or asyncio.get_running_loop() is not self._loop:
@@ -320,7 +542,11 @@ class WizardClient:
                     if not accepting or self._media_reset.is_set() or not self.connected:
                         break
                     if kind == "video":
-                        self._video, self._video_at = _video_bgr(event.frame), time.monotonic()
+                        image = _video_bgr(event.frame)
+                        image.flags.writeable = False  # shared by latest_frame(); video_frame() copies
+                        self._video, self._video_at = image, time.monotonic()
+                        self._video_seq += 1
+                        self._frame_event.set()
                     else:
                         self._audio, self._audio_at = _audio_level(event.frame), time.monotonic()
             except asyncio.CancelledError:

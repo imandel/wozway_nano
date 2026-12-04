@@ -17,6 +17,7 @@ uv run periodic_prompt.py --server https://wozway.example.com
 uv run gps_narrator.py --server https://wozway.example.com --csv example_route.csv
 uv run motion_alerts.py --server https://wozway.example.com --speed-limit 13.4
 uv run stream_watcher.py --server https://wozway.example.com
+uv run overlay_demo.py --server https://wozway.example.com   # draws on every console view
 ```
 
 These examples **send speech when run against a rig**. For offline tests only:
@@ -109,6 +110,35 @@ analysis should not block the loop, which services heartbeats and media reads.
   timeout 10 seconds), rather than abandoned while it can still acquire resources.
   A close may therefore wait for that join to finish.
 
+## Frame stamps and the analysis channel
+
+The phone stamps every video frame with a 32-bit ID in its top-left corner, and analyzers send results the
+consoles draw over the video, matched to that frame ([docs/frame-stamp.md](../docs/frame-stamp.md)).
+
+```python
+from wozway import WizardClient, pixel_to_direction
+
+async with WizardClient(server) as client:
+    async for frame in client.frames():          # new frames only; a busy loop skips, never queues
+        h, w = frame.image.shape[:2]              # read-only BGR array; frame.stamp is an int or None
+        x, y = find_something(frame.image)        # continuous pixel coordinates
+        direction = pixel_to_direction(x, y, w, h)  # (yaw, pitch) degrees, or None outside the lenses
+        if direction:
+            await client.send_analysis("my-bot", [{"points": [direction]}, {"label": "here", "at": direction}],
+                                       frame=frame.stamp, data={"score": 0.9})
+```
+
+- `latest_frame()` returns a `StampedFrame(image, stamp, seq, received_at)` or None; its image is shared and
+  read-only (no copy per call; `video_frame()` still returns a writable copy). `frames(timeout=None)` yields each
+  new one. `read_frame_stamp(image)` reads any BGR/BGRA/grey frame; `draw_frame_stamp` writes one for tests.
+- `send_analysis(source, shapes, *, frame, kind="frame"|"event", name=None, data=None)` makes one immediate
+  attempt, never queued or retried, like `speak`. The server answers a malformed message with an error, kept in
+  `client.last_error`. Limits: 60 messages/s, 16 KB, 64 shapes of ≤ 64 directions.
+- `pixel_to_direction` / `direction_to_pixel` use the console's default lens model
+  (`server/frontend/projection-math.js`). Stamps are the **phone's** clock (seconds off yours): compare
+  stamps with stamps, never with `time.time()`.
+- `overlay_demo.py` marks the brightest spot in the lenses at ≤ 20 Hz (`--rate`); `--dry-run` prints instead of sending.
+
 ## Files and validation
 
 - `wozway.py`: shared control + lazy media client.
@@ -116,6 +146,7 @@ analysis should not block the loop, which services heartbeats and media reads.
 - `gps_narrator.py`: at-most-once waypoint speech attempts (`example_route.csv`).
 - `motion_alerts.py`: speed/acceleration alerts with cooldown.
 - `stream_watcher.py`: brightness/color and optional loudness analysis.
+- `overlay_demo.py`: brightest-spot overlay with frame stamps (analysis channel).
 - `test_wozway.py`: offline URL/auth bounds, mock HTTP/WS/SDK lifecycle/reconnect,
   freshness, phone filtering, cleanup, and real SDK synthetic frame/PCM conversion.
 
