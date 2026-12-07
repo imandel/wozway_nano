@@ -1,0 +1,28 @@
+{
+  "about": "A workstation or cell: many independent checks per frame (safety, PPE, activity, ergonomics). Edit the views and the step list for each site.",
+  "context": "Two views from a 360-degree camera at an industrial workstation, side by side. LEFT half: the operator's side of the bench. RIGHT half: the opposite side, including any machine or walkway.",
+  "views": ["operator:0:-20:110", "opposite:180:-10:110"],
+  "tones": { "good_time": "good", "gloves": "good", "eye_protection": "good", "hands_near_hazard": "alert", "smoke_sparks_spill": "alert" },
+  "questions": {
+    "person_present": {"type": "noul", "instructions": "Is a person working at the station?"},
+    "gloves": {"type": "noul", "instructions": "Is the operator wearing work gloves on both hands?"},
+    "eye_protection": {"type": "noul", "instructions": "Is the operator wearing safety glasses or goggles?"},
+    "hands_near_hazard": {"type": "noul", "instructions": "Are the operator's hands close to a moving machine part, a blade, a hot surface or a pinch point?"},
+    "second_person_close": {"type": "noul", "instructions": "Is another person within arm's reach of the operator?"},
+    "smoke_sparks_spill": {"type": "noul", "instructions": "Is there visible smoke, sparks, fire, or a liquid spill?"},
+    "holding": {"type": "choice", "instructions": "What is the operator holding?",
+      "criteria": {"nothing": "Hands empty.", "hand_tool": "A hand tool: wrench, screwdriver, pliers, hammer.", "power_tool": "A power tool: drill, driver, grinder, saw.",
+                   "part_or_material": "A part, component or raw material.", "phone_or_tablet": "A phone, tablet or paperwork.", "other": "Something else."}},
+    "activity": {"type": "choice", "instructions": "What is the operator mainly doing?",
+      "criteria": {"assembling": "Fitting or fastening parts together.", "inspecting": "Looking closely at or measuring a part.", "fetching": "Getting parts or tools.",
+                   "machine": "Operating or loading a machine.", "cleaning": "Cleaning or tidying.", "idle": "Waiting, talking or not working.", "other": "Something else."}},
+    "step": {"type": "choice", "instructions": "Which step of the procedure is the operator on? (Example list: replace with the site's own steps.)",
+      "criteria": {"1_kitting": "Collecting the parts for one unit.", "2_fastening": "Screwing or bolting parts together.", "3_wiring": "Connecting cables or connectors.",
+                   "4_testing": "Testing or checking the unit.", "5_packing": "Labelling or packing the unit.", "other": "None of these."}},
+    "clutter": {"type": "score", "instructions": "How cluttered is the work surface?", "criteria": ["Clear.", "A few items.", "Cluttered.", "Blocked: no free working area."]},
+    "posture": {"type": "score", "instructions": "How risky is the operator's posture ergonomically?",
+      "criteria": ["Neutral: upright, hands between waist and shoulder.", "Mild: some bending or reaching.", "High: strong bending, twisting, or reaching overhead."]},
+    "good_time": {"type": "noul", "instructions": "Is this a good moment for a voice assistant to interrupt the operator?",
+      "criteria": {"true_description": "Between tasks, idle, or doing something routine with hands free of hazards.", "false_description": "Mid-operation, handling a tool or machine, or in a safety-critical moment."}}
+  }
+}

@@ -1,0 +1,28 @@
+{
+  "about": "In-car studies (INAGT-style): is now a good time to talk, and the context behind it. One image = cabin + road.",
+  "context": "Two views from a 360-degree camera mounted in a car's cabin, side by side. LEFT half: the cabin, facing the driver (and front passenger). RIGHT half: the road ahead through the windshield.",
+  "views": ["cabin:0:-15:110", "road:180:0:110"],
+  "tones": { "good_time": "good", "vulnerable_users": "alert", "phone_in_hand": "alert" },
+  "questions": {
+    "good_time": {"type": "noul", "instructions": "Is this a good moment for a voice assistant to start talking to the driver?",
+      "criteria": {"true_description": "Low demand: stopped, or driving straight on a simple road; no turn or merge in progress; no pedestrians or cyclists close ahead; the driver is relaxed and not talking, on the phone, or handling something.",
+                   "false_description": "High demand: turning, merging, dense or complex traffic, pedestrians or cyclists close ahead, or the driver is talking, on the phone, or busy with something."}},
+    "maneuver": {"type": "choice", "instructions": "In the RIGHT (road) view, what is the car doing?",
+      "criteria": {"straight": "Driving straight along the road.", "turning": "Turning at a junction or around a bend.",
+                   "lane_change": "Changing lanes or merging.", "stopped": "Stopped, e.g. at a light, in traffic or parked.",
+                   "reversing_or_parking": "Reversing or manoeuvring into or out of a parking space."}},
+    "traffic": {"type": "score", "instructions": "How demanding is the traffic scene in the RIGHT (road) view?",
+      "criteria": ["Empty road.", "Light traffic, simple layout.", "Moderate traffic or a junction.", "Dense or complex: many vehicles, a busy junction, or road works."]},
+    "vulnerable_users": {"type": "noul", "instructions": "In the RIGHT (road) view, are pedestrians or cyclists close to the car's path?"},
+    "conversation": {"type": "noul", "instructions": "In the LEFT (cabin) view, do the people look engaged in conversation (facing each other, mid-speech, gesturing while talking)?"},
+    "phone_in_hand": {"type": "noul", "instructions": "In the LEFT (cabin) view, is the driver holding a phone?"},
+    "hands_on_wheel": {"type": "noul", "instructions": "In the LEFT (cabin) view, does the driver have at least one hand on the steering wheel?"},
+    "driver_gaze": {"type": "choice", "instructions": "In the LEFT (cabin) view, where is the driver looking?",
+      "criteria": {"road_ahead": "Forward, at the road.", "side_or_mirror": "To the side or at a mirror.", "phone_or_screen": "Down at a phone or the dashboard screen.",
+                   "passenger": "At the passenger.", "unclear": "Face not visible or can't tell."}}
+  },
+  "triggers": [
+    {"name": "good_time", "when": {"good_time": ">=0.68"}, "after": {"good_time": "<=0.4", "within_s": 45},
+     "hold_s": 1.5, "cooldown_s": 30, "prompt": "Is now a good time for a quick question?"}
+  ]
+}

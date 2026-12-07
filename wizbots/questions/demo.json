@@ -1,0 +1,15 @@
+{
+  "about": "Live talk demo: a person in front of the camera; what are they showing it? Pairs with the hands WizBot (keypoints, gestures).",
+  "context": "Two views from a 360-degree camera standing on a table, side by side. LEFT half: the front of the camera. RIGHT half: behind it.",
+  "views": ["front:0:0:110", "back:180:0:110"],
+  "questions": {
+    "people": {"type": "choice", "instructions": "How many people are clearly visible in the LEFT view?",
+      "criteria": {"none": "", "one": "", "two": "", "three_or_more": "Three or more people."}},
+    "holding_up_object": {"type": "noul", "instructions": "In the LEFT view, is someone holding an object up toward the camera?"},
+    "object": {"type": "choice", "instructions": "In the LEFT view, what is the person closest to the camera holding?",
+      "criteria": {"nothing": "Nothing, or hands not visible.", "phone": "A phone.", "cup_or_bottle": "A cup, mug or bottle.", "paper_or_book": "Paper, a card, or a book.",
+                   "tool": "A tool.", "toy_or_figure": "A toy or figurine.", "other": "Something else."}},
+    "smiling": {"type": "noul", "instructions": "Is the person closest to the camera in the LEFT view smiling?"},
+    "looking_at_camera": {"type": "noul", "instructions": "Is the person closest to the camera in the LEFT view looking at the camera?"}
+  }
+}

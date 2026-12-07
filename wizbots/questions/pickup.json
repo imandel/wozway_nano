@@ -1,0 +1,24 @@
+{
+  "about": "Object pick-up without a trained detector: ask per frame what is held; code turns changes into picked_up / put_down events. Replace the object list with a site's tools.",
+  "context": "A view of a car's cabin from a 360-degree camera, facing the people in the front seats.",
+  "views": ["cabin:0:-15:110"],
+  "tones": { "holding_object": "neutral", "touching_object": "neutral" },
+  "questions": {
+    "holding_object": {"type": "noul", "instructions": "Is someone holding a small object in their hand?",
+      "criteria": {"true_description": "A hand grips an object: a phone, cup, bottle, wallet, card, tool, or similar.",
+                   "false_description": "Hands are empty: on the steering wheel, resting on the legs or armrest, gesturing, or touching the face or hair."}},
+    "object": {"type": "choice", "instructions": "What small object is someone holding in their hand?",
+      "criteria": {"nothing": "No one is holding anything.", "phone": "A phone.", "cup_or_bottle": "A cup, mug or bottle.",
+                   "wallet_or_card": "A wallet, purse, card or paper.", "tool": "A tool.", "other": "Something else."}},
+    "person_present": {"type": "noul", "instructions": "Is a person seated or clearly visible in the cabin?"},
+    "touching_object": {"type": "noul", "instructions": "Is a hand touching or reaching for a small object, without necessarily holding it yet?"}
+  },
+  "triggers": [
+    {"name": "picked_up", "when": {"holding_object": ">=0.65", "person_present": ">=0.6"},
+     "after": {"holding_object": "<=0.35", "within_s": 20}, "hold_s": 1.0, "cooldown_s": 15,
+     "prompt": "I saw you pick up the {object}."},
+    {"name": "put_down", "when": {"holding_object": "<=0.35", "person_present": ">=0.6"},
+     "after": {"holding_object": ">=0.65", "within_s": 30}, "hold_s": 1.0, "cooldown_s": 15,
+     "prompt": null}
+  ]
+}

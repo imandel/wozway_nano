@@ -1,0 +1,66 @@
+{
+  "about": "Remote wearer with a 360° camera (no car): situational context + 'is now a good time to interrupt?' + object handling. Edit views/questions/triggers freely for each demo.",
+  "context": "Two views from a 360-degree camera worn by a person, side by side. LEFT half: forward (what is in front of the wearer and their hands). RIGHT half: behind or toward the wearer.",
+  "views": ["front:0:0:110", "back:180:0:110"],
+  "tones": {
+    "good_time": "good",
+    "holding_object": "neutral",
+    "interacting": "alert"
+  },
+  "questions": {
+    "good_time": {
+      "type": "noul",
+      "instructions": "Is this a good moment for a voice assistant to start talking to the wearer?",
+      "criteria": {
+        "true_description": "The wearer appears paused or unoccupied: not talking to another person, not actively using a phone or handling a tool/object, and not navigating a busy doorway or obstacle.",
+        "false_description": "The wearer is busy: holding or using an object, tool or phone, talking to someone nearby, or actively walking through a busy area."
+      }
+    },
+    "holding_object": {
+      "type": "noul",
+      "instructions": "Is the wearer holding or actively handling an object in their hands?",
+      "criteria": {
+        "true_description": "A hand grips or manipulates a phone, cup, bottle, tool, bag, notebook, or similar object.",
+        "false_description": "Hands are empty, relaxed, gesturing, or not visible."
+      }
+    },
+    "object": {
+      "type": "choice",
+      "instructions": "What object is the wearer holding or working with right now?",
+      "criteria": {
+        "nothing": "Nothing in hand, or hands not visible.",
+        "phone": "A smartphone or tablet.",
+        "cup_or_bottle": "A cup, mug, bottle, or drink.",
+        "tool": "A hand tool, power tool, or piece of hardware.",
+        "paper_or_notebook": "Paper, a card, a notebook, or a book.",
+        "other": "Some other object."
+      }
+    },
+    "moving": {
+      "type": "noul",
+      "instructions": "Does the wearer appear to be walking or moving rather than standing or sitting still?"
+    },
+    "interacting": {
+      "type": "noul",
+      "instructions": "Is another person nearby who appears to be talking with or closely interacting with the wearer?"
+    }
+  },
+  "triggers": [
+    {
+      "name": "good_time_ready",
+      "when": { "good_time": ">=0.68", "interacting": "<=0.4" },
+      "after": { "good_time": "<=0.45", "within_s": 45 },
+      "hold_s": 1.2,
+      "cooldown_s": 25,
+      "prompt": "Looks like you have a moment. What were you just working on?"
+    },
+    {
+      "name": "picked_up",
+      "when": { "holding_object": ">=0.72", "object": "!=nothing@0.55" },
+      "after": { "holding_object": "<=0.35", "within_s": 20 },
+      "hold_s": 1.0,
+      "cooldown_s": 20,
+      "prompt": null
+    }
+  ]
+}

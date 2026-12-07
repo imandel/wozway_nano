@@ -153,3 +153,31 @@ async with WizardClient(server) as client:
 Legacy automatic RTSP fallback was removed rather than retaining unjoinable reader
 threads and an unauthenticated default. Tests do **not** establish real phone media
 reception, network/ICE connectivity, permissions, or TTS delivery.
+
+## Vision WizBots: one bot per problem
+
+Each bot is its own process with its own `source` name on the analysis channel (docs/frame-stamp.md), so consoles
+draw them as separate layers and the session's `_analysis.jsonl` keeps them apart.
+
+| Bot | Problem | How | Rate, latency (measured Dec 2026) |
+|---|---|---|---|
+| `hands.py` | Where are the hands; what gesture | Keypoint model per perspective view (`--backend auto`: Apple Vision on macOS, RTMW whole-body elsewhere, MediaPipe fallback), rule-based gestures | Every frame; Vision ~6–13 ms/view on M2 (Neural Engine); RTMW ~73 ms/view CPU |
+| `decisions.py` | Many questions a perception model can't answer: is now a good time to talk, PPE, which procedure step, what is being held | A decision model (Gemini Decision 1, or Decision 3.0 self-hosted) over two views, a whole question set per call; renders in the console's live Decisions HUD + declarative triggers | ~2 answers/s; ~0.5–0.6 s from frame to answer; flat from 1 to 12 questions on Gemini |
+
+Question sets live in `questions/` (`worn`: remote wearer with a 360° camera; `driving`: INAGT-style;
+`factory`: safety, PPE, activity, step, ergonomics; `pickup`: object pick-up/put-down; `demo`: tabletop). Each is
+`{context, views, questions, optional tones, optional triggers}`; copy one to change the demo or site without code.
+
+```sh
+GEMINI_API_KEY=… uv run decisions.py replay clip.mp4 --start 990 --seconds 60 --mount 0,0,90 --questions driving --video-out
+GEMINI_API_KEY=… WIZARD_SHARED_SECRET=… uv run decisions.py live --questions worn --speak
+deploy/rig-bot.sh decisions live --questions worn --speak                              # run directly on the rig server (0 stage Wi-Fi)
+uv run decisions.py live --questions factory --backend d3 --d3-url http://gpu-host:8000 # vllm serve vllm-sr/d3-flash
+WIZARD_SHARED_SECRET=… uv run hands.py live --server https://wozway.farlab.me          # local macOS Apple Vision hand overlay
+```
+
+Backends: Gemini Decision 1 scores all questions in one pass (latency flat in the number of questions, $0.10 per million
+input tokens, paid-tier inputs not used for training). Decision 3.0 (`vllm-sr/d3*`, Apache 2.0) runs on your own GPU,
+so frames never leave your machines, but answers each question with its own forward pass over the input: on an MI325X
+d3-flash took 166 ms for an image with 1 question and about 1 s with 8 (533 ms batched), so it wins on few questions
+and loses on many unless the GPU is large.
