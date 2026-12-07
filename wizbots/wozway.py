@@ -268,6 +268,7 @@ class WizardClient:
         self.connected = False
         self.media_connected = False
         self.media_error = None  # sanitized error category; never tokens or response bodies
+        self._device_state, self._device_state_at = None, 0.0  # latest device_state the server relayed
         self.ws = None
         self._control_task = self._media_task = self._close_task = None
         self._control_ready = asyncio.Event()
@@ -363,6 +364,8 @@ class WizardClient:
                         if self._sensor_queue.full():
                             self._sensor_queue.get_nowait()
                         self._sensor_queue.put_nowait(msg["data"])
+                    elif msg.get("type") == "device_state":
+                        self._device_state, self._device_state_at = msg, time.monotonic()
                     elif msg.get("type") == "error" and isinstance(msg.get("message"), str):
                         self.last_error = "".join(c for c in msg["message"][:200] if c.isprintable())
             except asyncio.CancelledError:
@@ -389,6 +392,25 @@ class WizardClient:
                 self._sensor_queue.put_nowait(_STOP)
                 return
             yield data
+
+    def device_state(self, max_age=5.0):
+        """The phone's latest device_state as the server relayed it (camera, stream, session, cameraUp, …), or None
+        when none has arrived within `max_age` seconds. A dict; treat it as read-only."""
+        if self._device_state is None or time.monotonic() - self._device_state_at > max_age:
+            return None
+        return self._device_state
+
+    def camera_up(self, max_age=3.0):
+        """The camera's level estimate (unit "up" vector in the camera frame, as the console uses it), or None when the
+        phone hasn't reported a fresh one. Status "ready" or "moving" (held during motion), as in camera-up.js."""
+        cam = (self.device_state(max_age) or {}).get("cameraUp")
+        if not isinstance(cam, dict) or cam.get("status") not in ("ready", "moving"):
+            return None
+        up = cam.get("up")
+        if not (isinstance(up, list) and len(up) == 3 and all(isinstance(v, (int, float)) and math.isfinite(v) for v in up)):
+            return None
+        n = math.sqrt(sum(v * v for v in up))
+        return [v / n for v in up] if abs(n - 1) < 0.01 else None
 
     async def speak(self, text: str):
         """One immediate attempt, never queued or retried; failure can be ambiguous."""
