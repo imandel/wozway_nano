@@ -200,7 +200,9 @@ export default {
         if (host) {
             try {
                 const res = await forward(req, host);
-                if (!(wantsPage(req) && res.status >= 502 && res.status <= 504)) return res;
+                // While cloud-init installs Caddy/backend, Cloudflare returns 521–526 or 502–504: show the status page.
+                const originDown = (res.status >= 502 && res.status <= 504) || (res.status >= 521 && res.status <= 526);
+                if (!(wantsPage(req) && originDown)) return res;
             } catch { /* booting or unreachable */ }
         }
         if (wantsPage(req)) return page(env, 503);

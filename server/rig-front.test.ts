@@ -168,4 +168,13 @@ test('a server that never comes up is reported as stalled, not starting forever'
     expect(((await (await call('/_rig/status')).json()) as any).state).toBe('stalled');
     world.instances[0].created = new Date(Date.now() - 2 * 60_000).toISOString().slice(0, 19); resetCache();
     expect(((await (await call('/_rig/status')).json()) as any).state).toBe('starting');
+    // Cloudflare returns 521 while Caddy is not yet listening on a booting server: show our status page, not a 521.
+    const inner = globalThis.fetch;
+    globalThis.fetch = (async (input: any, init: any) => {
+        const u = input instanceof Request ? input.url : String(input);
+        if (u.startsWith('https://rig.example/')) return new Response('CF 521', { status: 521 });
+        return inner(input, init);
+    }) as typeof fetch;
+    const page = await call('/', { headers: { Accept: 'text/html' } });
+    expect(page.status).toBe(503); expect(await page.text()).toContain('WozWay rig server');
 });

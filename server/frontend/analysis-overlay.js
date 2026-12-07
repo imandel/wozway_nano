@@ -6,12 +6,47 @@ import { stampDelta } from './frame-stamp.js';
 
 export const MATCH_WINDOW_MS = 200;     // a result may be drawn on frames up to 200 ms after its own
 export const FALLBACK_MAX_AGE_MS = 500; // without stamps: the latest result, if this fresh
-export const BUFFER_MS = 2000;          // results kept per source
-export const EVENT_SHOW_MS = 2000;      // events are shown this long after receipt
+export const HUD_MAX_AGE_MS = 5000;     // structured decision answers stay visible this long (slow ~1-2 Hz sources)
+export const BUFFER_MS = 2000;          // spatial results kept per source
+export const EVENT_SHOW_MS = 4500;      // events & spoken-prompt toasts are shown this long after receipt
 export const MAX_SOURCES = 16;
 const MAX_ENTRIES = 128, MAX_EVENTS = 8, STATUS_INTERVAL_MS = 250, IDLE_STAMP_INTERVAL_MS = 1000;
 const PALETTE = ['#ffcc00', '#4dd2ff', '#ff6b8b', '#7dff7a', '#c58cff', '#ff9f43', '#e8e8e8', '#2ee6c5'];
 const SOURCE = /^[a-z0-9][a-z0-9._-]{0,39}$/, COLOR = /^#[0-9a-fA-F]{6}$/;
+const TONES = new Set(['good', 'alert', 'neutral']);
+
+export function humanizeKey(key) {
+    const s = String(key ?? '').replace(/^(?:trigger|gesture)\./i, '').replace(/[._-]+/g, ' ').replace(/\s+/g, ' ').trim();
+    return s ? s[0].toUpperCase() + s.slice(1) : '';
+}
+
+function normalizeAnswers(data) {
+    const raw = data?.answers;
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+    const rawTones = data?.tones && typeof data.tones === 'object' ? data.tones : null;
+    const out = [];
+    for (const [key, v] of Object.entries(raw).slice(0, 16)) {
+        if (!key || key.length > 48 || !v || typeof v !== 'object') continue;
+        const tone = rawTones && TONES.has(rawTones[key]) ? rawTones[key] : 'neutral';
+        const conf = finite(v.confidence) ? Math.max(0, Math.min(1, v.confidence)) : null;
+        if (v.type === 'noul' && finite(v.noul)) {
+            out.push({ key, type: 'noul', noul: Math.max(0, Math.min(1, v.noul)), confidence: conf, tone });
+        } else if (v.type === 'choice' && typeof v.choice === 'string' && v.choice) {
+            out.push({ key, type: 'choice', choice: v.choice.slice(0, 48), confidence: conf, tone });
+        } else if (v.type === 'score' && finite(v.score)) {
+            const max = finite(v.max) && v.max > 0 ? v.max : (v.probabilities && typeof v.probabilities === 'object'
+                ? Math.max(1, Object.keys(v.probabilities).length - 1) : 1);
+            out.push({ key, type: 'score', score: Math.max(0, v.score), max, confidence: conf, tone });
+        }
+    }
+    return out.length ? out : null;
+}
+
+export function barTone(value, tone = 'neutral') {
+    if (tone === 'good') return value >= 0.65 ? 'good' : value >= 0.4 ? 'warn' : 'bad';
+    if (tone === 'alert') return value >= 0.65 ? 'bad' : value >= 0.4 ? 'warn' : 'muted';
+    return value >= 0.6 ? 'accent' : 'muted';
+}
 
 export function sourceColor(source) {
     let h = 0;
@@ -50,8 +85,13 @@ export function normalizeAnalysis(message, receivedAt) {
             if (dirs) shapes.push({ type: 'label', dirs, color, text: s.label.slice(0, 80) });
         }
     }
+    const answers = normalizeAnswers(message.data);
+    const detail = typeof message.data?.prompt === 'string' && message.data.prompt.trim()
+        ? message.data.prompt.trim().slice(0, 200)
+        : (typeof message.data?.detail === 'string' && message.data.detail.trim() ? message.data.detail.trim().slice(0, 200) : null);
+    const latencyMs = finite(message.data?.latency_ms) && message.data.latency_ms >= 0 ? Math.round(message.data.latency_ms) : null;
     return { source: message.source, kind: message.kind, frame, at: finite(message.at) ? message.at : null,
-        name: typeof message.name === 'string' ? message.name.slice(0, 40) : null, shapes, receivedAt };
+        name: typeof message.name === 'string' ? message.name.slice(0, 40) : null, shapes, answers, detail, latencyMs, receivedAt };
 }
 
 /**
@@ -76,6 +116,13 @@ export function selectFrameResult(entries, displayed, now) {
     return null;
 }
 
+/** Structured decision answers for a source: kept visible up to HUD_MAX_AGE_MS regardless of the 200 ms spatial window. */
+export function selectHudResult(source, now) {
+    const hud = source?.hud;
+    if (!hud?.answers?.length || now - hud.receivedAt > HUD_MAX_AGE_MS) return null;
+    return { entry: hud, age: now - hud.receivedAt };
+}
+
 /** Results per source, pruned to BUFFER_MS; at most MAX_SOURCES sources (least recently heard dropped). */
 export function createResultBuffer() {
     const sources = new Map();
@@ -84,6 +131,7 @@ export function createResultBuffer() {
             let drop = 0;
             while (drop < s.frames.length && now - s.frames[drop].receivedAt > BUFFER_MS) drop++;
             if (drop) s.frames.splice(0, drop);
+            if (s.hud && now - s.hud.receivedAt > HUD_MAX_AGE_MS) s.hud = null;
             while (s.events.length && now - s.events[0].receivedAt > EVENT_SHOW_MS) s.events.shift();
             if (now - s.lastAt > 10_000) sources.delete(name); // forget a source after 10 s of silence
         }
@@ -98,10 +146,11 @@ export function createResultBuffer() {
                     for (const [name, v] of sources) if (!oldest || v.lastAt < sources.get(oldest).lastAt) oldest = name;
                     sources.delete(oldest);
                 }
-                s = { frames: [], events: [], lastAt: entry.receivedAt, color: sourceColor(entry.source) };
+                s = { frames: [], events: [], hud: null, lastAt: entry.receivedAt, color: sourceColor(entry.source) };
                 sources.set(entry.source, s);
             }
             s.lastAt = entry.receivedAt;
+            if (entry.kind === 'frame' && entry.answers?.length) s.hud = entry;
             const list = entry.kind === 'event' ? s.events : s.frames;
             list.push(entry);
             if (list.length > (entry.kind === 'event' ? MAX_EVENTS : MAX_ENTRIES)) list.shift();
@@ -116,6 +165,11 @@ export function createResultBuffer() {
 export function statusText(name, source, selection, displayed, now) {
     if (selection?.matched) return `● ${name} · frame −${Math.round(selection.delta)} ms`;
     if (selection) return `○ ${name} · unmatched · ${Math.round(selection.age)} ms old`;
+    const hud = selectHudResult(source, now);
+    if (hud) {
+        const lag = hud.entry.latencyMs != null ? `${hud.entry.latencyMs} ms` : `${(hud.age / 1000).toFixed(1)} s`;
+        return `● ${name} · ${lag}`;
+    }
     const latest = source.frames[source.frames.length - 1];
     if (latest && latest.frame != null && displayed != null) {
         const ahead = stampDelta(displayed, latest.frame);
@@ -171,19 +225,144 @@ export function drawShapes(ctx, entry, pane, pixelRatio, scratch = [0, 0]) {
 // Stamps are the phone's clock (seconds off this one): they are only ever compared with each other.
 export function createAnalysisOverlay({ canvas, now = () => performance.now() } = {}) {
     const buffer = createResultBuffer(), scratch = [0, 0];
-    let layer = null, ctx = null, status = null, painted = false, statusAt = -Infinity, statusShown = '';
+    let layer = null, ctx = null, status = null, hud = null, toast = null;
+    let painted = false, statusAt = -Infinity, statusShown = '', hudShown = '', toastShown = '';
+    const hudCards = new Map(); // source -> { card, age, keys, rows: Map<key, { el, type, val, fill, choice, conf }> }
     let displayed = null, stampReadAt = -Infinity, lastStamp = null, lastStampAt = -Infinity, stampStep = null, framesRead = 0, framesStamped = 0;
+    const makeEl = (tag, className, text = '') => {
+        const el = document.createElement(tag);
+        if (className) el.className = className;
+        if (text) el.textContent = text;
+        return el;
+    };
     function ensureLayer() {
         if (layer || typeof document === 'undefined' || !canvas?.parentElement) return !!layer;
         try {
-            layer = document.createElement('canvas');
-            layer.className = 'analysis-overlay'; layer.setAttribute('aria-hidden', 'true');
+            layer = makeEl('canvas', 'analysis-overlay'); layer.setAttribute('aria-hidden', 'true');
             ctx = layer.getContext('2d');
-            status = document.createElement('div');
-            status.className = 'analysis-status'; status.setAttribute('role', 'status'); status.hidden = true;
+            status = makeEl('div', 'analysis-status'); status.setAttribute('role', 'status'); status.hidden = true;
             canvas.parentElement.append(layer, status);
         } catch { layer = null; ctx = null; }
         return !!ctx;
+    }
+    function ensureHud() {
+        if (hud || !ensureLayer()) return !!hud;
+        hud = makeEl('div', 'analysis-hud'); hud.setAttribute('aria-live', 'polite'); hud.hidden = true;
+        canvas.parentElement.append(hud);
+        return true;
+    }
+    function ensureToast() {
+        if (toast || !ensureLayer()) return !!toast;
+        toast = makeEl('div', 'analysis-toast'); toast.setAttribute('role', 'status'); toast.hidden = true;
+        canvas.parentElement.append(toast);
+        return true;
+    }
+    function paintHud(t) {
+        if (!hud) return;
+        const blocks = [];
+        for (const [name, source] of buffer.sources) {
+            const picked = selectHudResult(source, t);
+            if (picked) blocks.push({ name, color: source.color, entry: picked.entry, age: picked.age });
+        }
+        if (!blocks.length) {
+            if (hudShown) { hudShown = ''; hudCards.clear(); hud.hidden = true; hud.replaceChildren?.(); }
+            return;
+        }
+        const sig = JSON.stringify(blocks.map(b => [b.name, b.entry.receivedAt, b.entry.answers, Math.round(b.age / 500)]));
+        if (sig === hudShown) return;
+        hudShown = sig;
+        if (!hud.replaceChildren) {
+            hud.textContent = blocks.map(b => `${b.name}: ${b.entry.answers.map(a => a.type === 'noul' ? `${a.key} ${Math.round(a.noul * 100)}%` : a.type === 'choice' ? `${a.key} ${a.choice}` : `${a.key} ${a.score.toFixed(1)}/${a.max}`).join(', ')}`).join('\n');
+            hud.hidden = false;
+            return;
+        }
+        const activeNames = new Set(blocks.map(b => b.name));
+        let layoutChanged = false;
+        for (const [name, c] of hudCards) if (!activeNames.has(name)) { c.card.remove?.(); hudCards.delete(name); layoutChanged = true; }
+        for (const b of blocks) {
+            const keySig = b.entry.answers.map(a => `${a.key}:${a.type}`).join(',');
+            const ageLabel = b.entry.latencyMs != null ? `${b.entry.latencyMs} ms` : `${(b.age / 1000).toFixed(1)} s`;
+            let existing = hudCards.get(b.name);
+            if (!existing || existing.keys !== keySig) {
+                const card = makeEl('section', 'analysis-hud-source');
+                const head = makeEl('div', 'analysis-hud-head');
+                const dot = makeEl('span', 'analysis-hud-dot'); dot.style.background = b.color;
+                const ageEl = makeEl('span', 'analysis-hud-age', ageLabel);
+                head.append(dot, makeEl('span', 'analysis-hud-name', b.name), ageEl);
+                card.append(head);
+                const rows = new Map();
+                for (const a of b.entry.answers) {
+                    const row = makeEl('div', `analysis-hud-row analysis-hud-${a.type}`);
+                    if (a.type === 'choice') {
+                        const top = makeEl('div', 'analysis-hud-line');
+                        const val = makeEl('span', 'analysis-hud-choice');
+                        const conf = makeEl('span', 'analysis-hud-conf');
+                        const right = makeEl('span', 'analysis-hud-right');
+                        right.append(val, conf);
+                        top.append(makeEl('span', 'analysis-hud-label', humanizeKey(a.key)), right);
+                        row.append(top);
+                        rows.set(a.key, { type: a.type, choice: val, conf });
+                    } else {
+                        const top = makeEl('div', 'analysis-hud-line');
+                        const val = makeEl('span', 'analysis-hud-val');
+                        top.append(makeEl('span', 'analysis-hud-label', humanizeKey(a.key)), val);
+                        const track = makeEl('div', 'analysis-hud-track');
+                        const fill = makeEl('div', 'analysis-hud-fill');
+                        track.append(fill);
+                        row.append(top, track);
+                        rows.set(a.key, { type: a.type, val, fill });
+                    }
+                    card.append(row);
+                }
+                existing = { card, age: ageEl, keys: keySig, rows };
+                hudCards.set(b.name, existing);
+                layoutChanged = true;
+            }
+            existing.age.textContent = ageLabel;
+            // Update values in place so probability bar CSS transitions glide smoothly.
+            for (const a of b.entry.answers) {
+                const r = existing.rows.get(a.key);
+                if (!r) continue;
+                if (a.type === 'choice') {
+                    r.choice.textContent = humanizeKey(a.choice);
+                    r.conf.textContent = a.confidence != null ? `${Math.round(a.confidence * 100)}%` : '';
+                } else {
+                    const frac = a.type === 'noul' ? a.noul : Math.max(0, Math.min(1, a.score / a.max));
+                    r.val.textContent = a.type === 'noul' ? `${Math.round(a.noul * 100)}%` : `${a.score.toFixed(1)} / ${a.max}`;
+                    r.fill.className = `analysis-hud-fill tone-${barTone(frac, a.tone)}`;
+                    r.fill.style.width = `${Math.round(frac * 100)}%`;
+                }
+            }
+        }
+        if (layoutChanged) hud.replaceChildren(...blocks.map(b => hudCards.get(b.name).card));
+        hud.hidden = false;
+    }
+    function paintToast(t) {
+        if (!toast) return;
+        let latest = null;
+        for (const [name, source] of buffer.sources) {
+            const ev = source.events[source.events.length - 1];
+            if (ev && t - ev.receivedAt <= EVENT_SHOW_MS && (!latest || ev.receivedAt > latest.ev.receivedAt))
+                latest = { name, color: source.color, ev };
+        }
+        if (!latest) {
+            if (toastShown) { toastShown = ''; toast.hidden = true; toast.replaceChildren?.(); }
+            return;
+        }
+        const sig = `${latest.name}:${latest.ev.receivedAt}:${latest.ev.name ?? ''}:${latest.ev.detail ?? ''}`;
+        if (sig === toastShown) return;
+        toastShown = sig;
+        const kicker = `${latest.name} · ${humanizeKey(latest.ev.name ?? 'event')}`;
+        if (!toast.replaceChildren) {
+            toast.textContent = latest.ev.detail ? `${kicker}: ${latest.ev.detail}` : kicker;
+            toast.hidden = false;
+            return;
+        }
+        toast.style.borderLeftColor = latest.color;
+        const parts = [makeEl('div', 'analysis-toast-kicker', kicker)];
+        if (latest.ev.detail) parts.push(makeEl('div', 'analysis-toast-body', latest.ev.detail));
+        toast.replaceChildren(...parts);
+        toast.hidden = false;
     }
     function paintStatus(t, lines) {
         if (!status || t - statusAt < STATUS_INTERVAL_MS) return;
@@ -197,6 +376,8 @@ export function createAnalysisOverlay({ canvas, now = () => performance.now() } 
             if (!entry) return;
             buffer.add(entry);
             ensureLayer();
+            if (entry.answers?.length) { ensureHud(); paintHud(t); }
+            if (entry.kind === 'event') { ensureToast(); paintToast(t); }
         },
         wantsStamp() { const t = now(); return buffer.active(t) || t - stampReadAt >= IDLE_STAMP_INTERVAL_MS; },
         /** Per uploaded video frame: its stamp, null if unreadable, undefined if not read. */
@@ -216,7 +397,7 @@ export function createAnalysisOverlay({ canvas, now = () => performance.now() } 
             buffer.prune(t);
             if (!projector || buffer.sources.size === 0) {
                 if (painted) { ctx.clearRect(0, 0, layer.width, layer.height); painted = false; }
-                paintStatus(t, []);
+                paintStatus(t, []); paintHud(t); paintToast(t);
                 return;
             }
             if (layer.width !== projector.width || layer.height !== projector.height) { layer.width = projector.width; layer.height = projector.height; }
@@ -227,7 +408,7 @@ export function createAnalysisOverlay({ canvas, now = () => performance.now() } 
                 const selection = selectFrameResult(source.frames, displayed, t);
                 lines.push(statusText(name, source, selection, displayed, t));
                 const draw = selection ? [selection.entry, ...source.events] : source.events;
-                if (!draw.length) continue;
+                if (!draw.some(e => e.shapes.length)) continue;
                 for (const pane of projector.panes) {
                     ctx.save();
                     ctx.beginPath(); ctx.rect(pane.x, pane.y, pane.width, pane.height); ctx.clip();
@@ -237,7 +418,7 @@ export function createAnalysisOverlay({ canvas, now = () => performance.now() } 
                 painted = true;
             }
             lines.push(displayed != null ? `frame stamp ${displayed}` : 'no frame stamp · drawing latest results');
-            paintStatus(t, lines);
+            paintStatus(t, lines); paintHud(t); paintToast(t);
         },
         /** Viewer diagnostics: are stamps arriving (and the stamp step between consecutive displayed frames). */
         diagnostics() {
@@ -250,7 +431,8 @@ export function createAnalysisOverlay({ canvas, now = () => performance.now() } 
             buffer.clear(); displayed = null;
             if (ctx && painted) { ctx.clearRect(0, 0, layer.width, layer.height); painted = false; }
             paintStatus(Infinity, []); statusAt = -Infinity;
+            paintHud(Infinity); paintToast(Infinity);
         },
-        dispose() { buffer.clear(); layer?.remove(); status?.remove(); layer = ctx = status = null; },
+        dispose() { buffer.clear(); hudCards.clear(); layer?.remove(); status?.remove(); hud?.remove(); toast?.remove(); layer = ctx = status = hud = toast = null; },
     };
 }

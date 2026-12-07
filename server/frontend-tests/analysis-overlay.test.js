@@ -1,8 +1,8 @@
 import { afterEach, describe, expect, test } from 'bun:test';
 import { DEFAULT_CALIBRATION, directionToPackedUV, packedUVToDirection, directionFromAngles, anglesFromDirection, rotationMatrix,
     transformRay, inverseTransformRay, projectionPanes, projectToPane, radians, lensGeometryForPreview } from '../frontend/projection-math.js';
-import { normalizeAnalysis, selectFrameResult, createResultBuffer, statusText, drawShapes, createAnalysisOverlay,
-    MATCH_WINDOW_MS, FALLBACK_MAX_AGE_MS, BUFFER_MS, MAX_SOURCES } from '../frontend/analysis-overlay.js';
+import { normalizeAnalysis, selectFrameResult, selectHudResult, createResultBuffer, statusText, drawShapes, createAnalysisOverlay,
+    humanizeKey, barTone, MATCH_WINDOW_MS, FALLBACK_MAX_AGE_MS, HUD_MAX_AGE_MS, EVENT_SHOW_MS, BUFFER_MS, MAX_SOURCES } from '../frontend/analysis-overlay.js';
 import { createPackedViewer } from '../frontend/packed-viewer.js';
 
 function rng(seed) { let s = seed >>> 0; return () => { s = (s * 1664525 + 1013904223) >>> 0; return s / 4294967296; }; }
@@ -191,6 +191,47 @@ describe('overlay in the live viewer', () => {
         expect(projected).toEqual([]);
         overlay.clear(); expect(status.hidden).toBe(true);
         overlay.dispose(); expect(layer.removed && status.removed).toBe(true);
+    });
+    test('slow decision sources render in the HUD past the 200 ms spatial window and event toasts show spoken prompts', () => {
+        const { created } = dom();
+        let t = 0;
+        const stage = { appended: [], append(...els) { this.appended.push(...els); } };
+        const overlay = createAnalysisOverlay({ canvas: { parentElement: stage }, now: () => t });
+        const projector = { width: 800, height: 400, pixelRatio: 1, panes: [{ kind: 'front', x: 0, y: 0, width: 800, height: 400, project: () => null }] };
+        // Decision reply for frame 1000 arrives when displayed frame is already 1600 (600 ms > MATCH_WINDOW_MS).
+        t = 600; overlay.frame(1600);
+        overlay.receive({ type: 'analysis', source: 'decisions-worn', kind: 'frame', frame: 1000, at: 1, shapes: [],
+            data: { latency_ms: 520, tones: { good_time: 'good' }, answers: {
+                good_time: { type: 'noul', noul: 0.82, confidence: 0.82 },
+                object: { type: 'choice', choice: 'cup_or_bottle', confidence: 0.91 },
+                clutter: { type: 'score', score: 1.5, max: 3, confidence: 0.7 },
+            } } });
+        overlay.draw(projector);
+        const status = created.find(e => e.className === 'analysis-status');
+        const hud = created.find(e => e.className === 'analysis-hud');
+        expect(hud).toBeDefined(); expect(hud.hidden).toBe(false);
+        expect(hud.textContent).toContain('good_time 82%');
+        expect(hud.textContent).toContain('object cup_or_bottle');
+        expect(status.textContent).toContain('● decisions-worn · 520 ms');
+        // Still visible 2 s later; hidden after HUD_MAX_AGE_MS.
+        t = 2600; overlay.frame(3600); overlay.draw(projector); expect(hud.hidden).toBe(false);
+        t = 600 + HUD_MAX_AGE_MS + 100; overlay.frame(7000); overlay.draw(projector); expect(hud.hidden).toBe(true);
+        // Event toast with spoken prompt appears and expires after EVENT_SHOW_MS.
+        overlay.receive({ type: 'analysis', source: 'decisions-worn', kind: 'event', name: 'trigger.good_time_ready', frame: 7000, at: 2,
+            shapes: [], data: { prompt: 'Looks like you have a moment.' } });
+        const toast = created.find(e => e.className === 'analysis-toast');
+        expect(toast).toBeDefined(); expect(toast.hidden).toBe(false);
+        expect(toast.textContent).toContain('Looks like you have a moment.');
+        t += EVENT_SHOW_MS + 50; overlay.draw(projector); expect(toast.hidden).toBe(true);
+        overlay.dispose(); expect(hud.removed && toast.removed).toBe(true);
+    });
+    test('humanizeKey and barTone map question keys and polarities cleanly', () => {
+        expect(humanizeKey('good_time_ready')).toBe('Good time ready');
+        expect(humanizeKey('trigger.good_time_ready')).toBe('Good time ready');
+        expect(humanizeKey('gesture.thumb_up')).toBe('Thumb up');
+        expect(barTone(0.8, 'good')).toBe('good'); expect(barTone(0.5, 'good')).toBe('warn'); expect(barTone(0.2, 'good')).toBe('bad');
+        expect(barTone(0.8, 'alert')).toBe('bad'); expect(barTone(0.2, 'alert')).toBe('muted');
+        expect(barTone(0.7, 'neutral')).toBe('accent'); expect(barTone(0.3, 'neutral')).toBe('muted');
     });
     test('packed viewer hands the overlay each new frame and a projector matching its panes and mount', () => {
         dom();

@@ -88,12 +88,11 @@ on the stream (the consoles). No new transport, no new LiveKit permissions.
   circles ("SDK V1 circles" in Adjust view), its Raw drawing can differ from an analyzer's default model by a few
   pixels near the rim; the perspective views don't depend on the circles.
 - The server logs `{type: "analysis", server_timestamp, source, kind, [name], frame, at, shapes, data}` (`data`
-  null when absent) in the active session's log, and relays the validated message (plus `server_timestamp`) to
-  the other wizards on the stream, never back to the sender nor to the phone. A console whose socket has more
+  null when absent) in a sibling `<session>_analysis.jsonl` file (backed up to R2 alongside `_events.jsonl`),
+  writing one `{type: "analysis_source", source, file}` pointer line into `_events.jsonl` the first time each
+  source appears so playback telemetry stays bounded. It relays the validated message (plus `server_timestamp`)
+  to the other wizards on the stream, never back to the sender nor to the phone. A console whose socket has more
   than 256 KB queued skips analysis messages rather than being disconnected by backpressure.
-- Log volume: a 30 Hz analyzer adds ~30 lines/s (~10 KB/s at 300 B). The saved-preview timeline reader stops at
-  100k lines / 16 MiB per log, so a long session with heavy analysis can truncate playback telemetry; if that
-  matters, move analysis rows to a sibling `<session>_analysis.jsonl`.
 
 ## 4. The console
 
@@ -105,6 +104,13 @@ on the stream (the consoles). No new transport, no new LiveKit permissions.
   whose stamp is ≤ the displayed frame's stamp and within 200 ms of it (stamp arithmetic mod 2^32). With no
   stamps (the displayed frame has none, or the source sends `frame: null`) it falls back to the most recent
   result ≤ 500 ms old by this browser's receipt time. Stamps are never compared with the browser's clock.
+- **Live decisions HUD** (top-right of the view): for slow semantic sources (~1–2 Hz) that include `data.answers`
+  (the `noul` / `choice` / `score` map from Gemini Decisions or Decision 3.0, plus optional `data.tones` map of
+  `good` | `alert` | `neutral` and `data.latency_ms`), the console renders a projector-readable probability panel
+  kept visible for up to 5 s regardless of the 200 ms spatial matching window.
+- **Event toast** (top-left of the view): `kind: "event"` messages (with optional `data.prompt` or `data.detail`)
+  show a brief banner for 4.5 s.
 - Shows a small status per source, bottom-left of the view: `● src · frame −66 ms` (matched, 66 ms older than
-  the displayed frame), `○ src · unmatched · 120 ms old`, `◌ src · ahead of video 340 ms` (results for frames
-  not shown yet), `★ src · picked_up · 0.8 s ago`, `· src · no current result · 1.4 s`.
+  the displayed frame), `● src · 485 ms` (fresh HUD source), `○ src · unmatched · 120 ms old`,
+  `◌ src · ahead of video 340 ms` (results for frames not shown yet), `★ src · picked_up · 0.8 s ago`,
+  `· src · no current result · 1.4 s`.
