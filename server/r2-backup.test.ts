@@ -208,3 +208,31 @@ test('analysis logs are backed up and restorable like event logs', async () => {
     expect(LOG_FILE.test('live_stream/2026-12-03T22-01-30-848Z-3a3d02a2_events.jsonl')).toBe(true);
     expect(LOG_FILE.test('live_stream/2026-12-03T22-01-30-848Z-3a3d02a2_other.jsonl')).toBe(false);
 });
+
+test('parallel segment downloads that finish out of order still reassemble logs in exact offset order', async () => {
+    const b = bucket(), old = await server(b);
+    let expected = '';
+    for (let i = 0; i < 8; i++) {
+        const line = `{"seq":${i}}\n`; expected += line;
+        if (i === 0) await old.write('recordings', SESSION, line);
+        else await appendFile(join(old.dirs.recordings, SESSION), line);
+        expect((await old.backup.run()).failures).toEqual([]);
+    }
+    expect(keys(b, `wozway/logs/recordings/${SESSION}/`)).toHaveLength(8);
+    // Delay earlier segments longer than later ones so parallel downloads complete in reverse order.
+    const origGet = b.get;
+    let inFlight = 0, peakInFlight = 0;
+    b.get = async (k: string, o: any) => {
+        const m = /\/(\d{13})\.jsonl$/.exec(k);
+        inFlight++; peakInFlight = Math.max(peakInFlight, inFlight);
+        try {
+            if (m) await Bun.sleep(Math.max(0, 40 - Number(m[1]) / 3));
+            return await origGet(k, o);
+        } finally { inFlight--; }
+    };
+    const replacement = await server(b);
+    const report = await replacement.backup.restore();
+    expect(report.conflicts).toEqual([]); expect(report.incomplete).toEqual([]);
+    expect(peakInFlight).toBeGreaterThan(1);
+    expect(await replacement.read('recordings', SESSION)).toBe(expected);
+});

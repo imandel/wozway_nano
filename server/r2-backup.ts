@@ -66,6 +66,15 @@ async function entries(dir: string) {
     try { return await readdir(dir, { withFileTypes: true }); } catch (e) { if (missing(e)) return []; throw e; }
 }
 
+/** Run `fn` over `items` with at most `limit` in flight; rejects on the first failure. */
+async function pool<T>(items: T[], limit: number, fn: (item: T, index: number) => Promise<void>) {
+    let next = 0;
+    const workers = Array.from({ length: Math.min(limit, items.length) }, async () => {
+        while (next < items.length) { const i = next++; await fn(items[i]!, i); }
+    });
+    await Promise.all(workers);
+}
+
 export class StateBackup {
     private receipts: Receipts | null = null;
     private running: Promise<BackupResult> | null = null;
@@ -255,13 +264,13 @@ export class StateBackup {
             const entries: any[] = [];
             const scratch = join(this.stateRoot, 'restore-staging');
             await rm(scratch, { recursive: true, force: true }); await mkdir(scratch, { recursive: true, mode: 0o700 });
-            for (const [i, o] of metadata.entries()) {
+            await pool(metadata, 12, async (o, i) => {
                 try {
                     await this.archive.download({ key: o.key, size: o.size, sha256: o.sha256! }, scratch, `${i}.json`);
                     const p = JSON.parse(await Bun.file(join(scratch, `${i}.json`)).text());
                     if (p.status === 'complete' && validPreview(p) && `wozway/previews/${p.id}` === o.key.slice(0, -5)) entries.push(p);
                 } catch { report.incomplete.push(`${o.key}: unreadable recording metadata`); }
-            }
+            });
             await rm(scratch, { recursive: true, force: true });
             if (entries.length) {
                 entries.sort((a, b) => a.createdAt - b.createdAt);
@@ -282,6 +291,9 @@ export class StateBackup {
             segments.push({ offset: Number(m[3]), ref: { key: o.key, size: o.size, sha256: o.sha256 } });
         }
         const work = join(this.stateRoot, 'restore-staging');
+        await rm(work, { recursive: true, force: true }); await mkdir(work, { recursive: true, mode: 0o700 });
+        type LogJob = { path: string; generation: string; latest: boolean; target: string; id: string; chain: RemoteAsset[]; length: number };
+        const logJobs: LogJob[] = [];
         for (const [path, generations] of logs) {
             const ordered = [...generations.keys()].sort(), latest = ordered.at(-1)!;
             for (const generation of ordered) {
@@ -297,40 +309,52 @@ export class StateBackup {
                     else report.restored.push(id);
                     continue;
                 }
-                await rm(work, { recursive: true, force: true }); await mkdir(work, { recursive: true, mode: 0o700 });
-                const assembled = join(work, 'assembled');
+                logJobs.push({ path, generation, latest: generation === latest, target, id, chain, length });
+            }
+        }
+        // Download log segments in parallel (up to 4 logs × 4 segments = 16 fetches) while assembling each
+        // file in exact offset order. Sequential downloads from Tokyo to ENAM R2 took >12 min and stalled boot.
+        await pool(logJobs, 4, async (job, jobIndex) => {
+            const dir = join(work, `job-${jobIndex}`);
+            await mkdir(dir, { recursive: true, mode: 0o700 });
+            try {
+                await pool(job.chain, 4, async (ref, i) => { await this.archive.download(ref, dir, `${i}.segment`); });
+                const assembled = join(dir, 'assembled');
                 const out = await open(assembled, 'wx', 0o600);
                 try {
-                    for (const [i, ref] of chain.entries()) {
-                        await this.archive.download(ref, work, `${i}.segment`);
-                        await out.write(await Bun.file(join(work, `${i}.segment`)).bytes());
-                    }
+                    for (let i = 0; i < job.chain.length; i++) await out.write(await Bun.file(join(dir, `${i}.segment`)).bytes());
                     await out.sync();
                 } finally { await out.close(); }
                 const restoredSha = sha(await Bun.file(assembled).bytes());
-                const local = await localSha(this.roots.recordings, target);
-                if (local && local !== restoredSha) { report.conflicts.push(id); continue; }
-                if (local) report.unchanged.push(id);
+                const local = await localSha(this.roots.recordings, job.target);
+                if (local && local !== restoredSha) { report.conflicts.push(job.id); return; }
+                if (local) report.unchanged.push(job.id);
                 else {
-                    await mkdir(dirname(join(this.roots.recordings, target)), { recursive: true, mode: 0o700 });
-                    await rename(assembled, join(this.roots.recordings, target)); report.restored.push(id);
+                    await mkdir(dirname(join(this.roots.recordings, job.target)), { recursive: true, mode: 0o700 });
+                    await rename(assembled, join(this.roots.recordings, job.target)); report.restored.push(job.id);
                 }
-                if (generation === latest) {
-                    const { fd } = await safeFile(this.roots.recordings, target);
-                    try { receipts.logs[id] = { generation, offset: length, tail: await tail(fd, length) }; } finally { await fd.close(); }
+                if (job.latest) {
+                    const { fd } = await safeFile(this.roots.recordings, job.target);
+                    try { receipts.logs[job.id] = { generation: job.generation, offset: job.length, tail: await tail(fd, job.length) }; } finally { await fd.close(); }
                 }
-            }
-        }
+            } finally { await rm(dir, { recursive: true, force: true }); }
+        });
         await rm(work, { recursive: true, force: true });
 
         // Recordings mirrored earlier: library reads consult local receipts, which died with the server.
         // Live-view recordings and server-synced originals (UUID folders) only; laptop/phone imports are
         // read through their own index, and their upload bookkeeping would be thousands of useless receipts.
         const recordingPrefixes = ['wozway/previews/', ...'0123456789abcdef'.split('').map(h => `wozway/masters/${h}`)];
-        for (const prefix of recordingPrefixes) for await (const o of this.archive.list(prefix)) {
-            if (!o.sha256 || !/^[a-f0-9]{64}$/.test(o.sha256) || !(o.size > 0)) continue;
+        const listed: { key: string; size: number; sha256: string }[] = [];
+        await pool(recordingPrefixes, 8, async prefix => {
+            for await (const o of this.archive.list(prefix)) {
+                if (!o.sha256 || !/^[a-f0-9]{64}$/.test(o.sha256) || !(o.size > 0)) continue;
+                listed.push({ key: o.key, size: o.size, sha256: o.sha256 });
+            }
+        });
+        for (const o of listed) {
             if (dryRun) { report.adopted++; continue; }
-            try { if (await this.archive.adopt({ key: o.key, size: o.size, sha256: o.sha256 })) report.adopted++; } catch { /* outside the archive's key rules */ }
+            try { if (await this.archive.adopt(o)) report.adopted++; } catch { /* outside the archive's key rules */ }
         }
         if (!dryRun) { await mkdir(this.stateRoot, { recursive: true, mode: 0o700 }); await this.save(); }
         return report;
