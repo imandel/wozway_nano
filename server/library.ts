@@ -10,6 +10,7 @@ import { validRemote, type R2Archive, type RemoteAsset } from './r2-archive';
 import { importKey, type BrowserImports, type ImportReceipt } from './r2-imports';
 import type { SessionPurpose } from './session-purpose';
 import { readOfflinePreviews, offlinePreviewId, offlinePreviewName, offlineMasterAsset, type OfflinePreview } from './offline-previews';
+import type { StateBackup } from './r2-backup';
 
 const COOKIE = 'woz_library';
 const TTL = 1800;
@@ -59,7 +60,8 @@ export class RecordingLibrary {
     readonly auth: LibraryAuth;
     constructor(private recordings: string, private masters: string, private previewRoot: string,
         private capture: PreviewCapture | null, secret: string | null, origin?: string,
-        private compatibility?: CompatibilityCopies, private r2?: R2Archive | null, private imports?: BrowserImports | null, private purposes?: SessionPurpose) { this.auth = new LibraryAuth(secret, origin); }
+        private compatibility?: CompatibilityCopies, private r2?: R2Archive | null, private imports?: BrowserImports | null,
+        private purposes?: SessionPurpose, private backup?: StateBackup | null) { this.auth = new LibraryAuth(secret, origin); }
     private async names(root: string) {
         try { return (await readdir(root, { withFileTypes: true })).filter(e => !e.isSymbolicLink()); }
         catch (e: any) { if (e.code === 'ENOENT') return []; throw e; }
@@ -201,7 +203,11 @@ export class RecordingLibrary {
                 size: receipt.sourceMaster.size, projection: 'unknown', browserPlayable: false, remote: offlineMasterAsset(receipt),
                 note: 'Full-quality uploaded original paired by camera filename. This preview uses the camera proxy and camera audio.' });
         }
-        if (item.kind === 'session') await add('log',this.recordings,item._path,basename(item._path),'sensor-log','application/x-ndjson');
+        if (item.kind === 'session') {
+            await add('log',this.recordings,item._path,basename(item._path),'sensor-log','application/x-ndjson');
+            const analysisPath = item._path.replace(/_events\.jsonl$/, '_analysis.jsonl');
+            if (analysisPath !== item._path) await add('analysis',this.recordings,analysisPath,basename(analysisPath),'analysis-log','application/x-ndjson');
+        }
         if (item.kind === 'master') {
             await add('metadata',this.masters,`${item._dir}/recording.json`,'recording.json','metadata','application/json');
             await add('manifest',this.masters,`${item._dir}/manifest.json`,'manifest.json','metadata','application/json');
@@ -236,7 +242,7 @@ export class RecordingLibrary {
             }
             if (!this.auth.allowed(req)) return json({error:'Unauthorized'},401);
             await this.compatibility?.ready;
-            const inventory = await this.inventory();
+            let inventory = await this.inventory();
             if (u.pathname === '/api/library') {
                 const offset = Number(u.searchParams.get('offset') ?? 0), limit = Math.min(100, Number(u.searchParams.get('limit') ?? 50));
                 if (!Number.isInteger(offset) || offset < 0 || !Number.isInteger(limit) || limit < 1) throw new HttpError(400,'Invalid pagination');
@@ -244,7 +250,19 @@ export class RecordingLibrary {
                     nextOffset: offset+limit < inventory.length ? offset+limit : null,
                     capture: { configured: !!this.capture, error: this.capture?.error ?? null } });
             }
-            const item = inventory.find(i=>i.id===parts[3]); if (!item) throw new HttpError(404,'Recording not found');
+            let item = inventory.find(i=>i.id===parts[3]); if (!item) throw new HttpError(404,'Recording not found');
+            // On a fresh server booted with --boot, historical session logs stay in R2 until opened here.
+            if (parts.length === 4 && this.backup && item.kind === 'preview' && typeof item.sessionId === 'string' && typeof item.streamId === 'string' && item.sessionId && item.streamId) {
+                const dir = item.streamId.replaceAll('/', '_');
+                const [ev, an] = await Promise.all([
+                    this.backup.restoreLog(`${dir}/${item.sessionId}_events.jsonl`).catch(() => 'missing'),
+                    this.backup.restoreLog(`${dir}/${item.sessionId}_analysis.jsonl`).catch(() => 'missing'),
+                ]);
+                if (ev === 'restored' || an === 'restored') {
+                    inventory = await this.inventory();
+                    item = inventory.find(i => i.id === parts[3]) ?? item;
+                }
+            }
             if(item.kind==='preview')await this.compatibility?.refresh(item.id);
             const assets = await this.assets(item);
             const importNotes = await this.importedOriginals(item, inventory, assets);
@@ -255,11 +273,19 @@ export class RecordingLibrary {
                 const sessions = inventory.filter(i => i.kind === 'session' && (i.id === item.id ||
                     item.kind !== 'offline-preview' && linkedPreviews.some(p => p.kind === 'preview' && p.sessionId === i.sessionId) ||
                     ['master', 'offline-preview'].includes(item.kind) && item.masterRecordingId && i.masterRecordingId === item.masterRecordingId));
+                const sessionViews = await Promise.all(sessions.map(async s => {
+                    const sAssets = s.id === item!.id ? assets : await this.assets(s);
+                    const hasAnalysis = sAssets.some(a => a.id === 'analysis');
+                    return { sessionId: s.sessionId,
+                        streamStartTime: linkedPreviews.find(p => p.sessionId === s.sessionId)?.streamStartTime ?? s.streamStartTime ?? null,
+                        logUrl: `/api/library/${s.id}/files/log`,
+                        ...(hasAnalysis ? { analysisUrl: `/api/library/${s.id}/files/analysis` } : {}) };
+                }));
                 return json({ ...this.publicItem(item), files:assets.map(a=>this.assetView(item,a)),
                     compatibility: item.kind==='preview' ? this.compatibility?.status(item.id)??null : null,
                     compatibilityRequests: item.kind==='preview' ? this.compatibility?.accepting === true : false,
                     previews: linkedPreviews.map(p=>this.publicItem(p)),
-                    sessions: sessions.map(s=>({sessionId:s.sessionId,streamStartTime:linkedPreviews.find(p=>p.sessionId===s.sessionId)?.streamStartTime ?? s.streamStartTime ?? null,logUrl:`/api/library/${s.id}/files/log`})),
+                    sessions: sessionViews,
                     metadataUrl: `/api/library/${item.id}/metadata`, importNotes,
                     alignment: item.kind === 'offline-preview'
                         ? { timeBasis: 'source-proxy', sensorAligned: false, frameExact: false, audioSource: 'camera-proxy' }

@@ -3,14 +3,14 @@
   "context": "Two views from a 360-degree camera worn by a person, side by side. LEFT half: forward (what is in front of the wearer and their hands). RIGHT half: behind or toward the wearer.",
   "views": ["front:0:0:110", "back:180:0:110"],
   "tones": {
-    "good_time": "good",
+    "interruptible": "good",
     "holding_object": "neutral",
     "interacting": "alert"
   },
   "questions": {
-    "good_time": {
+    "interruptible": {
       "type": "noul",
-      "instructions": "Is this a good moment for a voice assistant to start talking to the wearer?",
+      "instructions": "Is this a good moment for a voice assistant to interrupt and talk to the wearer?",
       "criteria": {
         "true_description": "The wearer appears paused or unoccupied: not talking to another person, not actively using a phone or handling a tool/object, and not navigating a busy doorway or obstacle.",
         "false_description": "The wearer is busy: holding or using an object, tool or phone, talking to someone nearby, or actively walking through a busy area."
@@ -47,9 +47,9 @@
   },
   "triggers": [
     {
-      "name": "good_time_ready",
-      "when": { "good_time": ">=0.68", "interacting": "<=0.4" },
-      "after": { "good_time": "<=0.45", "within_s": 45 },
+      "name": "auto_prompt",
+      "when": { "interruptible": ">=0.68", "interacting": "<=0.4" },
+      "after": { "interruptible": "<=0.45", "within_s": 45 },
       "hold_s": 1.2,
       "cooldown_s": 25,
       "prompt": "Looks like you have a moment. What were you just working on?"

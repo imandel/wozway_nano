@@ -25,7 +25,7 @@ export interface RestoreReport { restored: string[]; unchanged: string[]; confli
 
 const UUID = '[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}';
 /** `<stream dir>/<session>_events.jsonl` and `diagnostics/<ring>.jsonl`, both under the recordings root. */
-export const LOG_FILE = new RegExp(`^(?:[A-Za-z0-9_.-]{1,200}/[A-Za-z0-9_-]{1,100}_(?:events|analysis)\\.jsonl|diagnostics/${UUID}\\.jsonl)$`);
+export const LOG_FILE = new RegExp(`^(?:(?![.]{1,2}/)[A-Za-z0-9_.-]{1,200}/[A-Za-z0-9_-]{1,100}_(?:events|analysis)\\.jsonl|diagnostics/${UUID}\\.jsonl)$`);
 export const STATE_FILE: Record<RootName, RegExp> = {
     recordings: /^(session-purpose|viewer-faults|offline-previews)\.json$/,
     previews: /^journal\.json$/,
@@ -62,6 +62,10 @@ async function readRange(fd: FileHandle, offset: number, length: number) {
 /** Fingerprint of the bytes just before `offset`: a truncated or replaced file no longer matches. */
 const tail = async (fd: FileHandle, offset: number) => sha(await readRange(fd, Math.max(0, offset - TAIL), Math.min(offset, TAIL)));
 const missing = (e: any) => e?.code === 'ENOENT';
+async function localSha(root: string, path: string) {
+    try { const { fd, stat: info } = await safeFile(root, path); try { return sha(await readRange(fd, 0, info.size)); } finally { await fd.close(); } }
+    catch (e) { if (missing(e)) return null; throw e; }
+}
 async function entries(dir: string) {
     try { return await readdir(dir, { withFileTypes: true }); } catch (e) { if (missing(e)) return []; throw e; }
 }
@@ -79,6 +83,7 @@ export class StateBackup {
     private receipts: Receipts | null = null;
     private running: Promise<BackupResult> | null = null;
     private queued: Promise<BackupResult> | null = null;
+    private restoringLogs = new Map<string, Promise<'restored' | 'present' | 'missing'>>();
     private last: { at: number; uploaded: number; failures: BackupResult['failures'] } | null = null;
     private lastSuccessAt: number | null = null;
     private stateRoot: string;
@@ -228,10 +233,6 @@ export class StateBackup {
     async restore({ dryRun = false, logs: logScope = 'all' }: { dryRun?: boolean; logs?: 'all' | 'diagnostics' | 'none' } = {}): Promise<RestoreReport> {
         const report: RestoreReport = { restored: [], unchanged: [], conflicts: [], incomplete: [], adopted: 0 };
         const receipts = await this.load();
-        const localSha = async (root: string, path: string) => {
-            try { const { fd, stat: info } = await safeFile(root, path); try { return sha(await readRange(fd, 0, info.size)); } finally { await fd.close(); } }
-            catch (e) { if (missing(e)) return null; throw e; }
-        };
 
         const newest = new Map<string, { root: RootName; path: string; when: string; ref: RemoteAsset }>();
         for await (const o of this.archive.list('wozway/state/')) {
@@ -361,6 +362,60 @@ export class StateBackup {
         }
         if (!dryRun) { await mkdir(this.stateRoot, { recursive: true, mode: 0o700 }); await this.save(); }
         return report;
+    }
+
+    /**
+     * Restore a single historical log (`<stream>/<session>_(events|analysis).jsonl`) on demand from R2
+     * when a freshly booted server (`--boot`) did not download old logs at startup. Records the receipt
+     * before placing the file so later backup passes never re-upload it.
+     */
+    restoreLog(relativePath: string): Promise<'restored' | 'present' | 'missing'> {
+        if (!LOG_FILE.test(relativePath)) return Promise.resolve('missing');
+        const pending = this.restoringLogs.get(relativePath);
+        if (pending) return pending;
+        const job = this.restoreLogOnce(relativePath).finally(() => { this.restoringLogs.delete(relativePath); });
+        this.restoringLogs.set(relativePath, job);
+        return job;
+    }
+
+    private async restoreLogOnce(relativePath: string): Promise<'restored' | 'present' | 'missing'> {
+        if (await localSha(this.roots.recordings, relativePath)) return 'present';
+        const generations = new Map<string, { offset: number; ref: RemoteAsset }[]>();
+        for await (const o of this.archive.list(`wozway/logs/recordings/${relativePath}/`)) {
+            const m = LOG_KEY.exec(o.key);
+            if (!m || !o.sha256 || m[1] !== relativePath) continue;
+            const segs = generations.get(m[2]!) ?? []; generations.set(m[2]!, segs);
+            segs.push({ offset: Number(m[3]), ref: { key: o.key, size: o.size, sha256: o.sha256 } });
+        }
+        if (!generations.size) return 'missing';
+        const generation = [...generations.keys()].sort().at(-1)!;
+        const segments = generations.get(generation)!.sort((a, b) => a.offset - b.offset);
+        const chain: RemoteAsset[] = []; let length = 0;
+        for (const s of segments) { if (s.offset !== length) break; chain.push(s.ref); length += s.ref.size; }
+        if (!chain.length) return 'missing';
+        const dir = join(this.stateRoot, 'restore-ondemand', `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`);
+        await mkdir(dir, { recursive: true, mode: 0o700 });
+        try {
+            await pool(chain, 8, async (ref, i) => { await this.archive.download(ref, dir, `${i}.segment`); });
+            const assembled = join(dir, 'assembled');
+            const out = await open(assembled, 'wx', 0o600);
+            try {
+                for (let i = 0; i < chain.length; i++) await out.write(await Bun.file(join(dir, `${i}.segment`)).bytes());
+                await out.sync();
+            } finally { await out.close(); }
+            if (this.running) await this.running.catch(() => {});
+            if (await localSha(this.roots.recordings, relativePath)) return 'present';
+            const fd = await open(assembled, 'r');
+            let fileTail = '';
+            try { fileTail = await tail(fd, length); } finally { await fd.close(); }
+            const receipts = await this.load();
+            receipts.logs[`recordings/${relativePath}`] = { generation, offset: length, tail: fileTail };
+            await mkdir(this.stateRoot, { recursive: true, mode: 0o700 });
+            await this.save();
+            await mkdir(dirname(join(this.roots.recordings, relativePath)), { recursive: true, mode: 0o700 });
+            await rename(assembled, join(this.roots.recordings, relativePath));
+            return 'restored';
+        } finally { await rm(dir, { recursive: true, force: true }); }
     }
 }
 

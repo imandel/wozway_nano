@@ -1,7 +1,8 @@
 import maplibregl from 'maplibre-gl';
 import { readRigKey, saveRigKey } from './rig-key.js';
 import { createLiveViewer } from './live-viewer.js';
-import { createLibraryPanel, recordingFromURL } from './recordings.js';
+import { createLibraryPanel, recordingFromURL, replayFromURL, libraryAssetURL } from './recordings.js';
+import { createConsoleReplay } from './console-replay.js';
 import { createManagementPanel } from './management.js';
 import 'maplibre-gl/dist/maplibre-gl.css';
 import ReconnectingWebSocket from 'reconnecting-websocket';
@@ -109,7 +110,8 @@ function sendCommand(action, options = {}) {
 }
 
 const liveViewer = createLiveViewer({ root: document.getElementById('live-panel'), auxiliaryRoot: document, video, stream: wsStreamPath });
-const libraryPanel = createLibraryPanel(document.getElementById('recordings-panel'), () => rigKey);
+let consoleReplay = null, replayPanelEl = null;
+const libraryPanel = createLibraryPanel(document.getElementById('recordings-panel'), () => rigKey, { onReplay: startConsoleReplay });
 void liveViewer.setKey(rigKey);
 const cameraPanel = createCameraPanel(document.getElementById('device-panel'), () => deviceState, () =>
     !rigKey ? 'Key required' : sensorWs.readyState !== WebSocket.OPEN ? 'Control offline · SD unverified' : null,
@@ -142,7 +144,95 @@ if (testSession) {
     document.querySelector(".session-status")?.append(chip);
 }
 const linkedRecording = recordingFromURL(window.location.href);
-if (linkedRecording) void libraryPanel.open(linkedRecording);
+const linkedReplay = replayFromURL(window.location.href);
+if (linkedReplay && rigKey) void libraryPanel.openReplay(linkedReplay);
+else if (linkedRecording) void libraryPanel.open(linkedRecording);
+
+function startConsoleReplay(record, file) {
+    exitConsoleReplay(false);
+    liveViewer.pauseTalk();
+    void liveViewer.leave();
+    resetTracking();
+    const livePanel = document.getElementById('live-panel');
+    replayPanelEl = document.createElement('div');
+    replayPanelEl.id = 'replay-panel';
+    const stage = document.createElement('div'); stage.className = 'video-stage';
+    const rVideo = document.createElement('video'); rVideo.playsInline = true; rVideo.preload = 'metadata'; rVideo.className = 'decoder-source';
+    const rCanvas = document.createElement('canvas'); rCanvas.tabIndex = 0; rCanvas.setAttribute('aria-label', 'Replay camera view.');
+    stage.append(rVideo, rCanvas);
+    const controlsWrap = document.createElement('div'); controlsWrap.className = 'view-controls';
+    const projRoot = document.createElement('div'); projRoot.className = 'replay-projection-controls';
+    controlsWrap.append(projRoot);
+    replayPanelEl.append(stage, controlsWrap);
+    livePanel.append(replayPanelEl);
+    document.documentElement.dataset.replay = 'true';
+    window.scrollTo({ top: 0, behavior: 'auto' });
+
+    const chatEl = document.getElementById('chat-messages');
+    const mapStatusEl = document.getElementById('map-status');
+    consoleReplay = createConsoleReplay({
+        video: rVideo, canvas: rCanvas, projectionRoot: projRoot, barHost: replayPanelEl,
+        record, file, key: rigKey, resolveURL: libraryAssetURL,
+        onGps(trail, jumped) {
+            const coords = gpsTrail.features[0].geometry.coordinates;
+            coords.length = 0;
+            const stride = trail.length > 2048 ? Math.ceil(trail.length / 2048) : 1;
+            for (let i = 0; i < trail.length; i += stride) coords.push([trail[i].lng, trail[i].lat]);
+            const last = trail.at(-1);
+            if (last && (coords.length === 0 || coords.at(-1)[0] !== last.lng || coords.at(-1)[1] !== last.lat)) coords.push([last.lng, last.lat]);
+            map.getSource('gps-trail')?.setData(gpsTrail);
+            if (last) {
+                const firstFix = !currentPosition;
+                currentPosition = [last.lng, last.lat];
+                map.getSource('current-position')?.setData({ type: 'FeatureCollection', features: [{ type: 'Feature', geometry: { type: 'Point', coordinates: currentPosition } }] });
+                if (firstFix || jumped) map.jumpTo({ center: currentPosition, zoom: 15 });
+                else if (isFollowing) map.easeTo({ center: currentPosition, duration: 500, essential: false });
+                if (mapStatusEl) mapStatusEl.textContent = `GPS replay · ${last.lat.toFixed(4)}, ${last.lng.toFixed(4)}`;
+            } else {
+                currentPosition = null;
+                map.getSource('current-position')?.setData({ type: 'FeatureCollection', features: [] });
+                if (mapStatusEl) mapStatusEl.textContent = 'GPS -';
+            }
+        },
+        onSensors(speedWindow, accelWindow) {
+            resetSensors();
+            for (const p of speedWindow) if (p.speed != null) pushSpeed(p.at, p.speed, p.accuracy);
+            for (const a of accelWindow) pushAcceleration(a.at, a.x, a.y, a.z);
+        },
+        onSpeech(items) {
+            if (!chatEl) return;
+            chatEl.replaceChildren();
+            for (const s of [...items].reverse().slice(0, 30)) {
+                const row = document.createElement('button');
+                row.type = 'button'; row.className = 'action-button'; row.disabled = true;
+                row.textContent = s.text;
+                chatEl.append(row);
+            }
+        },
+        onExit: () => exitConsoleReplay(true),
+    });
+    const replayFocus = document.createElement('button');
+    const syncFocusBtn = () => {
+        const on = document.documentElement.dataset.focus === 'true';
+        replayFocus.setAttribute('aria-pressed', String(on));
+        replayFocus.textContent = on ? 'Exit focus' : 'Focus';
+    };
+    syncFocusBtn();
+    replayFocus.onclick = () => { setFocusMode(document.documentElement.dataset.focus !== 'true'); syncFocusBtn(); };
+    replayPanelEl.querySelector('.replay-bar')?.insertBefore(replayFocus, replayPanelEl.querySelector('.replay-bar')?.lastElementChild ?? null);
+    window.dispatchEvent(new Event('resize'));
+}
+
+function exitConsoleReplay(rejoinLive = true) {
+    if (!consoleReplay) return;
+    consoleReplay.dispose(); consoleReplay = null;
+    replayPanelEl?.remove(); replayPanelEl = null;
+    delete document.documentElement.dataset.replay;
+    resetTracking();
+    speechPanel.render();
+    if (rejoinLive && rigKey) void liveViewer.setKey(rigKey);
+    window.dispatchEvent(new Event('resize'));
+}
 const rigKeyInput = document.getElementById('rig-key');
 rigKeyInput.value = rigKey;
 document.getElementById('rig-key-form').onsubmit = event => {
@@ -156,7 +246,8 @@ document.getElementById('rig-key-form').onsubmit = event => {
     setup.open = !rigKey;
     if (rigKey) {
         setupButton.focus();
-        if (linkedRecording) void libraryPanel.open(linkedRecording);
+        if (linkedReplay) void libraryPanel.openReplay(linkedReplay);
+        else if (linkedRecording) void libraryPanel.open(linkedRecording);
     }
 };
 
@@ -198,7 +289,7 @@ sensorWs.onmessage = (event) => {
 };
 
 function handleServerMessage(msg) {
-    liveViewer.updateDevice(msg);
+    if (!consoleReplay) liveViewer.updateDevice(msg);
     managementPanel.receive(msg);
     switch (msg.type) {
         case 'management_result':
@@ -233,7 +324,7 @@ function handleServerMessage(msg) {
             break;
 
         case 'sensor_update':
-            handleSensorUpdate(msg);
+            if (!consoleReplay) handleSensorUpdate(msg);
             break;
 
         case 'error':
@@ -368,6 +459,7 @@ const gpsTrail = {
 
 let locationReceivedAt = 0;
 const locationTimer = setInterval(() => {
+    if (consoleReplay) return;
     const fresh = deviceState.connected && locationReceivedAt && Date.now() - locationReceivedAt < 15000;
     const node = document.getElementById('map-status');
     const text = fresh && currentPosition ? `${currentPosition[1].toFixed(5)}, ${currentPosition[0].toFixed(5)}`

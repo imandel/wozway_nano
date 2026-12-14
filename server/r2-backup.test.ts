@@ -252,4 +252,10 @@ test('boot restore (logs: diagnostics) skips historical session logs while keepi
     // Subsequent backups on the fresh server never touch or delete the un-restored session log in R2.
     expect((await replacement.backup.run()).failures).toEqual([]);
     expect(archived(b, SESSION)).toBe('{"type":"session_header"}\n');
+    // On-demand single-log restore fetches it when opened for replay, and does not re-upload on later backups.
+    expect(await replacement.backup.restoreLog(SESSION)).toBe('restored');
+    expect(await replacement.read('recordings', SESSION)).toBe('{"type":"session_header"}\n');
+    expect(await replacement.backup.restoreLog(SESSION)).toBe('present');
+    expect(await replacement.backup.restoreLog('../escape_events.jsonl')).toBe('missing');
+    expect((await replacement.backup.run()).uploaded).toBe(0);
 });

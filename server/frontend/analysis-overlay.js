@@ -430,6 +430,22 @@ export function createAnalysisOverlay({ canvas, now = () => performance.now() } 
             }
             return parts.join(' | ');
         },
+        /** Replay mode: replace buffered entries with pre-normalized entries for the current playhead. */
+        setSnapshot(entries) {
+            const t = now();
+            buffer.clear();
+            if (entries?.length) ensureLayer();
+            let hasHud = false, hasEvent = false;
+            for (const entry of entries ?? []) {
+                if (!entry) continue;
+                buffer.add({ ...entry, receivedAt: t });
+                if (entry.answers?.length) hasHud = true;
+                if (entry.kind === 'event') hasEvent = true;
+            }
+            if (hasHud) ensureHud();
+            if (hasEvent) ensureToast();
+            paintHud(t); paintToast(t);
+        },
         clear() {
             buffer.clear(); displayed = null;
             if (ctx && painted) { ctx.clearRect(0, 0, layer.width, layer.height); painted = false; }

@@ -595,7 +595,8 @@ if (capture) {
 const diagnostics = new DiagnosticsLog(config.recordingsPath, sharedSecret);
 // Labels only: separating real runs from bench tests never deletes or hides either.
 const sessionPurpose = new SessionPurpose(config.recordingsPath);
-const library = new RecordingLibrary(config.recordingsPath, Bun.env.MASTER_RECORDINGS_PATH ?? join(config.recordingsPath, 'masters'), previewRoot, capture, sharedSecret, Bun.env.WIZARD_PUBLIC_ORIGIN, compatibility, r2Archive, importsFromEnv(Bun.env), sessionPurpose);
+const stateBackup = r2Archive ? new StateBackup(r2Archive, backupRootsFromEnv(Bun.env), Bun.env.R2_ARCHIVE_STATE!) : null;
+const library = new RecordingLibrary(config.recordingsPath, Bun.env.MASTER_RECORDINGS_PATH ?? join(config.recordingsPath, 'masters'), previewRoot, capture, sharedSecret, Bun.env.WIZARD_PUBLIC_ORIGIN, compatibility, r2Archive, importsFromEnv(Bun.env), sessionPurpose, stateBackup);
 // Durable multipart progress survives restart; active previews are never touched.
 // One mirror at a time: the timer and a stop request share this chain.
 let mirrorChain: Promise<void> = Promise.resolve();
@@ -614,7 +615,6 @@ r2MirrorTimer?.unref();
 
 // Session logs, diagnostics and records exist only on this disk unless copied off it (2026-11: a
 // deleted droplet took every session log with it). Recordings themselves are archived above.
-const stateBackup = r2Archive ? new StateBackup(r2Archive, backupRootsFromEnv(Bun.env), Bun.env.R2_ARCHIVE_STATE!) : null;
 if (!stateBackup) console.warn('R2 archive not configured: session logs, records and recordings are NOT copied off this server');
 let backupProblem = '';
 const runBackup = async () => {

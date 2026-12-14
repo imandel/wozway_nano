@@ -106,7 +106,7 @@ class TriggersAndHud(unittest.TestCase):
     def test_live_hud_and_trigger_messages_pass_server_validation(self):
         qset = decisions.load_question_set("worn")
         raw = {
-            "good_time": {"type": "noul", "noul": 0.84, "confidence": 0.84},
+            "interruptible": {"type": "noul", "noul": 0.84, "confidence": 0.84},
             "holding_object": {"type": "noul", "noul": 0.2, "confidence": 0.8},
             "object": {"type": "choice", "choice": "nothing", "confidence": 0.9},
             "moving": {"type": "noul", "noul": 0.1, "confidence": 0.9},
@@ -117,7 +117,7 @@ class TriggersAndHud(unittest.TestCase):
         msgs = [
             {"type": "analysis", "source": source, "kind": "frame", "frame": 123456, "at": now_ms, "shapes": [],
              "data": {"answers": decisions.hud_answers(raw, qset), "tones": qset["tones"], "latency_ms": 485}},
-            {"type": "analysis", "source": source, "kind": "event", "name": decisions.event_name("trigger", "good_time_ready"),
+            {"type": "analysis", "source": source, "kind": "event", "name": decisions.event_name("trigger", "auto_prompt"),
              "frame": 123456, "at": now_ms, "shapes": [], "data": {"prompt": "Looks like you have a moment."}},
             {"type": "analysis", "source": "hands", "kind": "event", "name": decisions.event_name("gesture", "Thumb_Up"),
              "frame": 123456, "at": now_ms, "shapes": [], "data": {"gesture": "Thumb_Up", "prompt": "Hi?"}},

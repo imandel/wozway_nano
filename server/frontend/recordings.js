@@ -9,6 +9,12 @@ export function recordingFromURL(value) {
         return RECORDING_ID.test(id || '') ? id : null;
     } catch { return null; }
 }
+export function replayFromURL(value) {
+    try {
+        const id = new URL(value).searchParams.get('replay');
+        return RECORDING_ID.test(id || '') ? id : null;
+    } catch { return null; }
+}
 export function recordingTitle(record) {
     return record.kind === 'offline-preview' ? `Offline preview / ${record.status === 'complete' ? 'Ready' : record.status}` : `${record.kind} / ${record.status}`;
 }
@@ -128,7 +134,7 @@ function createCompatibilityPanel(root, initialRecord, key, onDetail) {
     return { dispose() { disposed = true; operation.abort(); prepare.onclick = null; refresh.onclick = null; prepare.disabled = true; refresh.disabled = true; status.textContent += ' Checks stopped; reopen the recording to resume.'; } };
 }
 
-export function createLibraryPanel(root, getKey) {
+export function createLibraryPanel(root, getKey, { onReplay = null } = {}) {
     const list = root.querySelector('#library-list'), detail = root.querySelector('#library-detail'), status = root.querySelector('#library-status');
     let epoch = 0, request = null, player = null, compatibilityPanel = null, disposed = false, authQueue = Promise.resolve(), sessionKey = '';
     const codecProbe = document.createElement('video'); // Capability query only: no source, attach or playback.
@@ -220,6 +226,12 @@ export function createLibraryPanel(root, getKey) {
                         const supported = supportsPreview(file, codecProbe), button = node('button', fresh.kind === 'offline-preview' ? 'Play offline preview' : file.id === 'compatibility' ? 'Play compatible copy' : 'Play original preview');
                         button.disabled = !supported;
                         button.onclick = () => showPlayer(file, fresh); li.append(button);
+                        if (onReplay) {
+                            const replayBtn = node('button', 'Replay in console', 'primary');
+                            replayBtn.disabled = !supported;
+                            replayBtn.onclick = () => { root.open = false; onReplay(fresh, file); };
+                            li.append(replayBtn);
+                        }
                         if (!supported) li.append(node('span', fresh.kind === 'offline-preview'
                             ? 'This browser cannot play H.264 / AAC. Download the preview or open it in a browser with MP4 support.'
                             : 'This browser reports no support for these video/audio codecs. Download the original or prepare a compatible copy below.', 'camera-note'));
@@ -240,6 +252,7 @@ export function createLibraryPanel(root, getKey) {
             if (record.metadataUrl) detail.append(assetLink({ url: record.metadataUrl }, 'Download association / alignment metadata'));
             for (const session of record.sessions || []) {
                 if (session.logUrl) { const line = node('p'); line.append(assetLink({ url: `${libraryAssetURL(session.logUrl)}?download=1` }, 'Download associated sensor / event log')); detail.append(line); }
+                if (session.analysisUrl) { const line = node('p'); line.append(assetLink({ url: `${libraryAssetURL(session.analysisUrl)}?download=1` }, 'Download analysis overlay log')); detail.append(line); }
             }
             for (const preview of record.previews || []) { if (preview.id === record.id) continue; const b = node('button', preview.kind === 'offline-preview' ? `Offline preview · ${preview.name}` : `Associated preview · ${preview.status}`); b.onclick = () => void select(preview); detail.append(b); }
             status.textContent = `${recordingTitle(record)}. Downloads stream directly to the browser.`;
@@ -282,6 +295,19 @@ export function createLibraryPanel(root, getKey) {
             await select({id,kind:id.split('-')[0],status:'loading'});
             if(!disposed) root.scrollIntoView({block:'start'});
         } catch(e) { if(current === epoch && !disposed) status.textContent=e.message || 'Recording unavailable.'; }
+    }, async openReplay(id) {
+        if (!RECORDING_ID.test(id || '') || !onReplay || disposed) return;
+        const current = ++epoch, key = getKey();
+        if (!key) return;
+        try {
+            await authorize(key, current);
+            if (current !== epoch || disposed) return;
+            const record = await json(`/api/library/${encodeURIComponent(id)}`, new AbortController().signal, key);
+            if (current !== epoch || disposed) return;
+            const playable = [...(record.files || [])].sort((a, b) => Number(b.id === 'compatibility') - Number(a.id === 'compatibility'))
+                .find(f => isPlayablePreview(f) && supportsPreview(f, codecProbe));
+            if (playable) onReplay(record, playable);
+        } catch (e) { console.error('Replay open failed:', e); }
     }, pause() {
         // Closing the drawer stops local playback/polling, not other tabs' read sessions.
         ++epoch; request?.abort(); compatibilityPanel?.dispose(); compatibilityPanel = null;
