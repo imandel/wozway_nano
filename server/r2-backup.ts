@@ -225,7 +225,7 @@ export class StateBackup {
      * generation reassembled from contiguous segments, and receipts so library reads of archived
      * recordings and later backup passes both resume. Never overwrites a local file that differs.
      */
-    async restore({ dryRun = false }: { dryRun?: boolean } = {}): Promise<RestoreReport> {
+    async restore({ dryRun = false, logs: logScope = 'all' }: { dryRun?: boolean; logs?: 'all' | 'diagnostics' | 'none' } = {}): Promise<RestoreReport> {
         const report: RestoreReport = { restored: [], unchanged: [], conflicts: [], incomplete: [], adopted: 0 };
         const receipts = await this.load();
         const localSha = async (root: string, path: string) => {
@@ -283,12 +283,15 @@ export class StateBackup {
         }
 
         const logs = new Map<string, Map<string, { offset: number; ref: RemoteAsset }[]>>();
-        for await (const o of this.archive.list('wozway/logs/recordings/')) {
-            const m = LOG_KEY.exec(o.key);
-            if (!m || !o.sha256 || !LOG_FILE.test(m[1]!)) continue;
-            const generations = logs.get(m[1]!) ?? new Map(); logs.set(m[1]!, generations);
-            const segments = generations.get(m[2]!) ?? []; generations.set(m[2]!, segments);
-            segments.push({ offset: Number(m[3]), ref: { key: o.key, size: o.size, sha256: o.sha256 } });
+        if (logScope !== 'none') {
+            const logPrefix = logScope === 'diagnostics' ? 'wozway/logs/recordings/diagnostics/' : 'wozway/logs/recordings/';
+            for await (const o of this.archive.list(logPrefix)) {
+                const m = LOG_KEY.exec(o.key);
+                if (!m || !o.sha256 || !LOG_FILE.test(m[1]!)) continue;
+                const generations = logs.get(m[1]!) ?? new Map(); logs.set(m[1]!, generations);
+                const segments = generations.get(m[2]!) ?? []; generations.set(m[2]!, segments);
+                segments.push({ offset: Number(m[3]), ref: { key: o.key, size: o.size, sha256: o.sha256 } });
+            }
         }
         const work = join(this.stateRoot, 'restore-staging');
         await rm(work, { recursive: true, force: true }); await mkdir(work, { recursive: true, mode: 0o700 });

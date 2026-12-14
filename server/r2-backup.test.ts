@@ -236,3 +236,20 @@ test('parallel segment downloads that finish out of order still reassemble logs 
     expect(peakInFlight).toBeGreaterThan(1);
     expect(await replacement.read('recordings', SESSION)).toBe(expected);
 });
+
+test('boot restore (logs: diagnostics) skips historical session logs while keeping state, receipts and diagnostics', async () => {
+    const b = bucket(), old = await server(b);
+    await old.write('recordings', SESSION, '{"type":"session_header"}\n');
+    await old.write('recordings', `diagnostics/${RING}.jsonl`, '{"event":"service_started"}\n');
+    await old.write('recordings', 'session-purpose.json', '{"version":1,"sessions":{"a":"test"}}');
+    expect((await old.backup.run()).failures).toEqual([]);
+    const replacement = await server(b);
+    const report = await replacement.backup.restore({ logs: 'diagnostics' });
+    expect(report.conflicts).toEqual([]); expect(report.incomplete).toEqual([]);
+    expect(report.restored).toContain('recordings/session-purpose.json');
+    expect(report.restored).toContain(`recordings/diagnostics/${RING}.jsonl`);
+    expect(report.restored).not.toContain(`recordings/${SESSION}`);
+    // Subsequent backups on the fresh server never touch or delete the un-restored session log in R2.
+    expect((await replacement.backup.run()).failures).toEqual([]);
+    expect(archived(b, SESSION)).toBe('{"type":"session_header"}\n');
+});

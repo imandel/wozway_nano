@@ -167,7 +167,8 @@ Type=oneshot
 RemainAfterExit=yes
 WorkingDirectory=/srv/wozway-preview/server
 EnvironmentFile=/etc/wozway-preview/backend.env
-ExecStart=/usr/local/bin/bun tools/r2-restore.ts
+# Restore state JSONs, recording receipts and diagnostics only (~2 s); historical session logs stay in R2.
+ExecStart=/usr/local/bin/bun tools/r2-restore.ts --boot
 SuccessExitStatus=2
 Restart=on-failure
 RestartSec=15
