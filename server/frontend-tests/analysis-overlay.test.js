@@ -107,12 +107,13 @@ describe('result selection', () => {
         expect(buffer.sources.has('s39')).toBe(true);
         buffer.prune(20_000); expect(buffer.sources.size).toBe(0);
     });
-    test('status says matched or not, and how old', () => {
+    test('status says matched or not, and hides healthy sources when onlyProblems is set', () => {
         const source = { frames: [entry(1000, 0)], events: [], lastAt: 0 };
-        expect(statusText('hands', source, { matched: true, delta: 66 }, 1066, 0)).toBe('● hands · frame −66 ms');
-        expect(statusText('hands', source, { matched: false, age: 120 }, null, 0)).toBe('○ hands · unmatched · 120 ms old');
-        expect(statusText('hands', source, null, 900, 0)).toBe('◌ hands · ahead of video 100 ms');
-        expect(statusText('hands', source, null, 5000, 1500)).toBe('· hands · no current result · 1.5 s');
+        expect(statusText('hands', source, { matched: true, delta: 66 }, 1066, 0)).toBe('hands · frame -66 ms');
+        expect(statusText('hands', source, { matched: true, delta: 66 }, 1066, 0, { onlyProblems: true })).toBe('');
+        expect(statusText('hands', source, { matched: false, age: 120 }, null, 0)).toBe('hands · unmatched · 120 ms old');
+        expect(statusText('hands', source, null, 900, 0)).toBe('hands · ahead of video 100 ms');
+        expect(statusText('hands', source, null, 5000, 1500)).toBe('hands · stale · 1.5 s');
     });
 });
 
@@ -184,11 +185,13 @@ describe('overlay in the live viewer', () => {
         t = 10; overlay.frame(1033); overlay.draw(projector);
         expect(layer.width).toBe(800); expect(projected).toEqual(['front', 'rear']);
         expect(layer.calls.filter(c => c[0] === 'arc')).toHaveLength(1);
-        expect(status.textContent).toBe('● hands · frame −33 ms\nframe stamp 1033');
-        expect(status.hidden).toBe(false);
-        // A displayed frame 300 ms later: the result is stale for it and is not drawn.
+        // Healthy matched source stays out of the way on the video; full status lives in diagnostics().
+        expect(status.hidden).toBe(true);
+        expect(overlay.diagnostics()).toContain('hands · frame -33 ms');
+        // A displayed frame 300 ms later: the result is stale for it, not drawn, and surfaced on the status banner.
         t = 400; overlay.frame(1333); projected.length = 0; overlay.draw(projector);
         expect(projected).toEqual([]);
+        expect(status.hidden).toBe(false); expect(status.textContent).toContain('hands · stale');
         overlay.clear(); expect(status.hidden).toBe(true);
         overlay.dispose(); expect(layer.removed && status.removed).toBe(true);
     });
@@ -212,7 +215,9 @@ describe('overlay in the live viewer', () => {
         expect(hud).toBeDefined(); expect(hud.hidden).toBe(false);
         expect(hud.textContent).toContain('good_time 82%');
         expect(hud.textContent).toContain('object cup_or_bottle');
-        expect(status.textContent).toContain('● decisions-worn · 520 ms');
+        // Healthy HUD source keeps the error/status overlay hidden; latency stays in diagnostics().
+        expect(status.hidden).toBe(true);
+        expect(overlay.diagnostics()).toContain('decisions-worn · 520 ms');
         // Still visible 2 s later; hidden after HUD_MAX_AGE_MS.
         t = 2600; overlay.frame(3600); overlay.draw(projector); expect(hud.hidden).toBe(false);
         t = 600 + HUD_MAX_AGE_MS + 100; overlay.frame(7000); overlay.draw(projector); expect(hud.hidden).toBe(true);

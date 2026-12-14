@@ -406,17 +406,21 @@ export function bindProjectionControls(root, viewer) {
         root.querySelectorAll('[data-mount]').forEach(el => { el.value = String(Math.round(state.mount[el.dataset.mount] * 10) / 10); });
         root.querySelectorAll('[data-roll]').forEach(el => { el.disabled = state.mode === 'raw'; });
         root.querySelectorAll('[data-forward]').forEach(el => { el.disabled = state.mode !== 'sphere'; });
-        const level = state.manual ? 'Manual alignment · use Reset views for auto' : ({ ready: 'Camera level: auto', moving: 'Camera level: held during motion', waiting: 'Camera level: waiting for a quiet hold', stale: 'Camera level: stale', invalid: 'Camera level: invalid IMU', unsupported: 'Camera level: unsupported profile', unavailable: 'Camera level: unavailable' }[state.cameraLevel]);
-        root.querySelectorAll('[data-level]').forEach(el => { el.textContent = level + (!state.manual && state.alternate ? ' · side-axis fallback' : ''); });
-        root.querySelectorAll('[data-mount-note]').forEach(el => { el.textContent = 'Drag or swap views without disabling auto level. Reset views uses the latest camera level, when available. Front and Back are interchangeable; auto level is setup alignment, not stabilization.'; });
+        // Only show alignment status when manual or not yet levelled; normal auto-level needs no banner.
+        const level = state.manual ? 'Manual alignment' : ({
+            ready: '', moving: '', unavailable: '',
+            waiting: 'Waiting for level', stale: 'Level stale',
+            invalid: 'Invalid camera IMU', unsupported: 'Unsupported IMU profile',
+        }[state.cameraLevel] ?? '');
+        root.querySelectorAll('[data-level]').forEach(el => { el.textContent = level; el.hidden = !level; });
         root.querySelectorAll('[data-optics]').forEach(el => { el.textContent = state.optics; });
     }) ?? (() => {});
     return () => { events.abort(); unsubscribe(); };
 }
 export function projectionControls() {
     return `<div class="projection-toolbar"><label class="projection-choice">View <select data-view-select aria-label="Video projection"><option value="raw">Raw</option><option value="front">Front</option><option value="rear">Back</option><option value="both">Both</option><option value="sphere">Sphere</option></select></label>
-    <details class="projection-adjustments"><summary>Adjust view</summary><div class="projection-adjustment-content"><p data-mount-note></p><div class="mount-actions"><button data-reset-auto title="Restore camera-derived level and opposite default views">Reset views</button><button data-swap-sides>Swap front / back</button></div>
+    <details class="projection-adjustments"><summary>Adjust view</summary><div class="projection-adjustment-content"><div class="mount-actions"><button data-reset-auto title="Restore camera level and default views">Reset views</button><button data-swap-sides>Swap front / back</button></div>
     <div class="projection-sphere-tools" data-sphere-tools hidden><label class="projection-fov">Zoom <input data-fov type="range" min="30" max="140" step="1" value="90" aria-label="Zoom: horizontal field of view of the selected view"><output data-fov-value>90°</output></label><button data-reset-view>Reset Sphere</button></div>
     <details class="projection-alignment"><summary>Manual alignment</summary><div class="mount-actions"><button data-roll="-90" disabled>Rotate −90°</button><button data-roll="90" disabled>Rotate +90°</button><button data-roll="-1" disabled>Level −1°</button><button data-roll="1" disabled>Level +1°</button></div>
-    <div class="mount-fields">${['yaw','pitch','roll'].map(k => `<label>${k[0].toUpperCase()+k.slice(1)} <input data-mount="${k}" type="number" min="${k==='pitch'?-90:-180}" max="${k==='pitch'?90:180}" step="any" value="0">°</label>`).join('')}</div><div class="mount-actions"><button data-forward disabled title="Use this Sphere direction as the shared reference for both views">Use view as front</button><button data-reset-mount>Zero manual alignment</button></div><p>Manual alignment pauses auto level until Reset views. Only affects this viewer and source, not the recording.</p></details><p class="projection-optics" data-optics></p></div></details></div><p class="projection-level" data-level role="status">Camera level: unavailable</p>`;
+    <div class="mount-fields">${['yaw','pitch','roll'].map(k => `<label>${k[0].toUpperCase()+k.slice(1)} <input data-mount="${k}" type="number" min="${k==='pitch'?-90:-180}" max="${k==='pitch'?90:180}" step="any" value="0">°</label>`).join('')}</div><div class="mount-actions"><button data-forward disabled title="Use this Sphere direction as front">Use view as front</button><button data-reset-mount>Zero alignment</button></div><p class="projection-optics" data-optics></p></details></div></details></div><p class="projection-level" data-level role="status" hidden></p>`;
 }

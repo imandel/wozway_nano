@@ -120,8 +120,8 @@ export function createCameraPanel(root, device, controlHint = () => null, send =
         }
         if (el('camera-imaging')) {
             const idle = d?.connected === true && f.idle && f.mediaIdle && d.session === 'idle' && !status?.ownedId;
-            const summary = status?.imagingSummary ? `Camera: ${status.imagingSummary}` : 'Every session start applies the rig camera settings: auto exposure and colour, per-lens exposure, HDR off.';
-            announce('camera-imaging', status?.imagingWarning ? `${summary} · ${status.imagingWarning}` : summary);
+            const parts = [status?.imagingSummary, status?.imagingWarning].filter(Boolean);
+            announce('camera-imaging', parts.join(' · '));
             for (const id of ['btn-read-imaging', 'btn-camera-auto']) if (el(id)) el(id).disabled = !idle || !!status?.operation;
         }
         const report = (label, value) => label + '\n' + (value

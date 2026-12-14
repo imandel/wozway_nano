@@ -20,7 +20,7 @@ export function createManagementPanel(root, send, getDevice) {
     root.innerHTML = `<details class="management"><summary>Phone management</summary><label class="camera-label">Phone media volume <input id="phone-volume" type="range" min="0" max="100" value="50"></label><button id="send-volume">Set volume</button><button id="request-diagnostics">Collect diagnostics</button><div class="device-buttons"><button id="reboot-phone">Reboot phone…</button></div><p id="management-status" role="status" class="camera-note"></p><p id="rig-phases" class="camera-note"></p><pre id="phone-diagnostics"></pre></details>`;
     const el = id => root.querySelector(`#${id}`), events = new AbortController();
     const message = text => { el('management-status').textContent = text; };
-    const command = (action, options = {}) => { if (!getDevice().connected) { message('Phone control is not connected.'); return; } message(send(action, options) ? 'Requested; waiting for phone acknowledgement.' : 'Control channel unavailable.'); };
+    const command = (action, options = {}) => { if (!getDevice().connected) { message('Phone offline.'); return; } message(send(action, options) ? 'Sent.' : 'Control offline.'); };
     el('send-volume').addEventListener('click', () => command('set_volume', { percent: Number(el('phone-volume').value) }), { signal: events.signal });
     el('request-diagnostics').addEventListener('click', () => command('collect_diagnostics'), { signal: events.signal });
     el('reboot-phone').addEventListener('click', () => { if (confirm('Reboot the rig phone? This interrupts connectivity. Android will refuse if camera/session ownership is not idle.')) command('reboot_phone'); }, { signal: events.signal });

@@ -16,7 +16,7 @@ const SOURCE = /^[a-z0-9][a-z0-9._-]{0,39}$/, COLOR = /^#[0-9a-fA-F]{6}$/;
 const TONES = new Set(['good', 'alert', 'neutral']);
 
 export function humanizeKey(key) {
-    const s = String(key ?? '').replace(/^(?:trigger|gesture)\./i, '').replace(/[._-]+/g, ' ').replace(/\s+/g, ' ').trim();
+    const s = String(key ?? '').replace(/^(?:trigger|gesture|decisions)[._-]/i, '').replace(/[._-]+/g, ' ').replace(/\s+/g, ' ').trim();
     return s ? s[0].toUpperCase() + s.slice(1) : '';
 }
 
@@ -161,23 +161,25 @@ export function createResultBuffer() {
     };
 }
 
-/** Human status for one source: age, matched to the displayed frame or not. */
-export function statusText(name, source, selection, displayed, now) {
-    if (selection?.matched) return `● ${name} · frame −${Math.round(selection.delta)} ms`;
-    if (selection) return `○ ${name} · unmatched · ${Math.round(selection.age)} ms old`;
+/** Human status for one source (diagnostics and exception banner). Empty string when healthy if `onlyProblems`. */
+export function statusText(name, source, selection, displayed, now, { onlyProblems = false } = {}) {
+    if (selection?.matched) return onlyProblems ? '' : `${name} · frame -${Math.round(selection.delta)} ms`;
+    if (selection) return `${name} · unmatched · ${Math.round(selection.age)} ms old`;
     const hud = selectHudResult(source, now);
     if (hud) {
+        if (onlyProblems) return '';
         const lag = hud.entry.latencyMs != null ? `${hud.entry.latencyMs} ms` : `${(hud.age / 1000).toFixed(1)} s`;
-        return `● ${name} · ${lag}`;
+        return `${name} · ${lag}`;
     }
     const latest = source.frames[source.frames.length - 1];
     if (latest && latest.frame != null && displayed != null) {
         const ahead = stampDelta(displayed, latest.frame);
-        if (ahead > 0 && ahead < BUFFER_MS * 4) return `◌ ${name} · ahead of video ${Math.round(ahead)} ms`;
+        if (ahead > 0 && ahead < BUFFER_MS * 4) return `${name} · ahead of video ${Math.round(ahead)} ms`;
     }
     const event = source.events[source.events.length - 1];
-    if (event && event.receivedAt >= (latest?.receivedAt ?? -Infinity)) return `★ ${name} · ${event.name ?? 'event'} · ${((now - event.receivedAt) / 1000).toFixed(1)} s ago`;
-    return `· ${name} · no current result · ${((now - source.lastAt) / 1000).toFixed(1)} s`;
+    if (event && event.receivedAt >= (latest?.receivedAt ?? -Infinity))
+        return onlyProblems ? '' : `${name} · ${humanizeKey(event.name ?? 'event')} · ${((now - event.receivedAt) / 1000).toFixed(1)} s ago`;
+    return `${name} · stale · ${((now - source.lastAt) / 1000).toFixed(1)} s`;
 }
 
 /** Draw one entry's shapes into one pane. `scratch` avoids per-point allocation. */
@@ -281,14 +283,10 @@ export function createAnalysisOverlay({ canvas, now = () => performance.now() } 
         for (const [name, c] of hudCards) if (!activeNames.has(name)) { c.card.remove?.(); hudCards.delete(name); layoutChanged = true; }
         for (const b of blocks) {
             const keySig = b.entry.answers.map(a => `${a.key}:${a.type}`).join(',');
-            const ageLabel = b.entry.latencyMs != null ? `${b.entry.latencyMs} ms` : `${(b.age / 1000).toFixed(1)} s`;
             let existing = hudCards.get(b.name);
             if (!existing || existing.keys !== keySig) {
                 const card = makeEl('section', 'analysis-hud-source');
-                const head = makeEl('div', 'analysis-hud-head');
-                const dot = makeEl('span', 'analysis-hud-dot'); dot.style.background = b.color;
-                const ageEl = makeEl('span', 'analysis-hud-age', ageLabel);
-                head.append(dot, makeEl('span', 'analysis-hud-name', b.name), ageEl);
+                const head = makeEl('div', 'analysis-hud-head', humanizeKey(b.name));
                 card.append(head);
                 const rows = new Map();
                 for (const a of b.entry.answers) {
@@ -314,12 +312,11 @@ export function createAnalysisOverlay({ canvas, now = () => performance.now() } 
                     }
                     card.append(row);
                 }
-                existing = { card, age: ageEl, keys: keySig, rows };
+                existing = { card, keys: keySig, rows };
                 hudCards.set(b.name, existing);
                 layoutChanged = true;
             }
-            existing.age.textContent = ageLabel;
-            // Update values in place so probability bar CSS transitions glide smoothly.
+            // Update values in place so probability bar transitions glide smoothly.
             for (const a of b.entry.answers) {
                 const r = existing.rows.get(a.key);
                 if (!r) continue;
@@ -352,14 +349,13 @@ export function createAnalysisOverlay({ canvas, now = () => performance.now() } 
         const sig = `${latest.name}:${latest.ev.receivedAt}:${latest.ev.name ?? ''}:${latest.ev.detail ?? ''}`;
         if (sig === toastShown) return;
         toastShown = sig;
-        const kicker = `${latest.name} · ${humanizeKey(latest.ev.name ?? 'event')}`;
+        const label = humanizeKey(latest.ev.name ?? latest.name);
         if (!toast.replaceChildren) {
-            toast.textContent = latest.ev.detail ? `${kicker}: ${latest.ev.detail}` : kicker;
+            toast.textContent = latest.ev.detail ? `${label}: ${latest.ev.detail}` : label;
             toast.hidden = false;
             return;
         }
-        toast.style.borderLeftColor = latest.color;
-        const parts = [makeEl('div', 'analysis-toast-kicker', kicker)];
+        const parts = [makeEl('div', 'analysis-toast-label', label)];
         if (latest.ev.detail) parts.push(makeEl('div', 'analysis-toast-body', latest.ev.detail));
         toast.replaceChildren(...parts);
         toast.hidden = false;
@@ -406,7 +402,9 @@ export function createAnalysisOverlay({ canvas, now = () => performance.now() } 
             const lines = [];
             for (const [name, source] of buffer.sources) {
                 const selection = selectFrameResult(source.frames, displayed, t);
-                lines.push(statusText(name, source, selection, displayed, t));
+                // Only surface problems on the video itself; healthy sources stay out of the way.
+                const problem = statusText(name, source, selection, displayed, t, { onlyProblems: true });
+                if (problem) lines.push(problem);
                 const draw = selection ? [selection.entry, ...source.events] : source.events;
                 if (!draw.some(e => e.shapes.length)) continue;
                 for (const pane of projector.panes) {
@@ -417,15 +415,20 @@ export function createAnalysisOverlay({ canvas, now = () => performance.now() } 
                 }
                 painted = true;
             }
-            lines.push(displayed != null ? `frame stamp ${displayed}` : 'no frame stamp · drawing latest results');
             paintStatus(t, lines); paintHud(t); paintToast(t);
         },
-        /** Viewer diagnostics: are stamps arriving (and the stamp step between consecutive displayed frames). */
+        /** Viewer diagnostics (Setup -> Viewer diagnostics): stamps plus active analyzer sources. */
         diagnostics() {
             const t = now();
-            if (!framesRead) return 'frame stamps: not read yet';
-            if (lastStamp === null || t - lastStampAt > 3000) return `frame stamps: none (${framesRead} read)`;
-            return `frame stamps: ${framesStamped}/${framesRead} read${stampStep !== null && stampStep < 2000 ? ` · step ${stampStep} ms` : ''}`;
+            const parts = [];
+            if (!framesRead) parts.push('frame stamps: not read yet');
+            else if (lastStamp === null || t - lastStampAt > 3000) parts.push(`frame stamps: none (${framesRead} read)`);
+            else parts.push(`frame stamps: ${framesStamped}/${framesRead} read${stampStep !== null && stampStep < 2000 ? ` · step ${stampStep} ms` : ''}`);
+            for (const [name, source] of buffer.sources) {
+                const selection = selectFrameResult(source.frames, displayed, t);
+                parts.push(statusText(name, source, selection, displayed, t));
+            }
+            return parts.join(' | ');
         },
         clear() {
             buffer.clear(); displayed = null;

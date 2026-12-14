@@ -120,6 +120,16 @@ const setup = document.getElementById('device-details');
 const setupButton = document.getElementById('show-setup');
 setupButton.onclick = () => { setup.open = !setup.open; if (setup.open) document.getElementById('rig-key').focus(); };
 setup.addEventListener('toggle', () => setupButton.setAttribute('aria-expanded', String(setup.open)));
+const focusButton = document.getElementById('focus-toggle');
+function setFocusMode(on) {
+    document.documentElement.dataset.focus = on ? 'true' : 'false';
+    if (focusButton) { focusButton.setAttribute('aria-pressed', String(on)); focusButton.textContent = on ? 'Exit focus' : 'Focus'; }
+    window.dispatchEvent(new Event('resize'));
+}
+if (focusButton) {
+    focusButton.onclick = () => setFocusMode(document.documentElement.dataset.focus !== 'true');
+    if (params.get('focus') === '1') setFocusMode(true);
+}
 const archive = document.getElementById('recordings-panel');
 archive.addEventListener('toggle', () => { if (archive.open) liveViewer.pauseTalk(); else libraryPanel.pause(); });
 // ?mode=test marks this session as a bench test for later filtering. Unflagged always means real.

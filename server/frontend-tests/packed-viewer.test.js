@@ -207,16 +207,15 @@ test('metadata loss and source invalidation still clear level; navigation does n
     f.viewer.applyCameraUp(readyUp([0,0,1],3000));expectUp(f,[0,0,1]);
 });
 
-test('controls distinguish waiting from manual alignment and Reset does not invent a missing level',()=>{
-    const f=fixture(),level={textContent:''},note={textContent:''},reset=new EventTarget();
-    const nodes={'[data-level]':[level],'[data-mount-note]':[note],'[data-reset-auto]':[reset]};
+test('controls show waiting and manual alignment, and hide the status line once auto-level is ready',()=>{
+    const f=fixture(),level={textContent:'',hidden:true},reset=new EventTarget();
+    const nodes={'[data-level]':[level],'[data-reset-auto]':[reset]};
     const unbind=bindProjectionControls({querySelectorAll:s=>nodes[s]??[]},f.viewer);
     f.viewer.setMode('both');f.viewer.applyCameraUp(waitingUp);key(f,'ArrowRight');f.viewer.swapSides();
-    expect(level.textContent).toBe('Camera level: waiting for a quiet hold');
-    expect(note.textContent).toContain('without disabling auto level');
-    f.viewer.rollBy(12);expect(level.textContent).toBe('Manual alignment · use Reset views for auto');
-    reset.dispatchEvent(new Event('click'));expect(level.textContent).toBe('Camera level: waiting for a quiet hold');
-    f.viewer.applyCameraUp(readyUp());expect(level.textContent).toBe('Camera level: auto');expectUp(f,[-1,0,0]);
+    expect(level.textContent).toBe('Waiting for level');expect(level.hidden).toBe(false);
+    f.viewer.rollBy(12);expect(level.textContent).toBe('Manual alignment');expect(level.hidden).toBe(false);
+    reset.dispatchEvent(new Event('click'));expect(level.textContent).toBe('Waiting for level');expect(level.hidden).toBe(false);
+    f.viewer.applyCameraUp(readyUp());expect(level.textContent).toBe('');expect(level.hidden).toBe(true);expectUp(f,[-1,0,0]);
     unbind();
 });
 test('a camera re-level glides into place while video plays; the view model and manual edits are immediate',()=>{
