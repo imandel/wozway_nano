@@ -37,6 +37,18 @@ function normalizeAnswers(data) {
             const max = finite(v.max) && v.max > 0 ? v.max : (v.probabilities && typeof v.probabilities === 'object'
                 ? Math.max(1, Object.keys(v.probabilities).length - 1) : 1);
             out.push({ key, type: 'score', score: Math.max(0, v.score), max, confidence: conf, tone });
+        } else if (v.type === 'number' && finite(v.value)) {
+            out.push({ key, type: 'number', value: v.value, unit: typeof v.unit === 'string' ? v.unit.slice(0, 16) : '', confidence: conf, tone });
+        } else if (v.type === 'estimate' && finite(v.value)) {
+            out.push({ key, type: 'estimate', value: v.value, p10: finite(v.p10) ? v.p10 : null, p90: finite(v.p90) ? v.p90 : null,
+                unit: typeof v.unit === 'string' ? v.unit.slice(0, 16) : '', confidence: conf, tone });
+        } else if (v.type === 'boolean' && typeof v.value === 'boolean') {
+            out.push({ key, type: 'boolean', value: v.value, confidence: conf, tone });
+        } else if (v.type === 'text' && typeof v.value === 'string' && v.value.trim()) {
+            out.push({ key, type: 'text', value: v.value.trim().slice(0, 64), confidence: conf, tone });
+        } else if (v.type === 'list' && Array.isArray(v.value)) {
+            const items = v.value.filter(x => typeof x === 'string' && x.trim()).map(x => x.trim()).slice(0, 5);
+            if (items.length) out.push({ key, type: 'text', value: items.join(', ').slice(0, 64), confidence: conf, tone });
         }
     }
     return out.length ? out : null;
@@ -274,15 +286,22 @@ export function createAnalysisOverlay({ canvas, now = () => performance.now() } 
         if (sig === hudShown) return;
         hudShown = sig;
         if (!hud.replaceChildren) {
-            hud.textContent = blocks.map(b => `${b.name}: ${b.entry.answers.map(a => a.type === 'noul' ? `${a.key} ${Math.round(a.noul * 100)}%` : a.type === 'choice' ? `${a.key} ${a.choice}` : `${a.key} ${a.score.toFixed(1)}/${a.max}`).join(', ')}`).join('\n');
+            const fmt = a => a.type === 'noul' ? `${a.key} ${Math.round(a.noul * 100)}%`
+                : a.type === 'choice' ? `${a.key} ${a.choice}`
+                : a.type === 'score' ? `${a.key} ${a.score.toFixed(1)}/${a.max}`
+                : a.type === 'boolean' ? `${a.key} ${a.value ? 'yes' : 'no'}`
+                : a.type === 'number' || a.type === 'estimate' ? `${a.key} ${a.value}${a.unit ? ' ' + a.unit : ''}`
+                : `${a.key} ${a.value}`;
+            hud.textContent = blocks.map(b => `${b.name}: ${b.entry.answers.map(fmt).join(', ')}`).join('\n');
             hud.hidden = false;
             return;
         }
         const activeNames = new Set(blocks.map(b => b.name));
         let layoutChanged = false;
         for (const [name, c] of hudCards) if (!activeNames.has(name)) { c.card.remove?.(); hudCards.delete(name); layoutChanged = true; }
+        const hasBar = type => type === 'noul' || type === 'score';
         for (const b of blocks) {
-            const keySig = b.entry.answers.map(a => `${a.key}:${a.type}`).join(',');
+            const keySig = b.entry.answers.map(a => `${a.key}:${hasBar(a.type) ? 'bar' : 'val'}`).join(',');
             let existing = hudCards.get(b.name);
             if (!existing || existing.keys !== keySig) {
                 const card = makeEl('section', 'analysis-hud-source');
@@ -291,15 +310,15 @@ export function createAnalysisOverlay({ canvas, now = () => performance.now() } 
                 const rows = new Map();
                 for (const a of b.entry.answers) {
                     const row = makeEl('div', `analysis-hud-row analysis-hud-${a.type}`);
-                    if (a.type === 'choice') {
+                    if (!hasBar(a.type)) {
                         const top = makeEl('div', 'analysis-hud-line');
-                        const val = makeEl('span', 'analysis-hud-choice');
+                        const val = makeEl('span', a.type === 'choice' || a.type === 'boolean' ? 'analysis-hud-choice' : 'analysis-hud-val');
                         const conf = makeEl('span', 'analysis-hud-conf');
                         const right = makeEl('span', 'analysis-hud-right');
                         right.append(val, conf);
                         top.append(makeEl('span', 'analysis-hud-label', humanizeKey(a.key)), right);
                         row.append(top);
-                        rows.set(a.key, { type: a.type, choice: val, conf });
+                        rows.set(a.key, { bar: false, val, conf });
                     } else {
                         const top = makeEl('div', 'analysis-hud-line');
                         const val = makeEl('span', 'analysis-hud-val');
@@ -308,7 +327,7 @@ export function createAnalysisOverlay({ canvas, now = () => performance.now() } 
                         const fill = makeEl('div', 'analysis-hud-fill');
                         track.append(fill);
                         row.append(top, track);
-                        rows.set(a.key, { type: a.type, val, fill });
+                        rows.set(a.key, { bar: true, val, fill });
                     }
                     card.append(row);
                 }
@@ -320,9 +339,23 @@ export function createAnalysisOverlay({ canvas, now = () => performance.now() } 
             for (const a of b.entry.answers) {
                 const r = existing.rows.get(a.key);
                 if (!r) continue;
-                if (a.type === 'choice') {
-                    r.choice.textContent = humanizeKey(a.choice);
-                    r.conf.textContent = a.confidence != null ? `${Math.round(a.confidence * 100)}%` : '';
+                if (!r.bar) {
+                    if (a.type === 'choice') {
+                        r.val.textContent = humanizeKey(a.choice);
+                        r.conf.textContent = a.confidence != null ? `${Math.round(a.confidence * 100)}%` : '';
+                    } else if (a.type === 'boolean') {
+                        r.val.textContent = a.value ? 'Yes' : 'No';
+                        r.conf.textContent = a.confidence != null ? `${Math.round(a.confidence * 100)}%` : '';
+                    } else if (a.type === 'number') {
+                        r.val.textContent = `${Number.isInteger(a.value) ? a.value : a.value.toFixed(1)}${a.unit ? ' ' + a.unit : ''}`;
+                        r.conf.textContent = '';
+                    } else if (a.type === 'estimate') {
+                        r.val.textContent = `${Number.isInteger(a.value) ? a.value : a.value.toFixed(1)}${a.unit ? ' ' + a.unit : ''}`;
+                        r.conf.textContent = a.p10 != null && a.p90 != null ? `${a.p10}–${a.p90}` : '';
+                    } else {
+                        r.val.textContent = a.value;
+                        r.conf.textContent = '';
+                    }
                 } else {
                     const frac = a.type === 'noul' ? a.noul : Math.max(0, Math.min(1, a.score / a.max));
                     r.val.textContent = a.type === 'noul' ? `${Math.round(a.noul * 100)}%` : `${a.score.toFixed(1)} / ${a.max}`;

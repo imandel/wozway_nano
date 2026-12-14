@@ -15,6 +15,8 @@
 
 const LINODE = 'https://api.linode.com/v4';
 const CLOUDFLARE = 'https://api.cloudflare.com/client/v4';
+/** Workers AI models WizBots may invoke via POST /_rig/ai (authenticated with RIG_KEY). */
+const AI_MODELS = new Set(['@cf/cloudflare/clairic-flash', '@cf/cloudflare/clairic']);
 /** Where a deleted server's hostname points: a documentation-only address nothing can answer on. */
 export const PARKED_IP = '192.0.2.1';
 const json = (value, status = 200) => Response.json(value, { status, headers: { 'Cache-Control': 'no-store' } });
@@ -190,6 +192,24 @@ export default {
                     if (!c) return json({ state: 'off' });
                     const r = await fetch(`https://${c.region.host}/api/rig/lifecycle`, { headers: { Authorization: `Bearer ${env.RIG_KEY}` }, signal: AbortSignal.timeout(8000) });
                     return json(r.ok ? await r.json() : { error: `HTTP ${r.status}` }, r.ok ? 200 : 502);
+                }
+                if (u.pathname === '/_rig/ai' && req.method === 'POST') {
+                    if (!env.AI) return json({ error: 'Workers AI binding not configured' }, 503);
+                    const body = await req.json().catch(() => null);
+                    if (!body || typeof body !== 'object' || Array.isArray(body)) return json({ error: 'Invalid JSON body' }, 400);
+                    const model = typeof body.model === 'string' ? body.model : '@cf/cloudflare/clairic-flash';
+                    if (!AI_MODELS.has(model)) return json({ error: 'Model not allowed' }, 400);
+                    if (!body.fields || typeof body.fields !== 'object' || Array.isArray(body.fields)) return json({ error: 'fields object required' }, 400);
+                    const payload = {
+                        state: typeof body.state === 'string' ? body.state : '',
+                        fields: body.fields,
+                        ...(Array.isArray(body.images) ? { images: body.images } : {}),
+                        ...(Array.isArray(body.documents) ? { documents: body.documents } : {}),
+                        ...(typeof body.reference_date === 'string' ? { reference_date: body.reference_date } : {}),
+                        ...(body.options && typeof body.options === 'object' ? { options: body.options } : {}),
+                    };
+                    const result = await env.AI.run(model, payload);
+                    return json(result, 200);
                 }
             } catch (e) { return json({ error: String(e?.message ?? e).slice(0, 300) }, 502); }
             return json({ error: 'Unknown rig route' }, 404);

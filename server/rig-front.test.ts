@@ -178,3 +178,18 @@ test('a server that never comes up is reported as stalled, not starting forever'
     const page = await call('/', { headers: { Accept: 'text/html' } });
     expect(page.status).toBe(503); expect(await page.text()).toContain('WozWay rig server');
 });
+
+test('/_rig/ai requires rig auth, allowlists Clairic models and forwards to the AI binding', async () => {
+    const seen: any[] = [];
+    const aiEnv = { ...env, AI: { run: async (model: string, payload: any) => { seen.push({ model, payload }); return { model: 'clairic-flash', answers: { people: { type: 'number', value: 4 } } }; } } };
+    const req = (path: string, body: any, auth = true) => worker.fetch(new Request(`https://rig.example${path}`, {
+        method: 'POST', headers: { 'Content-Type': 'application/json', ...(auth ? { Authorization: 'Bearer rig-key' } : {}) }, body: JSON.stringify(body),
+    }), aiEnv);
+    expect((await req('/_rig/ai', { fields: { a: { type: 'boolean' } } }, false)).status).toBe(401);
+    expect((await req('/_rig/ai', { model: '@cf/meta/llama-3', fields: { a: { type: 'boolean' } } })).status).toBe(400);
+    expect((await req('/_rig/ai', { model: '@cf/cloudflare/clairic-flash' })).status).toBe(400);
+    const ok = await req('/_rig/ai', { model: '@cf/cloudflare/clairic-flash', state: 'room', images: ['data:image/jpeg;base64,AA=='], fields: { people: { type: 'number' } } });
+    expect(ok.status).toBe(200);
+    expect(await ok.json()).toMatchObject({ model: 'clairic-flash', answers: { people: { value: 4 } } });
+    expect(seen).toHaveLength(1); expect(seen[0].model).toBe('@cf/cloudflare/clairic-flash');
+});

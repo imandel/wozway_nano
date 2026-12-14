@@ -9,6 +9,7 @@
   "routes": [{ "pattern": "wozway.farlab.me", "custom_domain": true }],
   "triggers": { "crons": ["*/10 * * * *"] },
   "r2_buckets": [{ "binding": "RELEASES", "bucket_name": "wozway-releases" }],
+  "ai": { "binding": "AI" },
   "vars": {
     "RIG_REGIONS": {
       "us": { "name": "US East · Newark", "label": "wozway-rig-us", "host": "rig.farlab.me", "region": "us-east" },

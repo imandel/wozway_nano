@@ -27,6 +27,8 @@ class QuestionSets(unittest.TestCase):
         for path in sorted((HERE / "questions").glob("*.json")):
             q = decisions.load_question_set(path.stem)
             self.assertTrue(q["context"] and q["views"], path)
+            all_keys = set(q["questions"]) | set(q["fields"])
+            self.assertTrue(all_keys, path)
             self.assertLessEqual(len(q["questions"]), 64, path)  # Decision 3.0's per-request limit
             for key, spec in q["questions"].items():
                 self.assertRegex(key, r"^[A-Za-z0-9_-]{1,64}$")
@@ -36,16 +38,19 @@ class QuestionSets(unittest.TestCase):
                     self.assertTrue(2 <= len(spec["criteria"]) <= 255, key)
                 if spec["type"] == "score":
                     self.assertTrue(2 <= len(spec["criteria"]) <= 10, key)  # d3 allows 2-10 levels
+            for key, spec in q["fields"].items():
+                self.assertRegex(key, r"^[A-Za-z_][A-Za-z0-9_.-]{0,63}$")
+                self.assertIn(spec["type"], ("text", "number", "boolean", "enum", "estimate", "list"))
             for v in q["views"]:
                 name, *nums = v.split(":")
                 self.assertEqual(len(nums), 3, v)
             for tr in q["triggers"]:
                 self.assertRegex(decisions.event_name("trigger", tr["name"]), r"^[a-z0-9][a-z0-9._-]{0,39}$")
                 for k in tr.get("when", {}):
-                    self.assertIn(k, q["questions"], (path, tr["name"], k))
+                    self.assertIn(k, all_keys, (path, tr["name"], k))
                 for k in (tr.get("after") or {}):
                     if k != "within_s":
-                        self.assertIn(k, q["questions"], (path, tr["name"], k))
+                        self.assertIn(k, all_keys, (path, tr["name"], k))
 
     def test_gestures_are_not_asked(self):
         for path in (HERE / "questions").glob("*.json"):
@@ -164,6 +169,47 @@ class Backends(unittest.TestCase):
         self.assertIn("state", seen["body"])
         self.assertNotIn("input", seen["body"])
         self.assertEqual(j["usage"]["total_input_tokens"], 5)
+
+    def test_clairic_backend_and_field_conversion(self):
+        seen = {}
+
+        def handler(request):
+            seen["url"], seen["auth"], seen["body"] = str(request.url), request.headers.get("authorization"), json.loads(request.content)
+            return httpx.Response(200, json={"model": "clairic-flash", "answers": {
+                "people": {"type": "number", "value": 12, "confidence": 0.9},
+                "standing": {"type": "number", "value": 2, "confidence": 0.8},
+                "scene": {"type": "text", "value": "conference talk", "confidence": 0.7},
+            }, "usage": {"input_tokens": 718}})
+
+        os.environ["WIZARD_SHARED_SECRET"] = "rig-secret"
+        qset = decisions.load_question_set("room")
+        d = decisions.Decider(qset, "clairic", clairic_url="https://wozway.farlab.me/_rig/ai")
+        d.client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+        j, _, err = asyncio.run(d.decide([decisions.media_block(b"\xff\xd8jpeg", "image/jpeg", "low")]))
+        self.assertIsNone(err)
+        self.assertEqual(seen["url"], "https://wozway.farlab.me/_rig/ai")
+        self.assertEqual(seen["body"]["model"], "@cf/cloudflare/clairic-flash")
+        self.assertEqual(set(seen["body"]["fields"]), {"people", "standing", "scene"})
+        self.assertEqual(decisions.compact(j["answers"]), {"people": 12, "standing": 2, "scene": "conference talk"})
+        slim = decisions.hud_answers(j["answers"], qset)
+        self.assertEqual(slim["people"]["value"], 12)
+        self.assertEqual(slim["scene"]["value"], "conference talk")
+        # Closed Gemini question sets auto-convert cleanly for Clairic too.
+        cf = decisions.clairic_fields(decisions.load_question_set("driving"))
+        self.assertEqual(cf["good_time"]["type"], "boolean")
+        self.assertEqual(cf["maneuver"]["type"], "enum")
+        self.assertEqual(cf["traffic"]["type"], "estimate")
+
+    def test_shake_detector_requires_configured_count_within_window(self):
+        import motion_alerts
+        det = motion_alerts.ShakeDetector(threshold=5.5, shakes=2, window_s=0.6, cooldown_s=5.0)
+        self.assertFalse(det.update(3.0, 0.0))
+        self.assertFalse(det.update(7.0, 1.0))      # single bump (e.g. placing on table)
+        self.assertFalse(det.update(7.0, 2.0))      # too far apart (>0.6 s)
+        self.assertTrue(det.update(6.5, 2.3))       # second spike within 0.6 s -> fires
+        self.assertFalse(det.update(8.0, 2.5))      # cooldown
+        self.assertFalse(det.update(8.0, 8.0))      # 1st spike after cooldown
+        self.assertTrue(det.update(8.0, 8.2))       # fires again
 
 
 if __name__ == "__main__":

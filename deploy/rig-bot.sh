@@ -14,7 +14,7 @@ cd "$(dirname "$0")/.."
 [ -f "wizbots/$BOT" ] || { echo "No such bot: wizbots/$BOT" >&2; exit 2; }
 
 NEED_GEMINI=0
-if [ "$BOT" = "decisions.py" ] && ! printf '%s\n' "$@" | grep -qx 'd3'; then NEED_GEMINI=1; fi
+if [ "$BOT" = "decisions.py" ] && ! printf '%s\n' "$@" | grep -q -E '^(d3|clairic)$'; then NEED_GEMINI=1; fi
 
 if [ -z "${RIG_HOST_IP:-}" ]; then
   if [ "$NEED_GEMINI" = 1 ]; then

@@ -53,19 +53,40 @@ VALID_TONES = ("good", "alert", "neutral")
 
 
 def load_question_set(name_or_path):
-    """A question set: {context, views, questions, optional tones, optional triggers} from questions/<name>.json or a path."""
+    """A question set: {context, views, questions or fields, optional tones, optional triggers} from questions/<name>.json or a path."""
     path = Path(name_or_path)
     if not path.suffix:
         path = QUESTION_DIR / f"{name_or_path}.json"
     spec = json.loads(path.read_text())
-    if not spec.get("questions"):
-        raise SystemExit(f"{path}: no questions")
+    keys = set((spec.get("questions") or {}).keys()) | set((spec.get("fields") or {}).keys())
+    if not keys:
+        raise SystemExit(f"{path}: no questions or fields")
     spec.setdefault("context", "")
     spec.setdefault("views", ["front:0:0:110", "back:180:0:110"])
-    spec["tones"] = {k: v for k, v in (spec.get("tones") or {}).items() if k in spec["questions"] and v in VALID_TONES}
+    spec.setdefault("questions", {})
+    spec.setdefault("fields", {})
+    spec["tones"] = {k: v for k, v in (spec.get("tones") or {}).items() if k in keys and v in VALID_TONES}
     spec.setdefault("triggers", [])
     spec["name"] = path.stem
     return spec
+
+
+def clairic_fields(qset):
+    """Return Clairic `fields` directly if declared, or convert closed `questions` (noul/choice/score)."""
+    if qset.get("fields"):
+        return qset["fields"]
+    out = {}
+    for k, q in (qset.get("questions") or {}).items():
+        t = q.get("type")
+        inst = q.get("instructions", "")
+        if t == "noul":
+            out[k] = {"type": "boolean", "nullable": False, "instructions": inst}
+        elif t == "choice":
+            out[k] = {"type": "enum", "enum": list((q.get("criteria") or {}).keys()), "nullable": False, "instructions": inst}
+        elif t == "score":
+            levels = len(q.get("criteria") or [])
+            out[k] = {"type": "estimate", "min": 0, "max": max(1, levels - 1), "step": 1, "instructions": inst}
+    return out
 
 
 # ---- Declarative triggers over calibrated answers ------------------------------------------------------------------
@@ -83,17 +104,20 @@ def match_condition(answer, expr):
         return False
     kind = answer.get("type")
     m = _NUM_COND.match(expr.strip())
-    if m and kind in ("noul", "score"):
-        op, target = m.group(1), float(m.group(2))
-        val = float(answer["noul"] if kind == "noul" else answer["score"])
+    if m and kind in ("noul", "score", "number", "estimate"):
+        val_raw = answer.get("noul") if kind == "noul" else (answer.get("score") if kind == "score" else answer.get("value"))
+        if not isinstance(val_raw, (int, float)):
+            return False
+        op, target, val = m.group(1), float(m.group(2)), float(val_raw)
         return {">=": val >= target, "<=": val <= target, ">": val > target, "<": val < target}[op]
     m = _CHOICE_COND.match(expr.strip())
-    if m and kind == "choice":
+    if m and kind in ("choice", "enum", "boolean", "text"):
         op, opt, min_conf = m.group(1), m.group(2).strip(), float(m.group(3)) if m.group(3) else 0.0
-        if float(answer.get("confidence", 0.0)) < min_conf:
+        if min_conf and float(answer.get("confidence", 0.0)) < min_conf:
             return False
-        choice = str(answer.get("choice", ""))
-        return (choice == opt) if op == "==" else (choice != opt)
+        raw = answer.get("choice") if kind == "choice" else answer.get("value")
+        val_str = "null" if raw is None else (str(raw).lower() if kind == "boolean" else str(raw))
+        return (val_str == opt) if op == "==" else (val_str != opt)
     return False
 
 
@@ -116,6 +140,8 @@ def format_prompt(template, answers):
             return f"{round(float(a['noul']) * 100)}%"
         if a.get("type") == "score":
             return f"{float(a['score']):.1f}"
+        if a.get("type") in ("number", "estimate", "text", "enum") and a.get("value") is not None:
+            return str(a["value"]).replace("_", " ")
         return m.group(0)
     return re.sub(r"\{([A-Za-z0-9_-]+)\}", repl, template)
 
@@ -178,22 +204,44 @@ class TriggerEngine:
 
 
 def hud_answers(answers, qset):
-    """Compact structured answers for the console HUD (well under server's 8 KB data limit, preserving question order)."""
+    """Compact structured answers for the console HUD (well under server's 8 KB data limit, preserving field order)."""
     out = {}
     questions = qset.get("questions") or {}
-    for k in list(questions.keys()) + [x for x in (answers or {}) if x not in questions]:
+    fields = qset.get("fields") or {}
+    order = list(fields.keys()) + [k for k in questions if k not in fields] + [x for x in (answers or {}) if x not in fields and x not in questions]
+    for k in order:
         a = (answers or {}).get(k)
         if not isinstance(a, dict):
             continue
         kind = a.get("type")
+        conf = round(float(a["confidence"]), 3) if isinstance(a.get("confidence"), (int, float)) else None
         if kind == "noul" and isinstance(a.get("noul"), (int, float)):
-            out[k] = {"type": "noul", "noul": round(float(a["noul"]), 3), "confidence": round(float(a.get("confidence", 0)), 3)}
+            out[k] = {"type": "noul", "noul": round(float(a["noul"]), 3), "confidence": conf or 0}
         elif kind == "choice" and isinstance(a.get("choice"), str):
-            out[k] = {"type": "choice", "choice": a["choice"][:40], "confidence": round(float(a.get("confidence", 0)), 3)}
+            out[k] = {"type": "choice", "choice": a["choice"][:40], "confidence": conf or 0}
+        elif kind == "enum" and isinstance(a.get("value"), str):
+            out[k] = {"type": "choice", "choice": a["value"][:40], **({"confidence": conf} if conf is not None else {})}
         elif kind == "score" and isinstance(a.get("score"), (int, float)):
             levels = len(questions.get(k, {}).get("criteria") or [])
             max_level = max(1, levels - 1) if levels else max(1, len(a.get("probabilities") or {}) - 1)
-            out[k] = {"type": "score", "score": round(float(a["score"]), 3), "max": max_level, "confidence": round(float(a.get("confidence", 0)), 3)}
+            out[k] = {"type": "score", "score": round(float(a["score"]), 3), "max": max_level, "confidence": conf or 0}
+        elif kind == "number" and isinstance(a.get("value"), (int, float)):
+            unit = fields.get(k, {}).get("unit")
+            out[k] = {"type": "number", "value": a["value"], **({"unit": unit} if unit else {}), **({"confidence": conf} if conf is not None else {})}
+        elif kind == "estimate" and isinstance(a.get("value"), (int, float)):
+            unit = fields.get(k, {}).get("unit")
+            out[k] = {"type": "estimate", "value": a["value"],
+                      **({"p10": a["p10"]} if isinstance(a.get("p10"), (int, float)) else {}),
+                      **({"p90": a["p90"]} if isinstance(a.get("p90"), (int, float)) else {}),
+                      **({"unit": unit} if unit else {})}
+        elif kind == "boolean" and isinstance(a.get("value"), bool):
+            out[k] = {"type": "boolean", "value": a["value"], **({"confidence": conf} if conf is not None else {})}
+        elif kind == "text" and isinstance(a.get("value"), str) and a["value"].strip():
+            out[k] = {"type": "text", "value": a["value"].strip()[:64], **({"confidence": conf} if conf is not None else {})}
+        elif kind == "list" and isinstance(a.get("value"), list):
+            items = [str(x).strip() for x in a["value"] if isinstance(x, str) and x.strip()][:5]
+            if items:
+                out[k] = {"type": "list", "value": items}
     return out
 
 
@@ -212,16 +260,31 @@ def media_block(data, mime, resolution, extra=None):
 
 
 class Decider:
-    """One keep-alive HTTP client per backend. Gemini: GEMINI_API_KEY (never printed or logged). d3: a vLLM server's
-    /v1/systemone (Decision 3.0; no key, keep it on a private network). Same answer shape from both."""
+    """One keep-alive HTTP client per backend.
+    - gemini: GEMINI_API_KEY (never printed or logged)
+    - clairic: Cloudflare Workers AI (@cf/cloudflare/clairic-flash) via wozway-front /_rig/ai (WIZARD_SHARED_SECRET)
+      or directly via CLOUDFLARE_ACCOUNT_ID + CLOUDFLARE_API_TOKEN
+    - d3: a vLLM server's /v1/systemone (Decision 3.0; keep on a private network)."""
 
-    def __init__(self, qset, backend="gemini", d3_url=None, d3_model="vllm-sr/d3-flash", timeout=20.0):
-        self.qset, self.backend, self.d3_model = qset, backend, d3_model
+    def __init__(self, qset, backend="gemini", d3_url=None, d3_model="vllm-sr/d3-flash",
+                 clairic_url="https://wozway.farlab.me/_rig/ai", clairic_model="@cf/cloudflare/clairic-flash", timeout=20.0):
+        self.qset, self.backend, self.d3_model, self.clairic_model = qset, backend, d3_model, clairic_model
         if backend == "gemini":
             key = os.environ.get("GEMINI_API_KEY")
             if not key:
                 raise SystemExit("Set GEMINI_API_KEY (the Keychain item 'WozWay Gemini API key')")
             self.url, headers = ENDPOINT, {"x-goog-api-key": key, "Content-Type": "application/json"}
+        elif backend == "clairic":
+            cf_tok, cf_acc = os.environ.get("CLOUDFLARE_API_TOKEN"), os.environ.get("CLOUDFLARE_ACCOUNT_ID")
+            rig_key = os.environ.get("WIZARD_SHARED_SECRET")
+            if clairic_url and rig_key:
+                self.url, headers = clairic_url, {"Authorization": "Bearer " + rig_key, "Content-Type": "application/json"}
+            elif cf_tok and cf_acc:
+                self.url = f"https://api.cloudflare.com/client/v4/accounts/{cf_acc}/ai/run/{clairic_model}"
+                headers = {"Authorization": "Bearer " + cf_tok, "Content-Type": "application/json"}
+            else:
+                raise SystemExit("Clairic requires WIZARD_SHARED_SECRET (for /_rig/ai) or CLOUDFLARE_API_TOKEN + CLOUDFLARE_ACCOUNT_ID")
+            timeout = min(timeout, 6.0)  # never stall a live stream on a preview spike
         elif backend == "d3":
             if not d3_url:
                 raise SystemExit("--d3-url is required for --backend d3 (e.g. http://gpu-host:8000)")
@@ -233,6 +296,10 @@ class Decider:
     def body(self, blocks, questions):
         if self.backend == "gemini":
             return {"model": MODEL, "input": [{"type": "text", "text": self.qset["context"] + "\n"}] + blocks, "questions": questions}
+        if self.backend == "clairic":
+            images = [f"data:{b['mime_type']};base64,{b['data']}" for b in blocks if b["type"] == "image"]
+            fields = questions if (questions and all(v.get("type") not in ("noul", "choice", "score") for v in questions.values())) else clairic_fields(self.qset)
+            return {"model": self.clairic_model, "state": self.qset["context"], "fields": fields, **({"images": images} if images else {})}
         # Decision 3.0 (vLLM /v1/systemone): media as data URLs, read before the text; videos at 2 fps.
         images = [f"data:{b['mime_type']};base64,{b['data']}" for b in blocks if b["type"] == "image"]
         videos = [f"data:{b['mime_type']};base64,{b['data']}" for b in blocks if b["type"] == "video"]
@@ -240,9 +307,12 @@ class Decider:
                 **({"images": images} if images else {}), **({"videos": videos} if videos else {})}
 
     async def decide(self, blocks, questions=None):
-        body = self.body(blocks, questions or self.qset["questions"])
+        body = self.body(blocks, questions or (clairic_fields(self.qset) if self.backend == "clairic" else self.qset["questions"]))
         t0 = time.perf_counter()
-        r = await self.client.post(self.url, content=json.dumps(body))
+        try:
+            r = await self.client.post(self.url, content=json.dumps(body))
+        except httpx.HTTPError as e:
+            return None, (time.perf_counter() - t0) * 1000, type(e).__name__
         ms = (time.perf_counter() - t0) * 1000
         if r.status_code != 200:
             try:
@@ -253,6 +323,9 @@ class Decider:
                 message = f"{r.status_code}: {r.text[:200]}"
             return None, ms, message
         j = r.json()
+        # Direct Cloudflare REST API wraps the result in {"success": true, "result": {...}}.
+        if "result" in j and isinstance(j["result"], dict) and "answers" in j["result"]:
+            j = j["result"]
         if "usage" in j and "total_input_tokens" not in j["usage"]:
             j["usage"]["total_input_tokens"] = j["usage"].get("input_tokens")
         return j, ms, None
@@ -262,15 +335,21 @@ class Decider:
 
 
 def compact(answers):
-    """{key: value} with noul as P(yes), choice as 'option p', score as the score."""
+    """{key: value} summary for terminal logs."""
     out = {}
     for k, a in (answers or {}).items():
-        if a.get("type") == "noul":
+        if not isinstance(a, dict):
+            continue
+        t = a.get("type")
+        if t == "noul":
             out[k] = round(a["noul"], 2)
-        elif a.get("type") == "choice":
+        elif t == "choice":
             out[k] = f"{a['choice']} {a['confidence']:.2f}"
-        elif a.get("type") == "score":
+        elif t == "score":
             out[k] = round(a["score"], 2)
+        elif t in ("number", "boolean", "text", "enum", "estimate", "list"):
+            if a.get("value") is not None:
+                out[k] = a["value"]
     return out
 
 
@@ -295,8 +374,10 @@ def make_views(mount, specs=("cabin:0:-15:110", "road:180:0:110"), size=(640, 51
 
 def setup(args):
     qset = load_question_set(args.questions)
-    views = make_views(args.mount if args.mount != "auto" else [0.0, 0.0, 0.0], args.view or qset["views"])
-    return qset, views, Decider(qset, args.backend, args.d3_url, args.d3_model)
+    # Clairic bills every 32x32 pixel patch and doesn't downscale: 320x256/view = 160 tokens (~480 ms p50).
+    size = (320, 256) if args.backend == "clairic" else (640, 512)
+    views = make_views(args.mount if args.mount != "auto" else [0.0, 0.0, 0.0], args.view or qset["views"], size=size)
+    return qset, views, Decider(qset, args.backend, args.d3_url, args.d3_model, args.clairic_url, args.clairic_model)
 
 
 def read_frame(path, t):
@@ -465,7 +546,7 @@ async def run_replay(args):
     triggers = TriggerEngine([] if args.no_triggers else qset.get("triggers"), args.cooldown)
     latest_t = [-1e9]
     t0 = time.monotonic()
-    writer = cv2.VideoWriter(str(out / f"{stem}_decisions.mp4"), cv2.VideoWriter_fourcc(*"mp4v"), 4, (640 * len(views), 512)) if args.video_out else None
+    writer = cv2.VideoWriter(str(out / f"{stem}_decisions.mp4"), cv2.VideoWriter_fourcc(*"mp4v"), 4, (views[0].width * len(views), views[0].height)) if args.video_out else None
 
     async def on_answer(t, stamp, sent_at, got_at, ms, j, err, img):
         video_now = args.start + (got_at - t0)
@@ -611,9 +692,11 @@ def main():
     lv.add_argument("--speak", action="store_true", help="speak a trigger's prompt on the phone when it fires")
     lv.add_argument("--shapes", action="store_true", help="also send raw floating labels in shapes (HUD uses data.answers)")
     for p in (b, r, lv):
-        p.add_argument("--questions", default="driving", help="question set: worn, driving, factory, pickup, demo, or a JSON path")
+        p.add_argument("--questions", default="driving", help="question set: room, worn, driving, factory, pickup, demo, or a JSON path")
         p.add_argument("--view", action="append", help="name:yaw:pitch:fov, overrides the question set's views")
-        p.add_argument("--backend", choices=["gemini", "d3"], default="gemini")
+        p.add_argument("--backend", choices=["gemini", "clairic", "d3"], default="gemini")
+        p.add_argument("--clairic-url", default="https://wozway.farlab.me/_rig/ai", help="Clairic endpoint (default: wozway-front /_rig/ai)")
+        p.add_argument("--clairic-model", default="@cf/cloudflare/clairic-flash", help="Clairic model ID")
         p.add_argument("--d3-url", help="Decision 3.0 server (vllm serve vllm-sr/d3-flash), e.g. http://gpu-host:8000")
         p.add_argument("--d3-model", default="vllm-sr/d3-flash")
     for p in (r, lv):

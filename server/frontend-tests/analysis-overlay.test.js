@@ -230,6 +230,19 @@ describe('overlay in the live viewer', () => {
         t += EVENT_SHOW_MS + 50; overlay.draw(projector); expect(toast.hidden).toBe(true);
         overlay.dispose(); expect(hud.removed && toast.removed).toBe(true);
     });
+    test('HUD normalizes Clairic number, text, boolean, estimate and list fields and skips nulls', () => {
+        const entry = normalizeAnalysis({ type: 'analysis', source: 'decisions-room', kind: 'frame', frame: 1000, at: 1, shapes: [],
+            data: { answers: {
+                people: { type: 'number', value: 14, confidence: 0.9 },
+                standing: { type: 'number', value: 2 },
+                scene: { type: 'text', value: 'conference room talk' },
+                empty: { type: 'text', value: null },
+                active: { type: 'boolean', value: true, confidence: 0.95 },
+                objects: { type: 'list', value: ['laptop', 'coffee cup'] },
+            } } }, 10);
+        expect(entry.answers.map(a => `${a.key}:${a.type}`)).toEqual(['people:number', 'standing:number', 'scene:text', 'active:boolean', 'objects:text']);
+        expect(entry.answers.find(a => a.key === 'objects').value).toBe('laptop, coffee cup');
+    });
     test('humanizeKey and barTone map question keys and polarities cleanly', () => {
         expect(humanizeKey('good_time_ready')).toBe('Good time ready');
         expect(humanizeKey('trigger.good_time_ready')).toBe('Good time ready');

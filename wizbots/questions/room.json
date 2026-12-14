@@ -1,0 +1,25 @@
+{
+  "about": "Live room extraction for Clairic-flash (--backend clairic): factual people/standing counts and open-ended scene description. Edit fields freely in JSON.",
+  "context": "Two views from a 360-degree camera in an indoor room, side by side. LEFT half: front of the camera. RIGHT half: opposite side.",
+  "views": ["front:0:0:110", "back:180:0:110"],
+  "fields": {
+    "people": {
+      "type": "number",
+      "integer": true,
+      "nullable": false,
+      "instructions": "Total number of distinct people visible across both views"
+    },
+    "standing": {
+      "type": "number",
+      "integer": true,
+      "nullable": false,
+      "instructions": "Number of people who are standing rather than seated"
+    },
+    "scene": {
+      "type": "text",
+      "knowledge": true,
+      "nullable": true,
+      "instructions": "What is happening in the scene in 2 to 5 factual words; null if unclear"
+    }
+  }
+}
