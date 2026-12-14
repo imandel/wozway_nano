@@ -44,8 +44,9 @@ export function previewMessage({ key, connected, phonePresent, age, hidden = fal
     return '';
 }
 export const monitorOnly = (search = globalThis.location?.search ?? '') => new URLSearchParams(search).get('monitor') === '1';
+export const startMuted = (search = globalThis.location?.search ?? '') => new URLSearchParams(search).get('mute') === '1';
 
-export function createLiveViewer({ root, auxiliaryRoot = root, video, stream = 'live/stream', RoomClass = Room, acquireMicrophone = createLocalAudioTrack, renderer = createPackedViewer, monitor = monitorOnly(), lowLatencyPlayout = false }) {
+export function createLiveViewer({ root, auxiliaryRoot = root, video, stream = 'live/stream', RoomClass = Room, acquireMicrophone = createLocalAudioTrack, renderer = createPackedViewer, monitor = monitorOnly(), muted = startMuted(), lowLatencyPlayout = false }) {
     // The rig asks every subscriber for zero playout delay (analyzers); a person watching wants smooth video.
     if (!lowLatencyPlayout) declinePlayoutDelay();
     // Disposal can run after the page is gone; never throw while tearing down.
@@ -58,7 +59,7 @@ export function createLiveViewer({ root, auxiliaryRoot = root, video, stream = '
     let videoWatch = null, videoMissingSince = null, lastRejoinAt = 0, retryTimer = null, wantView = false;
     let mediaReady = false, phonePresent = false, viewPhase = 'idle';
     // Full duplex: the browser cancels echo on capture, so talking never silences the car.
-    let userMuted = false, playbackBlocked = false, videoBlocked = false, unlockPending = false, playbackError = '';
+    let userMuted = !!muted, playbackBlocked = false, videoBlocked = false, unlockPending = false, playbackError = '';
     // A locked microphone survives a hidden tab; a momentary hold does not.
     const canTalk = (ignoreHidden = false) => !!room && room.state === ConnectionState.Connected && mediaReady && phonePresent &&
         room.remoteParticipants?.has('phone') === true && (ignoreHidden || !tabHidden()) && !disposed;
